@@ -1,3 +1,17 @@
+// 1.12.0 合并记录（接入 LuxLuma/Left-4-fix 的 Witch_Double_Startle_Fix）：
+//  1) 现象：女巫被惊动时受惊动作 killing_blow_display 连播两遍，两遍之间僵在原地。
+//     多见于"游荡/走开途中被惊动"的女巫（她正处在 wander 状态被强制切到受惊动作）。
+//  2) 上游修法：每帧检查 m_nSequence，一旦发现停在受惊序列就把 m_flCycle 顶到 1.0，
+//     引擎认为循环走完就会推进到下一序列，第二遍不再播。
+//  3) 序列号是**实测核对**过的，不是照抄：从 pak01_dir.vpk 解出 models/infected/anim_witch.mdl，
+//     按 mstudioseqdesc_t 解析全部 82 条序列，第 30 条 = killing_blow_display
+//     （activity = OR_WITCH_KILL_DISPLAY），与上游代码里写死的 30 一致。
+//     顺带验证了本插件另一处序列假设：39 = Fire_Upperbody、44~51 = Shoved_*，全部对得上。
+//  4) 实现落在本插件已有的常驻 ThinkPost 里（不额外挂 SDKHook_Think），
+//     位置在所有 early-return 之前，保证"没在跟随/坐在原地"的女巫也被覆盖。
+//  5) 新增 cvar witch_target_override_double_startle_fix（默认 1）；L4D1 下自动不处理
+//     （两个引擎的 anim_witch 序列表不同，上游只验证过 L4D2）。
+//
 // 1.11.0 合并记录（接入 LuxLuma/Left-4-fix 的两个引擎内联补丁）：
 //  1) 把上游 witch_target_patch 1.4 与 witch_prevent_target_loss 1.1.1 的补丁逻辑
 //     并进本插件，产出一个插件 + 一份 gamedata（gamedata/witch_target_override.txt，
@@ -82,7 +96,7 @@
 
 #pragma semicolon 1
 #pragma newdecls required
-#define PLUGIN_VERSION "1.11.0"
+#define PLUGIN_VERSION "1.12.0"
 // 1.11.0：引擎内联补丁用的 gamedata（addons/sourcemod/gamedata/witch_target_override.txt）
 #define WITCH_ENGINE_GAMEDATA "witch_target_override"
 // 补丁点编号（顺序只是为了数组下标，含义见下方 g_sEnginePatchName）
@@ -121,6 +135,8 @@ public Plugin myinfo =
 
 bool L4D2Version;
 int anim_ducking, anim_walk;
+// 1.12.0：受惊动作序列号（models/infected/anim_witch.mdl 第 30 条 killing_blow_display）
+#define WITCH_SEQ_STARTLE 30
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max) 
 {
 	EngineVersion test = GetEngineVersion();
@@ -158,6 +174,8 @@ float witch_burn_time;
 // 1.10.0 新增 ConVar：目标接力（不丢仇恨）
 ConVar g_hCvarKeepAggro, g_hCvarSkipIncapped, g_hCvarRetargetDelay;
 bool g_bKeepAggro, g_bSkipIncapped;
+ConVar g_hCvarDoubleStartleFix;
+bool   g_bDoubleStartleFix;         // 1.12.0：受惊动作连播两次的修复开关
 float g_fRetargetDelay;
 
 // 1.11.0 新增 ConVar：引擎内联补丁（合并自 LuxLuma/Left-4-fix 的
@@ -178,6 +196,10 @@ float ActionTime[MAXENTITY+1], EnemyTime[MAXENTITY+1], StuckTime[MAXENTITY+1], P
 bool bWitchScared[MAXENTITY+1], bWitchSit[MAXENTITY+1], bWitchFollowing[MAXENTITY+1];
 Handle BurnWitchTimer[MAXENTITY+1] = {null};
 bool ge_bInvalidTrace[MAXENTITY+1];
+// 1.12.0：ThinkPost 现在有三个地方会挂（OnEntityCreated / DelayHookWitch / StartHookWitch），
+// SDKHooks 对同一(实体,钩子)重复挂会真的存多条 → 每帧回调多次。
+// 用显式标志保证"每只女巫只挂一次"，解钩时同步清掉。
+bool g_bThinkHooked[MAXENTITY+1];
 bool g_bFakeBurnHit[MAXENTITY+1];   // 本插件自己发出去的那一记 0 伤害 DMG_BURN，不算真着火
 // 1.10.1 新增：假命中"灭火窗口"。引擎会把这一记 0 伤害 DMG_BURN 当成真的点燃
 // （m_bIsBurning=1 / FL_ONFIRE / 生成 entityflame 挂到 m_hEffectEntity），
@@ -217,6 +239,16 @@ public void OnPluginStart()
 	g_hCvarEnginePatch = CreateConVar("witch_target_override_engine_patch", "1", "1=打引擎补丁: 女巫取目标时永远用她自己记着的实体句柄(修同角色多人时锁定错人), 0=不打并还原原始字节", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hCvarPreventLoss = CreateConVar("witch_target_override_prevent_loss", "1", "1=打引擎补丁: 女巫寻路失败时不再上报失败(不会因为走不过去就丢目标), 0=不打并还原原始字节", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
+	// 1.12.0 新增：女巫"受惊动作播两次"修复（合并自 LuxLuma/Left-4-fix 的 Witch_Double_Startle_Fix）
+	// 现象：女巫被惊动时（尤其在游荡/走开途中）受惊动作 killing_blow_display 会连播两遍，
+	//       中间她僵在那里不动，玩家看到的是"抽一下、卡一下、再抽一下"。
+	// 上游修法：每帧检查 m_nSequence，一旦发现停在受惊序列就把 m_flCycle 顶到 1.0
+	//           —— 引擎看到循环已走完就会推进到下一个序列，第二遍不会再播。
+	// 序列号已核对：从 pak01_dir.vpk 解出 models/infected/anim_witch.mdl，
+	//   按 mstudioseqdesc_t 逐条解析 82 个序列，第 30 条 = killing_blow_display
+	//   （activity = OR_WITCH_KILL_DISPLAY），与上游代码里的 30 完全一致。
+	g_hCvarDoubleStartleFix = CreateConVar("witch_target_override_double_startle_fix", "1", "1=修女巫受惊动作连播两次(killing_blow_display 卡住), 0=不处理(上游原始行为)", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+
 	z_witch_burn_time = FindConVar("z_witch_burn_time");
 
 	GetCvars();
@@ -235,6 +267,7 @@ public void OnPluginStart()
 	g_hCvarRetargetDelay.AddChangeHook(ConVarChanged_Cvars);
 	g_hCvarEnginePatch.AddChangeHook(ConVarChanged_Cvars);
 	g_hCvarPreventLoss.AddChangeHook(ConVarChanged_Cvars);
+	g_hCvarDoubleStartleFix.AddChangeHook(ConVarChanged_Cvars);
 	z_witch_burn_time.AddChangeHook(ConVarChanged_Cvars);
 
 
@@ -297,6 +330,8 @@ public void ConVarChanged_Cvars(ConVar convar, const char[] oldValue, const char
 	{
 		ApplyEnginePatches();
 	}
+	// 1.12.0：double_startle_fix 只是读值开关，GetCvars() 已经同步好，
+	// 不需要碰引擎字节，也不用额外处理。
 }
 
 void GetCvars()
@@ -314,6 +349,7 @@ void GetCvars()
 	g_bKeepAggro = g_hCvarKeepAggro.BoolValue;
 	g_bSkipIncapped = g_hCvarSkipIncapped.BoolValue;
 	g_fRetargetDelay = g_hCvarRetargetDelay.FloatValue;
+	g_bDoubleStartleFix = (g_hCvarDoubleStartleFix != null) && g_hCvarDoubleStartleFix.BoolValue;
 	witch_burn_time = z_witch_burn_time.FloatValue;
 }
 
@@ -611,7 +647,7 @@ public Action DelayHookWitch(Handle timer, DataPack dp)
 	// 1.10.0：目标接力(不丢仇恨)必须对每只女巫都成立，所以 ThinkPost 无条件常驻；
 	// "主动跟随"只是 ThinkWitch 里的一个子模式，由 bWitchFollowing 单独开关。
 	// （原来只有抽中"跟随"几率的女巫才挂 ThinkPost，抽不中的女巫一旦丢了目标就没人管了）
-	SDKHook(witch, SDKHook_ThinkPost, ThinkWitch);
+	EnsureThinkHooked(witch);
 	ResetWitchAggro(witch);
 
 	// NOTE: ResetWitchAggro() 会把 g_bFollowAllowed 清成 false，所以赋值必须在它之后
@@ -637,6 +673,14 @@ public void OnEntityCreated(int entity, const char[] classname)
                 ge_bInvalidTrace[entity] = true;
         }
     }
+
+    // 1.12.0：女巫一创建就把 ThinkPost 挂上。
+    // 原来只靠 witch_spawn 事件里那个 0.5 秒的定时器挂钩，地固（map-placed）女巫或
+    // 插件晚加载时已经存在的女巫有可能漏挂 —— 漏挂就等于"受惊动作去重"对她们不生效。
+    // 这里提前挂上：ThinkWitch 在没有 bWitchFollowing 时会在受惊修复之后立刻返回，
+    // 不会改变原有行为，只是让受惊修复覆盖到剧本里的每一只女巫（与上游 OnEntityCreated 口径一致）。
+    if (StrEqual(classname, "witch", false))
+        EnsureThinkHooked(entity);
 }
 
 static bool IsTraceInvalidClass(const char[] classname)
@@ -662,6 +706,12 @@ void MarkExistingTraceEntities()
         GetEdictClassname(entity, classname, sizeof(classname));
         if (IsTraceInvalidClass(classname))
             ge_bInvalidTrace[entity] = true;
+
+        // 1.12.0：插件晚加载时，地图里已经存在的女巫不会走 OnEntityCreated，
+        // 这里补挂 ThinkPost —— 否则"受惊动作去重"对它们完全不生效。
+        // （既有逻辑本来也没给这批女巫挂钩，属于同一处历史缺口，一并补上。）
+        if (StrEqual(classname, "witch", false))
+            EnsureThinkHooked(entity);
     }
 }
 
@@ -671,7 +721,7 @@ public void OnEntityDestroyed(int entity)
 	if (!IsValidEntityIndex(entity))
 		return;
 
-	SDKUnhook(entity, SDKHook_ThinkPost, ThinkWitch);   // 1.10.0：ThinkPost 现在常驻，销毁时必须显式解掉
+	EnsureThinkUnhooked(entity);   // 1.10.0：ThinkPost 现在常驻，销毁时必须显式解掉
 	StopHookWitch(entity);
 	bWitchScared[entity] = false;
 	bWitchSit[entity] = false;
@@ -700,7 +750,7 @@ public void StartHookWitch(int witch)
 	SetVector(TargetDir[witch], GetRandomFloat(-1.0, 1.0), GetRandomFloat(-1.0, 1.0), 0.0);
 	SetVector(LastSetPos[witch], 0.0, 0.0, 0.0);
 	NormalizeVector(TargetDir[witch], TargetDir[witch]); 
-	SDKHook(witch, SDKHook_ThinkPost, ThinkWitch);
+	EnsureThinkHooked(witch);
 	bWitchFollowing[witch] = true;
 
 	if(GetEntProp(witch, Prop_Send, "m_nSequence") == anim_ducking)
@@ -830,8 +880,79 @@ void WitchKeepAggro(int witch, float time)
     }
 }
 
+/* 1.12.0：女巫"受惊动作播两次"修复（合并自 LuxLuma/Left-4-fix 的 Witch_Double_Startle_Fix）。
+ *
+ * 现象：女巫被惊动时，受惊动作会连播两遍，两遍之间她僵在原地不动（玩家看到的"抽一下、卡住、
+ *       再抽一下"）。根因是引擎在她处于"游荡/走开"状态被惊动时，NextThink 没及时把受惊动作
+ *       收尾，于是整个 killing_blow_display 被重播一次。
+ *
+ * 上游修法（原样保留）：每帧看 m_nSequence，一旦停在受惊序列就把 m_flCycle 顶到 1.0 ——
+ * 循环进度已到末尾，引擎就会推进到下一序列，第二遍不再播。
+ *
+ * 序列号核对（不是照抄，是实测验证过）：从 pak01_dir.vpk 取出 models/infected/anim_witch.mdl，
+ * 按 mstudioseqdesc_t 解析出全部 82 条序列，第 30 条 = killing_blow_display，
+ * activity = OR_WITCH_KILL_DISPLAY，与上游代码写死的 30 完全一致。
+ * 顺便也验证了本插件另一处序列假设：39 = Fire_Upperbody、44~51 = Shoved_*，都对得上。
+ *
+ * 与既有逻辑的关系：
+ *   - 只写 m_flCycle，不写 m_nSequence，不会和"主动跟随"里的蹲/走动作写入打架
+ *     （受惊序列 30 与 anim_ducking/anim_walk 是不同序列，互斥）。
+ *   - m_flCycle 只在 <1.0 时才写，避免每帧无谓地刷新 netprop。
+ *   - 用 ThinkPost（本插件本来就常驻挂它），写值发生在实体本人的 Think 之后，
+ *     不会被引擎当帧的动画推进覆盖掉。
+ */
+/* 幂等挂 ThinkPost：已经挂过就什么都不做。 */
+void EnsureThinkHooked(int witch)
+{
+	if (witch <= 0 || witch > MAXENTITY)
+		return;
+
+	if (g_bThinkHooked[witch])
+		return;
+
+	SDKHook(witch, SDKHook_ThinkPost, ThinkWitch);
+	g_bThinkHooked[witch] = true;
+}
+
+/* 幂等解钩。 */
+void EnsureThinkUnhooked(int entity)
+{
+	if (entity <= 0 || entity > MAXENTITY)
+		return;
+
+	if (!g_bThinkHooked[entity])
+		return;
+
+	SDKUnhook(entity, SDKHook_ThinkPost, ThinkWitch);
+	g_bThinkHooked[entity] = false;
+}
+
+void FixDoubleStartle(int witch)
+{
+	// L4D1 的 anim_witch 序列号表与 L4D2 完全不同（本插件两份常量都分开定义），
+	// 而上游这个修复只在 L4D2 上验证过，所以 L4D1 下直接不处理，避免写错序列。
+	if (!L4D2Version)
+		return;
+
+	// 已死亡/正在死亡的尸体不用管（m_iHealth <= 0 与上游 < 1 等价，且与本插件既有判死口径一致）
+	if (GetEntProp(witch, Prop_Data, "m_iHealth") <= 0)
+		return;
+
+	// 30 = killing_blow_display（OR_WITCH_KILL_DISPLAY）：受惊/尖叫动作
+	if (GetEntProp(witch, Prop_Send, "m_nSequence") != WITCH_SEQ_STARTLE)
+		return;
+
+	if (GetEntPropFloat(witch, Prop_Send, "m_flCycle") < 1.0)
+		SetEntPropFloat(witch, Prop_Send, "m_flCycle", 1.0);
+}
+
 public Action ThinkWitch(int witch)
 {
+	// 1.12.0：受惊动作去重。放最前面 —— 必须在所有 early-return 之前，
+	// 否则"没在跟随/坐在原地"的女巫（恰恰是最容易触发这个 bug 的那批）会被漏掉。
+	if (g_bDoubleStartleFix)
+		FixDoubleStartle(witch);
+
 	float time = GetEngineTime();
 	float duration = time-LastTime[witch];
 	if(duration>0.1) duration = 0.1;
@@ -1310,7 +1431,7 @@ void ResetWitchStates()
 	for (int entity = MaxClients + 1; entity <= maxents; entity++)
 	{
 		// 1.10.0：ThinkPost 现在对每只女巫常驻，不能再靠 bWitchFollowing 判断要不要解
-		SDKUnhook(entity, SDKHook_ThinkPost, ThinkWitch);
+		EnsureThinkUnhooked(entity);
 
 		bWitchScared[entity] = false;
 		bWitchSit[entity] = false;

@@ -27,7 +27,7 @@
 
 #define GAMEDATA "defib_fix"
 
-#define PLUGIN_VERSION	"2.0.1"
+#define PLUGIN_VERSION	"2.0.2"
 
 GlobalForward g_hForward_SurvivorDeathModelCreated;
 
@@ -48,6 +48,7 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	}
 	
 	g_hForward_SurvivorDeathModelCreated = new GlobalForward("L4D2_OnSurvivorDeathModelCreated", ET_Event, Param_Cell, Param_Cell);
+	RegPluginLibrary("Defib_Fix");   // upstream 有、本仓库此前漏了：没有它 LibraryExists("Defib_Fix") 恒为 false
 	return APLRes_Success;
 }
 
@@ -92,6 +93,7 @@ public void OnPluginStart()
 	if(!DHookEnableDetour(hDetour, true, DeathModelCreatePost))
 		SetFailState("Failed to detour 'CSurvivorDeathModel::Create'");
 	
+	delete hDetour;      // PR#9：hDetour 是局部变量，启用完必须释放，否则每张图/每次换图重载都漏一个句柄
 	delete hGamedata;
 	
 	CreateConVar("defib_fix_version", PLUGIN_VERSION, "", FCVAR_NOTIFY|FCVAR_DONTRECORD);
@@ -204,6 +206,11 @@ public MRESReturn DeathModelCreatePost(int pThis, Handle hReturn)
 {
 	int iDeathModel = DHookGetReturn(hReturn);
 	if(!iDeathModel)
+		return MRES_Ignored;
+
+	// PR#9：Create 可能被非玩家实体（或已断线的玩家）触发，g_iTempClient 此时无效，
+	// 直接 GetClientAbsOrigin 会报 "client not in game" 并返回 (0,0,0)，把死亡模型传送到原点。
+	if(g_iTempClient <= 0 || g_iTempClient > MaxClients || !IsClientInGame(g_iTempClient))
 		return MRES_Ignored;
 	
 	float vPos[3];

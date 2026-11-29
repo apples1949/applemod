@@ -11,6 +11,7 @@
 #define MENU_TIME               20
 #define VOTE_TIME               20
 #define L4D_TEAM_SPECTATE       1
+#define L4D_TEAM_INFECTED       3	 // 感染者阵营(设置谁玩坦克只对感染者开放)
 #define MAX_CAMPAIGN_LIMIT      64
 #define READY_RESTART_MAP_DELAY 2
 
@@ -47,6 +48,7 @@ enum voteType
 	forcespectate,
 	forcedellobby,
 	forcestartgame,
+	settank,
 	hud,
 }
 
@@ -105,6 +107,7 @@ ConVar VotensKickED;
 ConVar VotensForceSpectateED;
 ConVar VotenForceDelLobby;
 ConVar VotensForceStartGameED;
+ConVar VotensSetTankED;
 ConVar VotensHudED;
 ConVar g_hCvarPlayerLimit;
 ConVar g_hKickImmueAccess;
@@ -114,7 +117,7 @@ ConVar hvotedelay_time;
 int	 g_iCvarPlayerLimit;
 float g_fLimit;
 bool VotensHpE_D, VotensAlltalkE_D, VotensRestartmapE_D, VotensMapE_D, VotensMap2E_D;
-bool g_bEnable, g_bVotensKickED, g_bVotensForceSpectateED, g_bVotenForceDelLobby, VotensForceStartGameE_D, VotensHudE_D;
+bool g_bEnable, g_bVotensKickED, g_bVotensForceSpectateED, g_bVotenForceDelLobby, VotensForceStartGameE_D, VotensHudE_D, g_bVotensSetTankED;
 char g_sKickImmueAccesslvl[16];
 int	 iforcespectate_penalty;
 int	 ivotedelay_time;
@@ -182,6 +185,7 @@ public void OnPluginStart()
 	RegConsoleCmd("votesforcedellobby", Command_Votesforcedellobby);
 	RegConsoleCmd("votesforcestartgame", Command_Votesforcestartgame);
 	RegConsoleCmd("voteshud", Command_VoteHud);
+	RegConsoleCmd("votessettank", Command_VotesSetTank);
 	RegConsoleCmd("votesmap", Command_VotesMap, "votesmap <地图名|战役序号|关键字> - 直接发起更换到指定地图的投票");
 	RegAdminCmd("sm_restartmap", CommandRestartMap, ADMFLAG_CHANGEMAP, "sm_restartmap - changelevels to the current map");
 	RegAdminCmd("sm_rs", CommandRestartMap, ADMFLAG_CHANGEMAP, "sm_restartmap - changelevels to the current map");
@@ -199,8 +203,9 @@ public void OnPluginStart()
 	VotensED			   = CreateConVar("l4d_Votens", "1", "如果为0，则关闭此插件，反之开启", FCVAR_NOTIFY);
 	VotensKickED		   = CreateConVar("l4d_VotesKickED", "1", "如果为1，则开启投票踢出玩家选项", FCVAR_NOTIFY);
 	VotensForceSpectateED  = CreateConVar("l4d_VotesForceSpectateED", "1", "如果为1，则开启投票强制玩家旁观选项", FCVAR_NOTIFY);
-	VotenForceDelLobby	   = CreateConVar("l4d_VotesForceDelLobby", "1", "如果为1,则开启投票删除大厅选项", FCVAR_NOTIFY);
-	VotensForceStartGameED = CreateConVar("l4d_VotesForceStartGame", "1", "如果为1，则开启投票强制开始游戏选项", FCVAR_NOTIFY);
+	VotenForceDelLobby	   = CreateConVar("l4d_VotesForceDelLobby", "0", "如果为1,则开启投票删除大厅选项", FCVAR_NOTIFY);
+	VotensForceStartGameED = CreateConVar("l4d_VotesForceStartGame", "0", "如果为1，则开启投票强制开始游戏选项", FCVAR_NOTIFY);
+	VotensSetTankED		   = CreateConVar("l4d_VotesSetTank", "1", "如果为1，则开启投票设置谁玩坦克选项(仅感染者可见/可发起)", FCVAR_NOTIFY);
 	VotensHudED			   = CreateConVar("l4d_VotensHudED", "1", "如果为1，则开启投票开关顶部HUD选项", FCVAR_NOTIFY);
 	g_hCvarPlayerLimit	   = CreateConVar("sm_vote_player_limit", "2", "当有多少玩家才能启动插件", FCVAR_NOTIFY);
 	g_hKickImmueAccess	   = CreateConVar("l4d_VotesKick_immue_access_flag", "z", "有这些标识的玩家不会被投票踢出以及强制旁观(无内容=所有人, -1:没有人)", FCVAR_NOTIFY);
@@ -223,6 +228,7 @@ public void OnPluginStart()
 	VotensForceSpectateED.AddChangeHook(ConVarChanged_Cvars);
 	VotenForceDelLobby.AddChangeHook(ConVarChanged_Cvars);
 	VotensForceStartGameED.AddChangeHook(ConVarChanged_Cvars);
+	VotensSetTankED.AddChangeHook(ConVarChanged_Cvars);
 	VotensHudED.AddChangeHook(ConVarChanged_Cvars);
 	g_hCvarPlayerLimit.AddChangeHook(ConVarChanged_Cvars);
 	g_hKickImmueAccess.AddChangeHook(ConVarChanged_Cvars);
@@ -250,6 +256,7 @@ void GetCvars()
 	g_bVotensForceSpectateED = VotensForceSpectateED.BoolValue;
 	g_bVotenForceDelLobby	= VotenForceDelLobby.BoolValue;
 	VotensForceStartGameE_D = VotensForceStartGameED.BoolValue;
+	g_bVotensSetTankED		= VotensSetTankED.BoolValue;
 	VotensHudE_D			= VotensHudED.BoolValue;
 	g_bEnable				= VotensED.BoolValue;
 	g_hKickImmueAccess.GetString(g_sKickImmueAccesslvl, sizeof(g_sKickImmueAccesslvl));
@@ -459,16 +466,28 @@ public Action Command_Votes(int client, int args)
 
 	Menu menu = new Menu(Votes_Menu);
 	menu.SetTitle("投票菜单");
-	menu.AddItem("hp", VotensHpE_D ? "全体回血" : "全体回血 (禁用中)");
-	menu.AddItem("alltalk", VotensAlltalkE_D ? "调整全体语音" : "调整全体语音 (禁用中)");
-	menu.AddItem("restartmap", VotensRestartmapE_D ? "重置当前地图" : "重置当前地图 (禁用中)");
-	menu.AddItem("map", VotensMapE_D ? "投票更换官图" : "投票更换官图 (禁用中)");
-	menu.AddItem("map2", VotensMap2E_D ? "投票更换三方图" : "投票更换三方图 (禁用中)");
-	menu.AddItem("punish", (g_bVotensKickED || g_bVotensForceSpectateED) ? "踢出或旁观玩家" : "踢出或旁观玩家 (禁用中)");
-	menu.AddItem("dellobby", g_bVotenForceDelLobby ? "强制删除游戏大厅" : "强制删除游戏大厅 (禁用中)");
-	menu.AddItem("forcestart", (VotensForceStartGameE_D && !IsGameLive()) ? "强制开始游戏" : "强制开始游戏 (禁用中)");
-	menu.AddItem("hud", VotensHudE_D ? "开关顶部HUD" : "开关顶部HUD (禁用中)");
+	// 禁用的项目直接不加入菜单(不再显示"禁用中")
+	if (VotensHpE_D) menu.AddItem("hp", "全体回血");
+	if (VotensAlltalkE_D) menu.AddItem("alltalk", "调整全体语音");
+	if (VotensRestartmapE_D) menu.AddItem("restartmap", "重置当前地图");
+	if (VotensMapE_D) menu.AddItem("map", "投票更换官图");
+	if (VotensMap2E_D) menu.AddItem("map2", "投票更换三方图");
+	if (g_bVotensKickED || g_bVotensForceSpectateED) menu.AddItem("punish", "踢出或旁观玩家");
+	if (g_bVotenForceDelLobby) menu.AddItem("dellobby", "强制删除游戏大厅");
+	if (VotensForceStartGameE_D && !IsGameLive()) menu.AddItem("forcestart", "强制开始游戏");
+	// 设置谁玩坦克: 只对感染者显示(非感染者看不到这一项)
+	if (game_l4d2 && g_bVotensSetTankED && GetClientTeam(client) == L4D_TEAM_INFECTED) menu.AddItem("settank", "设置谁玩坦克");
+	if (VotensHudE_D) menu.AddItem("hud", "开关顶部HUD");
 	menu.ExitButton = true;
+
+	// 所有项目都被禁用时的兜底: 提示并关掉菜单, 不显示空菜单
+	if (menu.ItemCount == 0)
+	{
+		delete menu;
+		CPrintToChat(client, "[{olive}VOTE{default}]所有投票项目都已被服务器禁用");
+		return Plugin_Handled;
+	}
+
 	menu.Display(client, MENU_TIME);
 
 	return Plugin_Handled;
@@ -579,6 +598,19 @@ public int Votes_Menu(Menu menu, MenuAction action, int client, int itemNum)
 			else
 			{
 				FakeClientCommand(client, "votesforcestartgame");
+			}
+		}
+		else if (StrEqual(item, "settank"))
+		{
+			// 双重保险: 菜单项本身只给感染者, 这里再拦一次
+			if (!g_bVotensSetTankED || GetClientTeam(client) != L4D_TEAM_INFECTED)
+			{
+				CPrintToChat(client, "[{olive}VOTE{default}]设置谁玩坦克已禁用");
+				FakeClientCommand(client, "sm_votes");
+			}
+			else
+			{
+				FakeClientCommand(client, "votessettank");
 			}
 		}
 		else if (StrEqual(item, "hud"))
@@ -806,6 +838,207 @@ public Action Command_Votesforcestartgame(int client, int args)
 	return Plugin_Handled;
 }
 
+// ====================================================
+// 设置谁玩坦克 (仅感染者可发起, 候选也只能是其他感染者)
+// ====================================================
+public Action Command_VotesSetTank(int client, int args)
+{
+	if (client == 0 || client > MaxClients)
+	{
+		return Plugin_Handled;
+	}
+
+	if (!game_l4d2)
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]设置谁玩坦克只在 L4D2 里可用");
+		return Plugin_Handled;
+	}
+
+	if (!g_bEnable || !g_bVotensSetTankED)
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]设置谁玩坦克已被服务器禁用");
+		return Plugin_Handled;
+	}
+
+	// 命令入口也要拦: 非感染者直接手打命令同样拒绝
+	if (GetClientTeam(client) != L4D_TEAM_INFECTED)
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]只有感染者才能发起设置谁玩坦克的投票");
+		return Plugin_Handled;
+	}
+
+	if (!TestVoteDelay(client)) return Plugin_Handled;
+	if (!CanStartVotes(client)) return Plugin_Handled;
+
+	CreateVoteSetTankTargetMenu(client);
+	return Plugin_Handled;
+}
+
+// 候选: 除自己以外的其他感染者玩家
+void CreateVoteSetTankTargetMenu(int client)
+{
+	Menu menu = new Menu(Menu_VoteSetTankTarget);
+	menu.SetTitle("请选择要让谁玩坦克");
+
+	char sUserId[32];
+	char sName[MAX_NAME_LENGTH];
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (i == client) continue;
+		if (!IsClientInGame(i) || IsFakeClient(i)) continue;
+		if (GetClientTeam(i) != L4D_TEAM_INFECTED) continue;
+
+		Format(sUserId, sizeof(sUserId), "%d", GetClientUserId(i));
+		if (GetClientName(i, sName, sizeof(sName)))
+			menu.AddItem(sUserId, sName);
+	}
+
+	// 没有其他感染者可选时给提示, 不显示空菜单
+	if (menu.ItemCount == 0)
+	{
+		delete menu;
+		CPrintToChat(client, "[{olive}VOTE{default}]没有其他感染者玩家可以选择");
+		return;
+	}
+
+	menu.ExitBackButton = true;
+	menu.ExitButton	   = true;
+	menu.Display(client, MENU_TIME);
+}
+
+public int Menu_VoteSetTankTarget(Menu menu, MenuAction action, int client, int param2)
+{
+	if (action == MenuAction_Select)
+	{
+		if (!IsClientInGame(client)) return 0;
+
+		char sInfo[32];
+		if (!menu.GetItem(param2, sInfo, sizeof(sInfo))) return 0;
+
+		int player = GetClientOfUserId(StringToInt(sInfo));
+		if (player <= 0 || !IsClientInGame(player) || IsFakeClient(player))
+		{
+			CPrintToChat(client, "[{olive}VOTE{default}]该玩家已不在游戏中, 请重新选择!");
+			CreateVoteSetTankTargetMenu(client);
+			return 0;
+		}
+
+		if (player == client || GetClientTeam(player) != L4D_TEAM_INFECTED)
+		{
+			CPrintToChat(client, "[{olive}VOTE{default}]该玩家已不是感染者, 请重新选择!");
+			CreateVoteSetTankTargetMenu(client);
+			return 0;
+		}
+
+		StartSetTankVote(client, player);
+	}
+	else if (action == MenuAction_Cancel)
+	{
+		if (param2 == MenuCancel_ExitBack)
+			FakeClientCommand(client, "sm_votes");
+	}
+	else if (action == MenuAction_End)
+	{
+		delete menu;
+	}
+	return 0;
+}
+
+// 发起投票: 只有感染者阵营参与
+void StartSetTankVote(int client, int target)
+{
+	if (!IsClientInGame(client) || !IsClientInGame(target)) return;
+	if (GetClientTeam(client) != L4D_TEAM_INFECTED || GetClientTeam(target) != L4D_TEAM_INFECTED) return;
+
+	// 菜单打开期间 cvar 可能被关掉
+	if (!g_bVotensSetTankED)
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]设置谁玩坦克已被服务器禁用");
+		return;
+	}
+
+	if (!TestVoteDelay(client)) return;
+	if (!CanStartVotes(client)) return;
+
+	char sTargetName[MAX_NAME_LENGTH];
+	GetClientName(target, sTargetName, sizeof(sTargetName));
+
+	char sSteamId[35];
+	GetClientAuthId(client, AuthId_Steam2, sSteamId, sizeof(sSteamId));
+
+	char sNameEsc[MAX_NAME_LENGTH];
+	EscapePercent(sTargetName, sNameEsc, sizeof(sNameEsc));
+
+	char sArgument[192];
+	Format(sArgument, sizeof(sArgument), "是否让 %s 玩坦克?", sNameEsc);
+
+	char sPassText[128];
+	Format(sPassText, sizeof(sPassText), "换人玩坦克: %s", sNameEsc);
+
+	LogMessage("%N(%s) 发起投票: 设置 %s 玩坦克", client, sSteamId, sTargetName);
+	CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}发起投票: {blue}设置 %s 玩坦克{default}, 只有感染者可以参与投票", client, sTargetName);
+
+	StartVote(client, settank, sArgument, sPassText, VoteBroadcast_Team, BuiltinVoteType_Custom_YesNo, GetClientUserId(target), sTargetName);
+}
+
+// 投票通过后: 把场上坦克交给目标感染者
+void ApplySetTankVote()
+{
+	// 两个 native 在 left4dhooks 里是 optional, 先做运行期可用性校验
+	if (GetFeatureStatus(FeatureType_Native, "L4D2_GetTankCount") != FeatureStatus_Available
+		|| GetFeatureStatus(FeatureType_Native, "L4D_ReplaceTank") != FeatureStatus_Available)
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]服务器缺少更换坦克的功能, 设置坦克已取消");
+		LogMessage("设置坦克投票失败: L4D2_GetTankCount / L4D_ReplaceTank 不可用");
+		return;
+	}
+
+	// 场上没有坦克(已死/已结束) -> 只提示, 不执行
+	if (L4D2_GetTankCount() <= 0)
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]当前场上没有坦克(坦克已结束), 设置坦克已取消");
+		LogMessage("设置坦克投票失败: 场上没有坦克");
+		return;
+	}
+
+	// 找出当前正在控制坦克的玩家
+	int tank = 0;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || !IsPlayerAlive(i)) continue;
+		if (GetClientTeam(i) != L4D_TEAM_INFECTED) continue;
+		if (GetEntProp(i, Prop_Send, "m_zombieClass") != 8) continue;
+		tank = i;
+		break;
+	}
+
+	if (tank <= 0)
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]找不到当前的坦克, 设置坦克已取消");
+		LogMessage("设置坦克投票失败: 找不到坦克实体");
+		return;
+	}
+
+	// 投票期间目标可能已离线/换队
+	int target = GetClientOfUserId(g_ActiveVote.targetUserId);
+	if (target <= 0 || !IsClientInGame(target) || IsFakeClient(target) || GetClientTeam(target) != L4D_TEAM_INFECTED)
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]目标玩家已离线或不再是感染者, 设置坦克已取消");
+		LogMessage("设置坦克投票失败: 目标玩家 %s 无效", g_ActiveVote.targetName);
+		return;
+	}
+
+	if (tank == target)
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]%s 已经是坦克了, 无需更换", g_ActiveVote.targetName);
+		return;
+	}
+
+	L4D_ReplaceTank(tank, target);
+	CPrintToChatAll("[{olive}VOTE{default}]坦克已从 {olive}%N {default}交给 {olive}%N{default}", tank, target);
+	LogMessage("设置坦克投票通过: %N -> %N", tank, target);
+}
+
 public Action Command_VoteHud(int client, int args)
 {
 	if (g_bEnable && VotensHudE_D)
@@ -961,6 +1194,13 @@ void CreateVotePunishActionMenu(int client)
 	menu.SetTitle("踢出或旁观玩家");
 	menu.AddItem("kick", g_bVotensKickED ? "踢出玩家" : "踢出玩家 (禁用中)");
 	menu.AddItem("spectate", g_bVotensForceSpectateED ? "强制玩家旁观" : "强制玩家旁观 (禁用中)");
+	// 两个都禁用时不显示空菜单
+	if (!g_bVotensKickED && !g_bVotensForceSpectateED)
+	{
+		delete menu;
+		CPrintToChat(client, "[{olive}VOTE{default}]踢出玩家和强制玩家旁观都已禁用");
+		return;
+	}
 	menu.ExitBackButton = true;
 	menu.ExitButton	   = true;
 	menu.Display(client, MENU_TIME);
@@ -1853,6 +2093,10 @@ public Action COLD_DOWN(Handle timer, int generation)
             }
         }
 
+		case settank:
+		{
+			ApplySetTankVote();
+		}
 		case forcedellobby:
 		{
 			L4D_LobbyUnreserve();

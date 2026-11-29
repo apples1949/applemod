@@ -156,11 +156,22 @@ public Action OnClientSayCommand(int client, const char[] command, const char[] 
     // 个人屏蔽插件可用时，询问它是否有接收者屏蔽了发言者
     bool bBeBlock = HasBeBlock();
 
-    // 有接收者屏蔽了发言者时，即使发言者隐藏了称号也必须由本插件输出，
-    // 否则消息会退回游戏原版显示，绕过接收者过滤。
+    bool bTeamChat = StrEqual(command, "say_team");
+
+    // 发言者隐藏了称号（sm_toggletags）时，正常情况下交给游戏原版显示。
+    // 但有两件事必须由本插件接管，否则会出错或缺功能：
+    //
+    //  ① 队伍聊天：本服规则是「旁观者可看两队的队内聊天」，这条规则由本插件
+    //     在 PrintTaggedChatMessage 里实现（旁观者 iTeam == 1 不 continue）。
+    //     游戏原版只发给同队，放行就等于旁观者看不到该玩家的队内聊天。
+    //     bequiet 以前替我们补这份转发，但它同时又被加载时会给已带称号的玩家
+    //     再补一份 —— 那就是「旁观时双重发言」。现在统一由本插件分发队内聊天，
+    //     bequiet 在有 hextags 时不再转发（见 bequiet_edi.sp），两边各司其职。
+    //
+    //  ② 有接收者屏蔽了发言者：必须走本插件输出才能按接收者过滤（l4d_beblock），
+    //     放行会退回游戏原版显示，绕过屏蔽。
     bool bForcePrint = (bUseTags == false)
-        && bBeBlock
-        && BeBlock_HasChatBlocker(client, StrEqual(command, "say_team"));
+        && (bTeamChat || (bBeBlock && BeBlock_HasChatBlocker(client, bTeamChat)));
 
     char sChatCommand[64];
     char sArguments[MAXLENGTH_MESSAGE];

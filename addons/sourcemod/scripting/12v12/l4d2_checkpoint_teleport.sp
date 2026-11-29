@@ -24,6 +24,38 @@
  *                         + targetname（c5m2_park 的 finale_decon_trigger）才
  *                         找到它，这里改成通用侦测，不写死任何地图名。
  *
+ *  1.3.2（2026-11-29，服主："禁用地图中途集合点倒计时 只保留关底安全屋和救援区域的传送倒计时"）：
+ *  **中途集合点彻底不再倒计时/传送**。之前倒计时对三类区域一视同仁，现在只保留两类：
+ *    · 保留：AREA_SAFEROOM（关底安全屋）、AREA_RESCUE（救援区）；
+ *    · 停用：AREA_CHECKPOINT（固定点表里的中途集合点，如 c1m4 电梯 / c3m1 渡轮）、
+ *      AREA_MECHANISM（锁住的 func_button 机关）、AREA_TEAMTRIGGER（全员进入才开门的
+ *      触发体积）。
+ *
+ *  实现上是一处**单一闸门**：StartCountdown() 入口用现成的 IsSafeAreaType(type) 判断，
+ *  非安全区类型直接静默 return false。因为所有倒计时（每秒检测 Timer_Monitor、
+ *  管理员 sm_cptele_force）都只从这一个函数启动，所以不会有漏掉的路径。
+ *  闸门位置在 g_bCountingDown / g_iActiveArea / g_iSecondsLeft / g_hCountdown 全部赋值
+ *  **之前** —— 这点是硬约束，否则会留下「g_bCountingDown=true 却没有 timer」的脏状态，
+ *  整张图从此再也不起倒计时。
+ *
+ *  连带改动（避免空转与假成功）：
+ *    · StartCountdown 返回值由 void 改为 bool，Timer_Monitor 只在真的起了倒计时时才
+ *      break —— 否则排在前面的中途集合点人数达标会打断扫描，把后面的安全屋饿死；
+ *    · Timer_Monitor 里这一 tick 直接跳过非安全区类型，不再每秒空算 RequiredCount；
+ *    · sm_cptele_force 选中中途集合点时明确回「倒计时已停用」，不再假报"已开始倒计时"。
+ *
+ *  刻意保留、但已不可达的代码（不删，只标注）：FinishCheckpointGathered /
+ *  IsCheckpointGatherComplete / HasCoreSurvivor / checkpoint 的 teleport_all 分支 /
+ *  OpenAreaMechanism 里 MEchanism 与 TEAMTRIGGER 两个分支 / UnlockTriggerPartnerDoors。
+ *  它们现在没有任何调用路径能到达；留着是为了万一服主要回滚，改动只在这一个闸门上。
+ *
+ *  中途集合点那批 cvar **全部保留**（现有 cfg 里还有 confogl_addcvar 行，删掉会变成
+ *  未知 cvar 告警），只在描述里补了「【1.3.2 起】…本项当前不生效」。
+ *  进入提示（l4d2_cptele_enter_notice / UpdateEnterNotices）**没有动**，它不是倒计时的一部分。
+ *
+ *  完全没动：安全屋/救援区的既有行为（安全门开关、ScheduleSaferoomDoorFix、
+ *  rescue_force、g_bRescueReady 门控、bEscape 判断、FindLastChangelevel 选点）。
+ *
  *  1.3.1（2026-11-28，服主："改成正常传到集合点"）：**传送不再跳过任何人**。
  *  原来那条「倒计时期间到过又离开的人，倒计时结束不再被传送回来」的跳过逻辑已**删除**：
  *  现在只要是存活生还者、且此刻不在集合点区域内，就一律正常传送到集合点。
@@ -189,7 +221,7 @@
 #include <sdktools>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION      "1.3.1"
+#define PLUGIN_VERSION      "1.3.2"
 
 #define SOUND_COUNTDOWN     "buttons/blip1.wav"
 
@@ -525,43 +557,47 @@ public void OnPluginStart()
 		"1=全员都在安全屋体积内后，把门关回去并向 info_changelevel 补发一次 CheckpointDoorClosed（引擎本来靠门关闭触发换图，传送没人去关门）。0=只做 Open，不补发关门事件",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
-	// ---- 中途集合点（AREA_CHECKPOINT）专用的一组 cvar，全部只影响这一类区域 ----
+	/* ---- 中途集合点专用的一组 cvar ----------------------------------------
+	 * 【1.3.2 服主要求】中途集合点的倒计时已**整体停用**（只保留关底安全屋与救援区）。
+	 * 下面这些 cvar **刻意保留不删**：现有 12v12 / 8v8 的 cfg 里仍有对应的
+	 * confogl_addcvar 行，删掉会变成「未知 cvar」告警。它们现在只是惰性参数，
+	 * 描述里都补了一句「当前不生效」，免得服主以为改了有用。 */
 	g_cvCpPercent = CreateConVar("l4d2_cptele_checkpoint_percent", "50",
-		"[中途集合点] 到齐比例（%）。安全屋/救援点仍用 l4d2_cptele_percent",
+		"[中途集合点] 到齐比例（%）。安全屋/救援点仍用 l4d2_cptele_percent。【1.3.2 起】中途集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 1.0, true, 100.0);
 
 	g_cvCpTime = CreateConVar("l4d2_cptele_checkpoint_time", "30",
-		"[中途集合点] 到达比例达标后的倒计时秒数，倒计时结束时传送未到达的生还者并开启机关。默认 30",
+		"[中途集合点] 到达比例达标后的倒计时秒数，倒计时结束时传送未到达的生还者并开启机关。默认 30。【1.3.2 起】中途集合点倒计时已停用，本项当前不生效（安全屋/救援区用 l4d2_cptele_time）",
 		FCVAR_NOTIFY, true, 1.0, true, 600.0);
 
 	g_cvCpFinishAllSeen = CreateConVar("l4d2_cptele_checkpoint_finish_all_seen", "1",
-		"[中途集合点] 1=本次倒计时期间所有当前存活的生还者都到过该集合点时，立刻结束倒计时并开机关；仅在 l4d2_cptele_skip_seen 1 时生效。0=集合完毕也把倒计时走满。安全屋/救援点不受影响",
+		"[中途集合点] 1=本次倒计时期间所有当前存活的生还者都到过该集合点时，立刻结束倒计时并开机关；仅在 l4d2_cptele_skip_seen 1 时生效。0=集合完毕也把倒计时走满。安全屋/救援点不受影响。【1.3.2 起】中途集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_cvCpTeleportAll = CreateConVar("l4d2_cptele_checkpoint_teleport_all", "1",
-		"[中途集合点] 1=倒计时结束时把全体存活生还者都传送到落点（解决半径判定把远处队友误判为已到、只传少数人的问题）；0=只传判定在区域外的人。安全屋/救援点不受影响",
+		"[中途集合点] 1=倒计时结束时把全体存活生还者都传送到落点（解决半径判定把远处队友误判为已到、只传少数人的问题）；0=只传判定在区域外的人。安全屋/救援点不受影响。【1.3.2 起】中途集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_cvPauseWhenEmpty = CreateConVar("l4d2_cptele_pause_when_empty", "1",
-		"[中途集合点] 1=倒计时期间集合点内没有任何存活生还者时暂停倒计时（保留剩余秒数），等人进去后自动继续；0=不暂停",
+		"[中途集合点] 1=倒计时期间集合点内没有任何存活生还者时暂停倒计时（保留剩余秒数），等人进去后自动继续；0=不暂停。【1.3.2 起】中途集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_cvCpCoreRadius = CreateConVar("l4d2_cptele_checkpoint_core_radius", "200.0",
-		"[中途集合点] 半径判定的集合点在起倒计时前，至少要有一名存活生还者离判定中心这么近（HU，三维距离）才算「真的到过机关旁边」，否则不起倒计时。预设里用 square 方框或触发体积判定的区域不受影响。0=关闭该门槛",
+		"[中途集合点] 半径判定的集合点在起倒计时前，至少要有一名存活生还者离判定中心这么近（HU，三维距离）才算「真的到过机关旁边」。预设里用 square 方框或触发体积判定的区域不受影响。0=关闭该门槛。【1.3.2 起】中途集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 0.0, true, 2000.0);
 
 	g_cvSkipSeen = CreateConVar("l4d2_cptele_skip_seen", "1",
-		"[1.3.1 起仅兼容] 传送已改为所有不在集合点里的存活生还者一律正常传送到集合点，本开关不再跳过任何人；现在只作为 l4d2_cptele_checkpoint_finish_all_seen 的总闸（设 0 会连带关掉「全员集合完毕提前结束倒计时」）",
+		"[1.3.1 起仅兼容] 传送已改为所有不在集合点里的存活生还者一律正常传送到集合点，本开关不再跳过任何人；只作为 l4d2_cptele_checkpoint_finish_all_seen 的总闸。【1.3.2 起】中途集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_cvMechSkipMaps = CreateConVar("l4d2_cptele_mech_skip_maps", "c1m1_hotel,c2m4_barns",
-		"这些地图上不把「机关」当集合点（逗号分隔地图名，不带空格）。默认 c1m1_hotel,c2m4_barns（服主要求：这两处机关不触发传送）。留空=所有地图都允许机关集合点",
+		"这些地图上不把「机关」当集合点（逗号分隔地图名，不带空格）。默认 c1m1_hotel,c2m4_barns（服主要求：这两处机关不触发传送）。留空=所有地图都允许机关集合点。【1.3.2 起】机关集合点倒计时已停用，本项当前不生效（该表仍会挡住固定点表里的中途集合点）",
 		FCVAR_NOTIFY);
 
 	// 合并自 alasfourom 对 c5m2_park finale_decon_trigger 的处理：
 	// 非终局图上「要求整队进入才开门」的 trigger_multiple 也当作集合点。
 	g_cvMechTeamTrigger = CreateConVar("l4d2_cptele_mech_teamtrigger", "1",
-		"1=把非终局图上 m_iEntireTeam==2 的 trigger_multiple（如 c5m2 除污门这类「全员进入才开门」的装置）也当作机关集合点。0=不处理",
+		"1=把非终局图上 m_iEntireTeam==2 的 trigger_multiple（如 c5m2 除污门这类「全员进入才开门」的装置）也当作机关集合点。0=不处理。【1.3.2 起】团队触发集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	// 【服主已批准】团队触发集合点（c5m2 型「全员进入才开门」）倒计时结束时，
@@ -572,7 +608,7 @@ public void OnPluginStart()
 	// 门就一直锁着 —— 只发 unlock（不发 Open、不改 spawnflags、不碰安全门）。
 	// 默认 1（服主明确允许）；不想让插件碰任何门时置 0，行为退回未合并前。
 	g_cvTeamTriggerUnlock = CreateConVar("l4d2_cptele_mech_teamtrigger_unlock", "1",
-		"1=团队触发集合点（c5m2 除污门这类全员进入装置）倒计时结束时，对附近被锁住的 prop_door_rotating/func_door 发一次 unlock（只解锁，不强制开门、不碰安全门）。0=不碰任何门",
+		"1=团队触发集合点（c5m2 除污门这类全员进入装置）倒计时结束时，对附近被锁住的 prop_door_rotating/func_door 发一次 unlock（只解锁，不强制开门、不碰安全门）。0=不碰任何门。【1.3.2 起】团队触发集合点倒计时已停用，本项当前不生效",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	// 地图过滤支持中途改（改完立刻按新值生效）
@@ -1175,8 +1211,8 @@ void RegisterMechanism(int caller, int activator)
 
 	if (g_cvChat.BoolValue && activator > 0 && activator <= MaxClients && IsClientInGame(activator))
 	{
-		PrintToChatAll("\x05[集合点]\x01 机关按钮已被按下，需要 %d%% 的生还者到场（%d 秒倒计时）。",
-			g_cvPercent.IntValue, g_cvTime.IntValue);
+		/* 【1.3.2】机关集合点不再倒计时，这里不能再对玩家说「N 秒倒计时」。 */
+		PrintToChatAll("\x05[集合点]\x01 机关按钮已被按下（机关集合点倒计时已停用，本按钮不会触发传送）。");
 	}
 }
 
@@ -1335,6 +1371,21 @@ public Action Timer_Monitor(Handle timer)
 			continue;
 		}
 
+		/* 【1.3.2 服主要求】只保留关底安全屋 / 救援区的倒计时。
+		 * 中途集合点（AREA_CHECKPOINT / AREA_MECHANISM / AREA_TEAMTRIGGER）本 tick
+		 * 直接跳过，不再参与比例判定。为什么不只靠 StartCountdown 里的闸门：
+		 * 那处闸门每个 tick 都会被命中一次，verbose 一开就是每秒一行的刷屏，
+		 * 而且白白算 RequiredCount / 首播文案的路径。真正的**权威闸门仍然在
+		 * StartCountdown 里**（管理员 sm_cptele_force 等其它入口都靠它兜底），
+		 * 这里只是「不再去找不该倒计时的区域」。
+		 *
+		 * 上面 AREA_TEAMTRIGGER「全员到齐交给游戏自己开」那段特意保留在跳过之前：
+		 * 它不依赖倒计时，语义是「游戏自己会开门，我们别插手」，仍然成立。 */
+		if (!IsSafeAreaType(g_iAreaType[i]))
+		{
+			continue;
+		}
+
 		if (reached >= need)
 		{
 			/* 原版 checkpoint_core_radius 门槛：半径判定的中途集合点，
@@ -1347,27 +1398,61 @@ public Action Timer_Monitor(Handle timer)
 				continue;
 			}
 
-			StartCountdown(i, reached, total, need);
-			break;
+			/* 【1.3.2】StartCountdown 现在返回「是否真的起了倒计时」。中途集合点会被
+			 * 闸门静默拒绝，此时**不能** break —— 否则排在前面的中途集合点一旦
+			 * 人数达标就会打断本 tick 的扫描，排在它后面的安全屋/救援区就再也轮不到
+			 * 起倒计时（表现为「关底不倒计时了」这种最难查的连带 bug）。 */
+			if (StartCountdown(i, reached, total, need))
+			{
+				break;
+			}
 		}
 	}
 
 	return Plugin_Continue;
 }
 
-void StartCountdown(int index, int reached, int total, int need)
+bool StartCountdown(int index, int reached, int total, int need)
 {
 	if (g_bCountingDown)
 	{
-		return;
+		return false;
 	}
 
 	int type = g_iAreaType[index];
+
+	/* 【1.3.2 服主要求】闸门：**只允许关底安全屋（AREA_SAFEROOM）与救援区
+	 * （AREA_RESCUE）起倒计时**。地图中途的集合点 —— 固定点表里的
+	 * AREA_CHECKPOINT、机关按钮 AREA_MECHANISM、团队触发体积 AREA_TEAMTRIGGER
+	 * —— 一律静默返回，不再倒计时，因此也不会再传送。
+	 *
+	 * 为什么放在这个入口而不是逐个改调用点：StartCountdown 是**唯一**的倒计时
+	 * 起点（每秒检测 Timer_Monitor、管理员 sm_cptele_force 都走它），改这一处
+	 * 就没有漏掉的路径。
+	 *
+	 * 硬约束：必须在 g_bCountingDown / g_iActiveArea / g_iSecondsLeft / 首播文案 /
+	 * g_hCountdown 之前返回。否则会留下「g_bCountingDown=true 但没有任何 timer」
+	 * 的脏状态 —— 整张图从此再也不起倒计时（Timer_Monitor 会一直以为在倒计时中）。 */
+	if (!IsSafeAreaType(type))
+	{
+		if (g_cvVerbose.BoolValue)
+		{
+			char sGateType[32];
+
+			GetAreaTypeName(type, sGateType, sizeof(sGateType));
+
+			PrintToServer("[cptele] 区域 #%d（%s）属于中途集合点类型，倒计时已停用，不起倒计时",
+				index, sGateType);
+		}
+
+		return false;
+	}
+
 	int seconds = AreaCountdownSeconds(type);
 
 	if (seconds <= 0)
 	{
-		return;
+		return false;
 	}
 
 	g_bCountingDown = true;
@@ -1433,6 +1518,8 @@ void StartCountdown(int index, int reached, int total, int need)
 	delete g_hCountdown;
 	g_hCountdown = CreateTimer(1.0, Timer_Countdown, 0,
 		TIMER_REPEAT|TIMER_FLAG_NO_MAPCHANGE);
+
+	return true;
 }
 
 public Action Timer_Countdown(Handle timer)
@@ -2274,6 +2361,35 @@ void AnnounceAreaEnter(int index, int reached, int total)
 
 	GetAreaTypeName(type, sName, sizeof(sName));
 
+	/* 【1.3.2】中途集合点已不再倒计时/传送，所以「（需要 N 名触发传送）」对它们
+	 * 就是一句假话。进入提示本身**照常播**（服主明确要求不要停用它，它跟倒计时
+	 * 是两回事），只是文案改成如实说明。安全屋 / 救援区保持原样，一个字不动。
+	 *
+	 * 这一段必须放在下面 bFired 判断**之前**：AREA_MECHANISM 的 g_bAreaFired 还会被
+	 * OnMechanismOpenedNormally 置 true（游戏自己把机关开了，与倒计时无关），
+	 * 若先走 bFired 分支就会对玩家说「本回合已触发过传送」—— 现在根本没有传送了。 */
+	if (!IsSafeAreaType(type))
+	{
+		if (g_cvChat.BoolValue)
+		{
+			PrintToChatAll("\x05[集合点]\x01 %d/%d 名生还者已进入%s（中途集合点倒计时已停用，不会触发传送）",
+				reached, total, sName);
+		}
+
+		Format(sMsg, sizeof(sMsg), "[集合点] %d/%d 名生还者已进入%s（中途集合点倒计时已停用）",
+			reached, total, sName);
+
+		PrintHintTextToAll("%s", sMsg);
+
+		if (g_cvVerbose.BoolValue)
+		{
+			PrintToServer("[cptele] 进入提示（中途集合点，倒计时已停用）：区域 #%d (type=%d) reached=%d total=%d",
+				index, type, reached, total);
+		}
+
+		return;
+	}
+
 	/* 本区域本回合已触发过传送：进入提示照常播，但文案不能再写"（需要 %d 名触发传送）"
 	 * —— 这个区域本回合不会再触发倒计时，写"需要 N 名"会让玩家以为还要继续集合。 */
 	bool bFired = g_bAreaFired[index];
@@ -2923,6 +3039,10 @@ public Action Cmd_Status(int client, int args)
 		ReplyToCommand(client, "  机关集合点：本图已按 l4d2_cptele_mech_skip_maps 停用（%s）—— 安全屋/救援不受影响", sSkip);
 	}
 
+	/* 【1.3.2】把「哪些区域还会倒计时」直接写出来，避免管理员看着上面那一长串
+	 * 已登记区域（含中途集合点）误以为它们仍在工作。 */
+	ReplyToCommand(client, "  【1.3.2】倒计时只对 安全屋 / 救援点 生效；中途集合点（集合点/机关点/团队触发点）已停用，不会倒计时也不会传送");
+
 	return Plugin_Handled;
 }
 
@@ -3015,11 +3135,55 @@ public Action Cmd_Force(int client, int args)
 			return Plugin_Handled;
 		}
 	}
+	else
+	{
+		/* 【1.3.2】省略参数时原来取「最后一个区域」。命中固定点表的图上，最后登记的
+		 * 往往就是中途集合点，于是这条测试命令会 100% 落到一个已停用的区域上。
+		 * 改成「倒着找第一个还会倒计时的类型」，让这条命令仍然测得到东西。 */
+		index = -1;
+
+		for (int i = g_iAreaCount - 1; i >= 0; i--)
+		{
+			if (IsSafeAreaType(g_iAreaType[i]))
+			{
+				index = i;
+				break;
+			}
+		}
+
+		if (index == -1)
+		{
+			ReplyToCommand(client, "[cptele] 本图没有关底安全屋 / 救援区（只有中途集合点，而它们已停用倒计时）");
+			ReplyToCommand(client, "[cptele] 可用 sm_cptele 查看区域列表；中途集合点不会再倒计时或传送");
+			return Plugin_Handled;
+		}
+	}
 
 	int total = CountAliveSurvivors();
 	int need = RequiredCount(total, g_iAreaType[index]);
 
-	StartCountdown(index, CountArrivedSurvivors(index), total, need);
+	/* 【1.3.2】中途集合点已不再倒计时。这里必须先判类型再回复，
+	 * 否则会对管理员报「已强制开始倒计时」，而实际上什么都没发生（假成功）。 */
+	if (!IsSafeAreaType(g_iAreaType[index]))
+	{
+		char sForceType[32];
+
+		GetAreaTypeName(g_iAreaType[index], sForceType, sizeof(sForceType));
+
+		ReplyToCommand(client, "[cptele] 区域 #%d（%s）属于中途集合点，倒计时已停用，未做任何操作",
+			index, sForceType);
+		ReplyToCommand(client, "[cptele] 现在只有关底安全屋 / 救援区会倒计时传送");
+		return Plugin_Handled;
+	}
+
+	if (!StartCountdown(index, CountArrivedSurvivors(index), total, need))
+	{
+		/* 正常不会走到这里：安全屋/救援区的 l4d2_cptele_time 最小值被 cvar 限成 1.0，
+		 * 唯一可能的是 g_bCountingDown 在本函数前面那次判断之后被并发改掉。
+		 * 兜底只回一句实话，不假报成功。 */
+		ReplyToCommand(client, "[cptele] 区域 #%d 未能开始倒计时（已有其它倒计时在跑，或倒计时秒数无效）", index);
+		return Plugin_Handled;
+	}
 
 	ReplyToCommand(client, "[cptele] 已强制对区域 #%d 开始倒计时", index);
 

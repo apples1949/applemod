@@ -1,13 +1,47 @@
+/**
+// ====================================================================================================
+Change Log:
+
+1.0.2 (01-May-2021)
+    - Added support to special characters in static HUD texts through a data file. (thanks "Voevoda" for requesting)
+    - Added a required file at data folder.
+
+1.0.1 (13-March-2021)
+    - Added cvars to make the next animated. (thanks "Source" for requesting)
+    - Increased some cvars min/max bounds to fit more screen resolutions.
+
+1.0.0 (10-March-2021)
+    - Initial release.
+
+// ====================================================================================================
+*/
+
+/**
+// ====================================================================================================
+More info about HUD can be found here:
+https://developer.valvesoftware.com/wiki/L4D2_EMS/Appendix:_HUD
+// ====================================================================================================
+*/
+
+// ====================================================================================================
+// Plugin Info - define
+// ====================================================================================================
+#define PLUGIN_NAME                   "[L4D2] Scripted HUD"
+#define PLUGIN_AUTHOR                 "Mart,apples1949,siwang"
+#define PLUGIN_DESCRIPTION            "Display text for up to 4 scripted HUD slots on the screen"
+#define PLUGIN_VERSION                "1.0.3"
+#define PLUGIN_URL                    "https://github.com/apples1949/applemod"
+
 // ====================================================================================================
 // Plugin Info
 // ====================================================================================================
 public Plugin myinfo =
 {
-    name        = "[L4D2] Scripted HUD",
-    author      = "Mart,apples1949",
-    description = "Display boss progress and server info using the scripted HUD",
-    version     = "1.6.1",
-    url         = "https://forums.alliedmods.net/showthread.php?t=331212"
+    name        = PLUGIN_NAME,
+    author      = PLUGIN_AUTHOR,
+    description = PLUGIN_DESCRIPTION,
+    version     = PLUGIN_VERSION,
+    url         = PLUGIN_URL
 }
 
 // ====================================================================================================
@@ -15,12 +49,14 @@ public Plugin myinfo =
 // ====================================================================================================
 #include <sourcemod>
 #include <sdktools>
+#include <sdkhooks>
+#include <basecomm>
 #include <left4dhooks>
 
+//#define REQUIRE_PLUGIN
 #undef REQUIRE_PLUGIN
 #include <witch_and_tankifier>
 #include <l4d2_hybrid_scoremod>
-#include <l4d2_fix_team_shuffle_edi>
 
 // ====================================================================================================
 // Pragmas
@@ -29,149 +65,363 @@ public Plugin myinfo =
 #pragma newdecls required
 
 // ====================================================================================================
-// HUD slots
+// Cvar Flags
+// ====================================================================================================
+#define CVAR_FLAGS                    FCVAR_NOTIFY
+#define CVAR_FLAGS_PLUGIN_VERSION     FCVAR_NOTIFY|FCVAR_DONTRECORD|FCVAR_SPONLY
+
+// ====================================================================================================
+// Filenames
+// ====================================================================================================
+#define CONFIG_FILENAME               "l4d2_scripted_hud"
+#define DATA_FILENAME                 "l4d2_scripted_hud"
+
+// ====================================================================================================
+// Defines
 // ====================================================================================================
 #define HUD1                          0
 #define HUD2                          1
-#define HUD_TICKER                    6
+#define HUD3                          2
+#define HUD4                          3
 
-// hud1 队伍显示模式 (l4d2_scripted_hud_hud1_team_mode)
-//   0 = 原样: 全场同一份 hud1, 且人数行只在 survivor_limit>=12 时出现(12v12/4v4 行为完全不变)
-//   1 = 低门槛: hud1 的人数行在 survivor_limit<12 的多人配置(8v8 全牛)下也显示, 且**格式与
-//       12v12 完全一致 —— 单行**「生还者：a/b/c/d；感染者：e/f；旁观者：g」, 不换行。
-//       启用条件只放宽"什么时候打这一行"(有真人就打), 不改这一行本身的写法。
-//       不用引擎的 HUD_FLAG_TEAM_* 位做过队伍过滤: 那两个 flag 命中任一队时旁观者会被一起挡掉,
-//       而本模式的旁观位(min 24 / max 30)需要看 hud1 的进度信息。
-#define HUD1_TEAM_MODE_OFF            0
-#define HUD1_TEAM_MODE_ON             1    // 低门槛启用人数行(8v8); 文本格式与 12v12 完全相同(单行)
+#define HUD_LEFT_TOP                  0
+#define HUD_LEFT_BOT                  1
+#define HUD_MID_TOP                   2
+#define HUD_MID_BOT                   3
+// #define HUD_RIGHT_TOP                 4
+// #define HUD_RIGHT_BOT                 5
+// #define HUD_TICKER                    6
+// #define HUD_FAR_LEFT                  7
+// #define HUD_FAR_RIGHT                 8
+// #define HUD_MID_BOX                   9
+// #define HUD_SCORE_TITLE               10
+// #define HUD_SCORE_1                   11
+// #define HUD_SCORE_2                   12
+// #define HUD_SCORE_3                   13
+// #define HUD_SCORE_4                   14
 
-// 「多人配置」门槛：survivor_limit 达到这个值才算多人局（12v12=12，原版/4v4=4）。
-// 人数行、!jg/!sur/!inf 指令提示只在这种配置下显示。
-// 1.6.1 起 HUD2 的时间写法也用它分流：多人配置只显示 时:分:秒，4v4 及以下显示完整日期时间。
-#define MULTIPLAYER_SURVIVOR_LIMIT    12
+#define HUD_FLAG_NONE                 0     // no flag
+#define HUD_FLAG_PRESTR               1     // do you want a string/value pair to start(pre) with the static string (default is PRE)
+#define HUD_FLAG_POSTSTR              2     // do you want a string/value pair to end(post) with the static string
+#define HUD_FLAG_BEEP                 4     // Makes a countdown timer blink
+#define HUD_FLAG_BLINK                8     // do you want this field to be blinking
+#define HUD_FLAG_AS_TIME              16    // ?
+#define HUD_FLAG_COUNTDOWN_WARN       32    // auto blink when the timer gets under 10 seconds
+#define HUD_FLAG_NOBG                 64    // dont draw the background box for this UI element
+#define HUD_FLAG_ALLOWNEGTIMER        128   // by default Timers stop on 0:00 to avoid briefly going negative over network, this keeps that from happening
+#define HUD_FLAG_ALIGN_LEFT           256   // Left justify this text
+#define HUD_FLAG_ALIGN_CENTER         512   // Center justify this text
+#define HUD_FLAG_ALIGN_RIGHT          768   // Right justify this text
+#define HUD_FLAG_TEAM_SURVIVORS       1024  // only show to the survivor team
+#define HUD_FLAG_TEAM_INFECTED        2048  // only show to the special infected team
+#define HUD_FLAG_TEAM_MASK            3072  // ?
+#define HUD_FLAG_UNKNOWN1             4096  // ?
+#define HUD_FLAG_TEXT                 8192  // ?
+#define HUD_FLAG_NOTVISIBLE           16384 // if you want to keep the slot data but keep it from displaying
 
-// ====================================================================================================
-// HUD flags (same bit values used by the L4D2 scripted HUD system)
-// ====================================================================================================
-#define HUD_FLAG_BLINK                8      // blink the text
-#define HUD_FLAG_NOBG                 64     // dont draw the background box
-#define HUD_FLAG_ALIGN_LEFT           256    // left justify the text
-#define HUD_FLAG_TEXT                 8192   // required to draw text
-#define HUD_FLAG_NOTVISIBLE           16384  // keep the slot data but stop displaying it
+#define HUD_TEAM_ALL                  0
+#define HUD_TEAM_SURVIVOR             1
+#define HUD_TEAM_INFECTED             2
 
-// HUD1 flags: visible, no background, left aligned. Blinks while a tank is alive.
-#define HUD1_FLAGS                    (HUD_FLAG_TEXT | HUD_FLAG_NOBG | HUD_FLAG_ALIGN_LEFT)
-// HUD2 flags: visible, no background, left aligned.
-#define HUD2_FLAGS                    (HUD_FLAG_TEXT | HUD_FLAG_NOBG | HUD_FLAG_ALIGN_LEFT)
+#define HUD_TEXT_ALIGN_LEFT           1
+#define HUD_TEXT_ALIGN_CENTER         2
+#define HUD_TEXT_ALIGN_RIGHT          3
 
-// ====================================================================================================
-// HUD layout
-// ====================================================================================================
-#define HUD1_X                        0.05
-#define HUD1_Y                        0.0
-#define HUD2_X                        0.65
-#define HUD2_Y                        0.0
-#define HUD_WIDTH                     1.0
-#define HUD_HEIGHT                    0.026
-#define HUD_CHECK_INTERVAL            1.0    //按需更新: 低频检查是否有变化, 没变化不发包; 关键事件即时刷新.
+#define HUD_X_LEFT_TO_RIGHT           0
+#define HUD_X_RIGHT_TO_LEFT           1
 
-// 修复队伍 HUD_TICKER 布局 (带背景: 不设置 HUD_FLAG_NOBG).
-#define FIX_HUD_X                      0.25
-#define FIX_HUD_Y                      0.08
-#define FIX_HUD_WIDTH                  0.5
-#define FIX_HUD_HEIGHT                 0.05
-#define FIX_HUD_FLAGS                  (HUD_FLAG_TEXT | HUD_FLAG_ALIGN_LEFT)
+#define HUD_Y_TOP_TO_BOTTOM           0
+#define HUD_Y_BOTTOM_TO_TOP           1
 
-// 局末趣文独立槽位 (带背景, 与修复队伍提示同风格但不共用槽位).
-// 不用 6 号 HUD_TICKER: 那是游戏自带 ticker 的地盘, 回合结束时游戏正在往那里写结算/奖励提示,
-// 只写一次会被立刻覆盖 -> 这就是"趣文 HUD 不显示"的原因.
-#define FUNFACT_HUD                    2
-#define FUNFACT_HUD_X                  0.25
-#define FUNFACT_HUD_Y                  0.14
-#define FUNFACT_HUD_WIDTH              0.6
-#define FUNFACT_HUD_HEIGHT             0.05
-#define FUNFACT_HUD_FLAGS              (HUD_FLAG_TEXT | HUD_FLAG_ALIGN_LEFT)
-
-// 趣文轮播: 槽位一次只放一条, 每 FUNFACT_FACT_INTERVAL 秒换成下一条"还没显示过的"
-// (池内都显示过后就停在最后一条, 不回头重播). 池子内容由 l4d2_playstats_tranchi 决定:
-// 当前是"本回合趣文"(全场趣文走聊天框那一条, 不占 HUD).
-#define FUNFACT_FACT_INTERVAL          1.5     // 单条趣文的显示时长(轮播间隔): 1.5 秒 = 每 3 次重写换一条.
-#define FUNFACT_POOL_MAX               16      // 轮播池上限: 与 l4d2_playstats_tranchi 的 FFACT_MAXTYPES 对齐.
-
-// 趣文显示时长与重写策略.
-#define FUNFACT_REFRESH_INTERVAL       0.5     // 重写间隔: 游戏在回合结束/回合开始会整片重置脚本 HUD.
-#define FUNFACT_HIDE_DEFAULT           5.0     // 调用方没给时长时的默认显示时间(整个轮播窗口).
-#define FUNFACT_ROUNDSTART_SHOW        0.0     // >0: 回合开始后把池内还没显示过的趣文续轮这么多秒;
-                                               // 0 = 不跨回合补显 (需求: 回合结束 8 秒即可).
-#define FUNFACT_MAX_DISPLAY            30.0    // 兜底上限: 单次趣文最长显示时间, 避免无限重写.
-#define FUNFACT_FIX_DEFER_MAX          20.0    // 因修复队伍提示暂缓时最长等多久(秒), 超时放弃补放.
-#define FUNFACT_DEFER_SHOW             8.0     // 补放时的窗口(秒): 1.5 秒一条, 8 秒能放 5~6 条.
-#define FUNFACT_TEXT_MAX               256     // 与本插件 HUD1/HUD2 文本缓冲一致, 与脚本 HUD 单槽字符串长度对齐 (超长截断).
-#define FUNFACT_INPUT_MAX              (FUNFACT_TEXT_MAX * FUNFACT_POOL_MAX) // 调用方一次传入的整段趣文文本上限 (每条一行).
-
-// 趣文链路诊断日志: 单独的日志文件(与 SourceMod 通用日志分开), 开关 sm_funfact_debug 默认关(需要排障时置 1).
-// 路径相对游戏目录 -> <服务器>/left4dead2/addons/sourcemod/logs/l4d2_funfact.log, 行首自带时间戳与插件名.
-// 与 l4d2_playstats_tranchi 写同一个文件(同一个开关), 两边的行按时间交错, 直接看时间线.
-#define FUNFACT_LOG_FILE               "addons/sourcemod/logs/l4d2_funfact.log"
-
-// 修正中/完成提示文字与动画参数.
-#define FIX_MSG_BASE                   "正在修正队伍 非上一轮游戏的玩家请等待位置修正完成再加入游戏"
-#define FIX_MSG_DONE                   "队伍修正完成 可以加入游戏了"
-#define FIX_MSG_MAX_DOTS               6
-#define FIX_ANIM_INTERVAL              0.5
-#define FIX_DONE_HIDE_TIME             5.0
-
+#define TEAM_SURVIVOR                 2
 #define TEAM_INFECTED                 3
+
+#define L4D2_ZOMBIECLASS_SMOKER       1
+#define L4D2_ZOMBIECLASS_BOOMER       2
+#define L4D2_ZOMBIECLASS_HUNTER       3
+#define L4D2_ZOMBIECLASS_SPITTER      4
+#define L4D2_ZOMBIECLASS_JOCKEY       5
+#define L4D2_ZOMBIECLASS_CHARGER      6
 #define L4D2_ZOMBIECLASS_TANK         8
 
 // ====================================================================================================
-// Plugin Variables
+// Native Cvars
 // ====================================================================================================
-static bool   g_bHUDEnabled = true;
-static bool   g_bWitchAndTankSystemAvailable;
-static bool   g_bhybridScoringAvailable;
-static ConVar g_hVsBossBuffer;
-static Handle g_hTimerHUD;
+static ConVar g_hCvar_pain_pills_decay_rate;
 
-// l4d2_fix_team_shuffle_edi 修复队伍 HUD_TICKER 状态.
-static bool   g_bFixTeamShuffleAvailable;
-static bool   g_bFixTeamShuffleInProgress;
-static bool   g_bFixHUDVisible;
-static Handle g_hFixAnimTimer;
-static Handle g_hFixDoneTimer;
-static int    g_iFixDotCount;
+// ====================================================================================================
+// Plugin Cvars
+// ====================================================================================================
+static ConVar g_hCvar_Enabled;
+static ConVar g_hCvar_UpdateInterval;
+ConVar g_hVsBossBuffer;
+static ConVar g_hCvar_HUD1_Text;
+static ConVar g_hCvar_HUD1_TextAlign;
+static ConVar g_hCvar_HUD1_BlinkTank;
+static ConVar g_hCvar_HUD1_Blink;
+static ConVar g_hCvar_HUD1_Beep;
+static ConVar g_hCvar_HUD1_Visible;
+static ConVar g_hCvar_HUD1_Background;
+static ConVar g_hCvar_HUD1_Team;
+static ConVar g_hCvar_HUD1_Flag_Debug;
+static ConVar g_hCvar_HUD1_X;
+static ConVar g_hCvar_HUD1_Y;
+static ConVar g_hCvar_HUD1_X_Speed;
+static ConVar g_hCvar_HUD1_Y_Speed;
+static ConVar g_hCvar_HUD1_X_Direction;
+static ConVar g_hCvar_HUD1_Y_Direction;
+static ConVar g_hCvar_HUD1_X_Min;
+static ConVar g_hCvar_HUD1_Y_Min;
+static ConVar g_hCvar_HUD1_X_Max;
+static ConVar g_hCvar_HUD1_Y_Max;
+static ConVar g_hCvar_HUD1_Width;
+static ConVar g_hCvar_HUD1_Height;
 
-// 局末趣文 HUD (独立槽位 FUNFACT_HUD) 状态: 一个轮播池, 槽位里始终只有当前这一条.
-static bool   g_bFunFactHUDVisible;
-static bool   g_bFunFactNoGameRulesWarned;                      // GameRules 未就绪的日志每窗口只打一次.
-static bool   g_bFunFactTimerPropsChecked;                      // 槽位计时器属性(清零前)每窗口只记录一次.
-static char   g_sFunFactPool[FUNFACT_POOL_MAX][FUNFACT_TEXT_MAX]; // 待轮播的趣文 (调用方一次给的整段文本按行拆开).
-static int    g_iFunFactPoolCount;                              // 池内条数.
-static int    g_iFunFactPoolIndex;                              // 当前显示的是第几条.
-static Handle g_hFunFactTimer;                                  // 重复重写计时器.
-static float  g_fFunFactExpire;                                 // 计划隐藏时间 (GameTime).
-static float  g_fFunFactHardExpire;                             // 硬性上限 (GameTime).
-static float  g_fFunFactNextSwitch;                             // 下一次换条的时间 (GameTime).
-// 池内还有没显示过的条目: 供 FUNFACT_ROUNDSTART_SHOW > 0 时的跨回合续轮用(默认关闭).
-static bool   g_bFunFactPending;
+static ConVar g_hCvar_HUD2_Text;
+static ConVar g_hCvar_HUD2_TextAlign;
+static ConVar g_hCvar_HUD2_BlinkTank;
+static ConVar g_hCvar_HUD2_Blink;
+static ConVar g_hCvar_HUD2_Beep;
+static ConVar g_hCvar_HUD2_Visible;
+static ConVar g_hCvar_HUD2_Background;
+static ConVar g_hCvar_HUD2_Team;
+static ConVar g_hCvar_HUD2_Flag_Debug;
+static ConVar g_hCvar_HUD2_X;
+static ConVar g_hCvar_HUD2_Y;
+static ConVar g_hCvar_HUD2_X_Speed;
+static ConVar g_hCvar_HUD2_Y_Speed;
+static ConVar g_hCvar_HUD2_X_Direction;
+static ConVar g_hCvar_HUD2_Y_Direction;
+static ConVar g_hCvar_HUD2_X_Min;
+static ConVar g_hCvar_HUD2_Y_Min;
+static ConVar g_hCvar_HUD2_X_Max;
+static ConVar g_hCvar_HUD2_Y_Max;
+static ConVar g_hCvar_HUD2_Width;
+static ConVar g_hCvar_HUD2_Height;
 
-// "修复队伍提示优先"不再等于丢弃趣文: 撞上修复流程时把池子暂缓, 等修复提示结束后补放.
-static bool   g_bFunFactDeferred;                               // 正在暂缓(等修复提示结束).
-static float  g_fFunFactDeferDeadline;                          // 暂缓截止(GameTime), 超时放弃补放.
-static Handle g_hFunFactDeferTimer;                             // 修复提示结束后的补放计时器.
+static ConVar g_hCvar_HUD3_Text;
+static ConVar g_hCvar_HUD3_TextAlign;
+static ConVar g_hCvar_HUD3_BlinkTank;
+static ConVar g_hCvar_HUD3_Blink;
+static ConVar g_hCvar_HUD3_Beep;
+static ConVar g_hCvar_HUD3_Visible;
+static ConVar g_hCvar_HUD3_Background;
+static ConVar g_hCvar_HUD3_Team;
+static ConVar g_hCvar_HUD3_Flag_Debug;
+static ConVar g_hCvar_HUD3_X;
+static ConVar g_hCvar_HUD3_Y;
+static ConVar g_hCvar_HUD3_X_Speed;
+static ConVar g_hCvar_HUD3_Y_Speed;
+static ConVar g_hCvar_HUD3_X_Direction;
+static ConVar g_hCvar_HUD3_Y_Direction;
+static ConVar g_hCvar_HUD3_X_Min;
+static ConVar g_hCvar_HUD3_Y_Min;
+static ConVar g_hCvar_HUD3_X_Max;
+static ConVar g_hCvar_HUD3_Y_Max;
+static ConVar g_hCvar_HUD3_Width;
+static ConVar g_hCvar_HUD3_Height;
 
-// 趣文诊断日志开关(sm_funfact_debug, 与 playstats 共用同一个 cvar; 谁先加载谁创建).
-static ConVar g_hCvarFunFactDebug;
+static ConVar g_hCvar_HUD4_Text;
+static ConVar g_hCvar_HUD4_TextAlign;
+static ConVar g_hCvar_HUD4_BlinkTank;
+static ConVar g_hCvar_HUD4_Blink;
+static ConVar g_hCvar_HUD4_Beep;
+static ConVar g_hCvar_HUD4_Visible;
+static ConVar g_hCvar_HUD4_Background;
+static ConVar g_hCvar_HUD4_Team;
+static ConVar g_hCvar_HUD4_Flag_Debug;
+static ConVar g_hCvar_HUD4_X;
+static ConVar g_hCvar_HUD4_Y;
+static ConVar g_hCvar_HUD4_X_Speed;
+static ConVar g_hCvar_HUD4_Y_Speed;
+static ConVar g_hCvar_HUD4_X_Direction;
+static ConVar g_hCvar_HUD4_Y_Direction;
+static ConVar g_hCvar_HUD4_X_Min;
+static ConVar g_hCvar_HUD4_Y_Min;
+static ConVar g_hCvar_HUD4_X_Max;
+static ConVar g_hCvar_HUD4_Y_Max;
+static ConVar g_hCvar_HUD4_Width;
+static ConVar g_hCvar_HUD4_Height;
 
-// hud1 队伍显示模式(l4d2_scripted_hud_hud1_team_mode): 0=原样, 1=低门槛启用人数行(单行, 同 12v12).
-static ConVar g_hCvarHud1TeamMode;
+// ====================================================================================================
+// bool - Plugin Variables
+// ====================================================================================================
+static bool   g_bEventsHooked;
+static bool   g_bAliveTank;
+static bool   g_bCvar_Enabled;
+static bool   g_bCvar_HUD1_BlinkTank;
+static bool   g_bCvar_HUD1_Blink;
+static bool   g_bCvar_HUD1_Beep;
+static bool   g_bCvar_HUD1_Visible;
+static bool   g_bCvar_HUD1_Background;
+static bool   g_bCvar_HUD1_Flag_Debug;
+static bool   g_bCvar_HUD1_X_Speed;
+static bool   g_bCvar_HUD1_Y_Speed;
+static bool   g_bCvar_HUD2_BlinkTank;
+static bool   g_bCvar_HUD2_Blink;
+static bool   g_bCvar_HUD2_Beep;
+static bool   g_bCvar_HUD2_Visible;
+static bool   g_bCvar_HUD2_Background;
+static bool   g_bCvar_HUD2_Flag_Debug;
+static bool   g_bCvar_HUD2_X_Speed;
+static bool   g_bCvar_HUD2_Y_Speed;
+static bool   g_bCvar_HUD3_BlinkTank;
+static bool   g_bCvar_HUD3_Blink;
+static bool   g_bCvar_HUD3_Beep;
+static bool   g_bCvar_HUD3_Visible;
+static bool   g_bCvar_HUD3_Background;
+static bool   g_bCvar_HUD3_Flag_Debug;
+static bool   g_bCvar_HUD3_X_Speed;
+static bool   g_bCvar_HUD3_Y_Speed;
+static bool   g_bCvar_HUD4_BlinkTank;
+static bool   g_bCvar_HUD4_Blink;
+static bool   g_bCvar_HUD4_Beep;
+static bool   g_bCvar_HUD4_Visible;
+static bool   g_bCvar_HUD4_Background;
+static bool   g_bCvar_HUD4_Flag_Debug;
+static bool   g_bCvar_HUD4_X_Speed;
+static bool   g_bCvar_HUD4_Y_Speed;
+static bool   g_bCvar_HUD1_Text;
+static bool   g_bCvar_HUD2_Text;
+static bool   g_bCvar_HUD3_Text;
+static bool   g_bCvar_HUD4_Text;
+static bool   g_bCvar_BlinkTank;
+static bool   g_bData_HUD1_Text;
+static bool   g_bData_HUD2_Text;
+static bool   g_bData_HUD3_Text;
+static bool   g_bData_HUD4_Text;
+bool g_bWitchAndTankSystemAvailable = false;
+bool g_bhybridScoringAvailable = false;
 
-// 按需更新缓存: 内容/标志没变化时跳过 GameRules_SetProp*.
-static bool   g_bHUDDirty = true;
-static char   g_sHUD_LastTextArray[2][256];
-static int    g_iHUDLastFlags[2] = { -1, -1 };
+// ====================================================================================================
+// int - Plugin Variables
+// ====================================================================================================
+static int    g_iCvar_HUD1_TextAlign;
+static int    g_iCvar_HUD1_Team;
+static int    g_iCvar_HUD1_X_Direction;
+static int    g_iCvar_HUD1_Y_Direction;
+static int    g_iCvar_HUD1_Flag_Debug;
+static int    g_iCvar_HUD2_TextAlign;
+static int    g_iCvar_HUD2_Team;
+static int    g_iCvar_HUD2_Flag_Debug;
+static int    g_iCvar_HUD2_X_Direction;
+static int    g_iCvar_HUD2_Y_Direction;
+static int    g_iCvar_HUD3_TextAlign;
+static int    g_iCvar_HUD3_Team;
+static int    g_iCvar_HUD3_Flag_Debug;
+static int    g_iCvar_HUD3_X_Direction;
+static int    g_iCvar_HUD3_Y_Direction;
+static int    g_iCvar_HUD4_TextAlign;
+static int    g_iCvar_HUD4_Team;
+static int    g_iCvar_HUD4_Flag_Debug;
+static int    g_iCvar_HUD4_X_Direction;
+static int    g_iCvar_HUD4_Y_Direction;
+static int    g_iHUD1Flags;
+static int    g_iHUD2Flags;
+static int    g_iHUD3Flags;
+static int    g_iHUD4Flags;
+static int    g_iPlayerNum;
 
-static char   g_sHUD_TextArray[2][256];
+// 新增：回合计数
+static int    g_iRound = 1;
+
+// ====================================================================================================
+// float - Plugin Variables
+// ====================================================================================================
+static float  g_fCvar_pain_pills_decay_rate;
+static float  g_fCvar_UpdateInterval;
+static float  g_fCvar_HUD1_X;
+static float  g_fCvar_HUD1_Y;
+static float  g_fCvar_HUD1_X_Speed;
+static float  g_fCvar_HUD1_Y_Speed;
+static float  g_fCvar_HUD1_X_Min;
+static float  g_fCvar_HUD1_Y_Min;
+static float  g_fCvar_HUD1_X_Max;
+static float  g_fCvar_HUD1_Y_Max;
+static float  g_fCvar_HUD1_Width;
+static float  g_fCvar_HUD1_Height;
+static float  g_fCvar_HUD2_X;
+static float  g_fCvar_HUD2_Y;
+static float  g_fCvar_HUD2_X_Speed;
+static float  g_fCvar_HUD2_Y_Speed;
+static float  g_fCvar_HUD2_X_Min;
+static float  g_fCvar_HUD2_Y_Min;
+static float  g_fCvar_HUD2_X_Max;
+static float  g_fCvar_HUD2_Y_Max;
+static float  g_fCvar_HUD2_Width;
+static float  g_fCvar_HUD2_Height;
+static float  g_fCvar_HUD3_X;
+static float  g_fCvar_HUD3_Y;
+static float  g_fCvar_HUD3_X_Speed;
+static float  g_fCvar_HUD3_Y_Speed;
+static float  g_fCvar_HUD3_X_Min;
+static float  g_fCvar_HUD3_Y_Min;
+static float  g_fCvar_HUD3_X_Max;
+static float  g_fCvar_HUD3_Y_Max;
+static float  g_fCvar_HUD3_Width;
+static float  g_fCvar_HUD3_Height;
+static float  g_fCvar_HUD4_X;
+static float  g_fCvar_HUD4_Y;
+static float  g_fCvar_HUD4_X_Speed;
+static float  g_fCvar_HUD4_Y_Speed;
+static float  g_fCvar_HUD4_X_Min;
+static float  g_fCvar_HUD4_Y_Min;
+static float  g_fCvar_HUD4_X_Max;
+static float  g_fCvar_HUD4_Y_Max;
+static float  g_fCvar_HUD4_Width;
+static float  g_fCvar_HUD4_Height;
+static float  g_fHUD1_X;
+static float  g_fHUD1_Y;
+static float  g_fHUD2_X;
+static float  g_fHUD2_Y;
+static float  g_fHUD3_X;
+static float  g_fHUD3_Y;
+static float  g_fHUD4_X;
+static float  g_fHUD4_Y;
+
+// ====================================================================================================
+// string - Plugin Variables
+// ====================================================================================================
+static char   g_sCvar_HUD1_Text[128];
+static char   g_sCvar_HUD2_Text[128];
+static char   g_sCvar_HUD3_Text[128];
+static char   g_sCvar_HUD4_Text[128];
+static char   g_sData_HUD1_Text[128];
+static char   g_sData_HUD2_Text[128];
+static char   g_sData_HUD3_Text[128];
+static char   g_sData_HUD4_Text[128];
+static char   g_sHUD1_Text[128];
+static char   g_sHUD2_Text[128];
+static char   g_sHUD3_Text[128];
+static char   g_sHUD4_Text[128];
+static char   g_sHUD_Text[512];
+static char   g_sHUD_TextArray[4][128];
+static char   g_sBuffer[128];
+static char   g_sSpaces[128] = "                                                                                                                               ";
+
+// ====================================================================================================
+// Timer - Plugin Variables
+// ====================================================================================================
+Handle g_tUpdateInterval;
+
+/****************************************************************************************************/
+
+// ====================================================================================================
+// VoiceHook extension - uncomment if you have SM1.10 and the extension and want to show up who is speaking at the hud.
+// You can download it here: https://github.com/Accelerator74/VoiceHook/releases
+// Requires MetaMod 1.11: https://www.sourcemm.net/downloads.php/?branch=1.11-dev&all=1
+// For SM1.11+ is not necessary, cause its already a native.
+// Note: Don't forget to uncomment the inner code too on GetHUD4_Text method.
+// ====================================================================================================
+// public Extension __ext_voice =
+// {
+    // name = "voicehook",
+    // file = "voicehook.ext",
+    // autoload = 1,
+    // required = 1
+// }
+
+// native bool IsClientSpeaking(int client);
 
 // ====================================================================================================
 // Plugin Start
@@ -186,1210 +436,1415 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
         return APLRes_SilentFailure;
     }
 
-    CreateNative("ScriptedHud_ShowRoundFunFact", Native_ShowRoundFunFact);
-    CreateNative("ScriptedHud_ShowText", Native_ShowText);
-    RegPluginLibrary("l4d2_scripted_hud");
-
     return APLRes_Success;
 }
 
-// ====================================================================================================
+/****************************************************************************************************/
+
 public void OnPluginStart()
 {
-    g_hVsBossBuffer = FindConVar("versus_boss_buffer");
+    LoadPluginData();
 
-    // 趣文诊断开关(默认关, 需要排障时 sm_funfact_debug 1): 与 l4d2_playstats_tranchi 共用一个 cvar, 谁先加载谁创建.
-    g_hCvarFunFactDebug = FindConVar("sm_funfact_debug");
-    if (g_hCvarFunFactDebug == null)
+    g_hCvar_pain_pills_decay_rate = FindConVar("pain_pills_decay_rate");
+
+    CreateConVar("l4d2_scripted_hud_version", PLUGIN_VERSION, PLUGIN_DESCRIPTION, CVAR_FLAGS_PLUGIN_VERSION);
+    g_hCvar_Enabled          = CreateConVar("l4d2_scripted_hud_enable", "1", "Enable/Disable the plugin.\n0 = Disable, 1 = Enable.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_UpdateInterval   = CreateConVar("l4d2_scripted_hud_update_interval", "0.1", "Interval in seconds to update the HUD.", CVAR_FLAGS, true, 0.1);
+    g_hCvar_HUD1_Text        = CreateConVar("l4d2_scripted_hud_hud1_text", "", "The text you want to display in the HUD.\nNote: When cvar is empty \"\", plugin will use the predefined HUD text set in the code, check GetHUD*_Text functions.", CVAR_FLAGS);
+    g_hCvar_HUD1_TextAlign   = CreateConVar("l4d2_scripted_hud_hud1_text_align", "1", "Aligns the text horizontally.\n1 = LEFT, 2 = CENTER, 3 = RIGHT.", CVAR_FLAGS, true, 1.0, true, 3.0);
+    g_hCvar_HUD1_BlinkTank   = CreateConVar("l4d2_scripted_hud_hud1_blink_tank", "1", "Makes the text blink from white to red while a tank is alive.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD1_Blink       = CreateConVar("l4d2_scripted_hud_hud1_blink", "0", "Makes the text blink from white to red.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD1_Beep        = CreateConVar("l4d2_scripted_hud_hud1_beep", "0", "Makes the text play a beep sound while blinking.\n0 = OFF, 1 = ON. Note: the blink cvar must be \"1\" to play the beep sound.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD1_Visible     = CreateConVar("l4d2_scripted_hud_hud1_visible", "1", "Makes the text visible.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD1_Background  = CreateConVar("l4d2_scripted_hud_hud1_background", "0", "Shows the text inside a black transparent background.\nNote: the background may not draw properly when initialized as \"0\", start the map with \"1\" to render properly.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD1_Team        = CreateConVar("l4d2_scripted_hud_hud1_team", "0", "Which team should see the text.\n0 = ALL, 1 = SURVIVOR, 2 = INFECTED.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD1_Flag_Debug  = CreateConVar("l4d2_scripted_hud_hud1_flag_debug", "0", "Overwrite the HUD flag.\nFor debug purposes only.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 32767.0);
+    g_hCvar_HUD1_X           = CreateConVar("l4d2_scripted_hud_hud1_x", "0.05", "X (horizontal) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD1_Y           = CreateConVar("l4d2_scripted_hud_hud1_y", "0.0", "Y (vertical) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD1_X_Speed     = CreateConVar("l4d2_scripted_hud_hud1_x_speed", "0.0", "Animated X (horizontal) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD1_Y_Speed     = CreateConVar("l4d2_scripted_hud_hud1_y_speed", "0.0", "Animated Y (vertical) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD1_X_Direction = CreateConVar("l4d2_scripted_hud_hud1_x_direction", "0", "Animated X (horizontal) direction that the text will move.\n0 = Right to Left, 1 = Left to Right.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD1_Y_Direction = CreateConVar("l4d2_scripted_hud_hud1_y_direction", "0", "Animated Y (vertical) direction that the text will move.\n0 = Top to Bottom, 1 = Bottom to Top.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD1_X_Min       = CreateConVar("l4d2_scripted_hud_hud1_x_min", "0.0", "Animated X (horizontal) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD1_Y_Min       = CreateConVar("l4d2_scripted_hud_hud1_y_min", "0.0", "Animated Y (vertical) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD1_X_Max       = CreateConVar("l4d2_scripted_hud_hud1_x_max", "1.0", "Animated X (horizontal) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD1_Y_Max       = CreateConVar("l4d2_scripted_hud_hud1_y_max", "1.0", "Animated Y (vertical) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD1_Width       = CreateConVar("l4d2_scripted_hud_hud1_width", "1.0", "Text area Width.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD1_Height      = CreateConVar("l4d2_scripted_hud_hud1_height", "0.026", "Text area Height.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD2_Text        = CreateConVar("l4d2_scripted_hud_hud2_text", "", "The text you want to display in the HUD.\nNote: When cvar is empty \"\", plugin will use the predefined HUD text set in the code, check GetHUD*_Text functions.", CVAR_FLAGS);
+    g_hCvar_HUD2_TextAlign   = CreateConVar("l4d2_scripted_hud_hud2_text_align", "1", "Aligns the text horizontally.\n1 = LEFT, 2 = CENTER, 3 = RIGHT.", CVAR_FLAGS, true, 1.0, true, 3.0);
+    g_hCvar_HUD2_BlinkTank   = CreateConVar("l4d2_scripted_hud_hud2_blink_tank", "0", "Makes the text blink from white to red while a tank is alive.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD2_Blink       = CreateConVar("l4d2_scripted_hud_hud2_blink", "0", "Makes the text blink from white to red.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD2_Beep        = CreateConVar("l4d2_scripted_hud_hud2_beep", "0", "Makes the text play a beep sound while blinking.\n0 = OFF, 1 = ON. Note: the blink cvar must be \"1\" to play the beep sound.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD2_Visible     = CreateConVar("l4d2_scripted_hud_hud2_visible", "1", "Makes the text visible.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD2_Background  = CreateConVar("l4d2_scripted_hud_hud2_background", "0", "Shows the text inside a black transparent background.\nNote: the background may not draw properly when initialized as \"0\", start the map with \"1\" to render properly.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD2_Team        = CreateConVar("l4d2_scripted_hud_hud2_team", "0", "Which team should see the text.\n0 = ALL, 1 = SURVIVOR, 2 = INFECTED.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD2_Flag_Debug  = CreateConVar("l4d2_scripted_hud_hud2_flag_debug", "0", "Overwrite the HUD flag.\nFor debug purposes only.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 32767.0);
+    g_hCvar_HUD2_X           = CreateConVar("l4d2_scripted_hud_hud2_x", "0.65", "X (horizontal) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD2_Y           = CreateConVar("l4d2_scripted_hud_hud2_y", "0.00", "Y (vertical) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD2_X_Speed     = CreateConVar("l4d2_scripted_hud_hud2_x_speed", "0.0", "Animated X (horizontal) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD2_Y_Speed     = CreateConVar("l4d2_scripted_hud_hud2_y_speed", "0.0", "Animated Y (vertical) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD2_X_Direction = CreateConVar("l4d2_scripted_hud_hud2_x_direction", "0", "Animated X (horizontal) direction that the text will move.\n0 = Left to Right, 1 = Right to Left.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD2_Y_Direction = CreateConVar("l4d2_scripted_hud_hud2_y_direction", "0", "Animated Y (vertical) direction that the text will move.\n0 = Top to Bottom, 1 = Bottom to Top.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD2_X_Min       = CreateConVar("l4d2_scripted_hud_hud2_x_min", "0.0", "Animated X (horizontal) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD2_Y_Min       = CreateConVar("l4d2_scripted_hud_hud2_y_min", "0.0", "Animated Y (vertical) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD2_X_Max       = CreateConVar("l4d2_scripted_hud_hud2_x_max", "1.0", "Animated X (horizontal) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD2_Y_Max       = CreateConVar("l4d2_scripted_hud_hud2_y_max", "1.0", "Animated Y (vertical) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD2_Width       = CreateConVar("l4d2_scripted_hud_hud2_width", "1.0", "Text area Width.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD2_Height      = CreateConVar("l4d2_scripted_hud_hud2_height", "0.026", "Text area Height.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD3_Text        = CreateConVar("l4d2_scripted_hud_hud3_text", "", "The text you want to display in the HUD.\nNote: When cvar is empty \"\", plugin will use the predefined HUD text set in the code, check GetHUD*_Text functions.", CVAR_FLAGS);
+    g_hCvar_HUD3_TextAlign   = CreateConVar("l4d2_scripted_hud_hud3_text_align", "1", "Aligns the text horizontally.\n1 = LEFT, 2 = CENTER, 3 = RIGHT.", CVAR_FLAGS, true, 1.0, true, 3.0);
+    g_hCvar_HUD3_BlinkTank   = CreateConVar("l4d2_scripted_hud_hud3_blink_tank", "0", "Makes the text blink from white to red while a tank is alive.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD3_Blink       = CreateConVar("l4d2_scripted_hud_hud3_blink", "0", "Makes the text blink from white to red.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD3_Beep        = CreateConVar("l4d2_scripted_hud_hud3_beep", "0", "Makes the text play a beep sound while blinking.\n0 = OFF, 1 = ON. Note: the blink cvar must be \"1\" to play the beep sound.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD3_Visible     = CreateConVar("l4d2_scripted_hud_hud3_visible", "0", "Makes the text visible.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD3_Background  = CreateConVar("l4d2_scripted_hud_hud3_background", "0", "Shows the text inside a black transparent background.\nNote: the background may not draw properly when initialized as \"0\", start the map with \"1\" to render properly.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD3_Team        = CreateConVar("l4d2_scripted_hud_hud3_team", "2", "Which team should see the text.\n0 = ALL, 1 = SURVIVOR, 2 = INFECTED.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD3_Flag_Debug  = CreateConVar("l4d2_scripted_hud_hud3_flag_debug", "0", "Overwrite the HUD flag.\nFor debug purposes only.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 32767.0);
+    g_hCvar_HUD3_X           = CreateConVar("l4d2_scripted_hud_hud3_x", "0.8", "X (horizontal) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD3_Y           = CreateConVar("l4d2_scripted_hud_hud3_y", "0.11", "Y (vertical) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD3_X_Speed     = CreateConVar("l4d2_scripted_hud_hud3_x_speed", "0.0", "Animated X (horizontal) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD3_Y_Speed     = CreateConVar("l4d2_scripted_hud_hud3_y_speed", "0.0", "Animated Y (vertical) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD3_X_Direction = CreateConVar("l4d2_scripted_hud_hud3_x_direction", "0", "Animated X (horizontal) direction that the text will move.\n0 = Left to Right, 1 = Right to Left.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD3_Y_Direction = CreateConVar("l4d2_scripted_hud_hud3_y_direction", "0", "Animated Y (vertical) direction that the text will move.\n0 = Top to Bottom, 1 = Bottom to Top.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD3_X_Min       = CreateConVar("l4d2_scripted_hud_hud3_x_min", "0.0", "Animated X (horizontal) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD3_Y_Min       = CreateConVar("l4d2_scripted_hud_hud3_y_min", "0.0", "Animated Y (vertical) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD3_X_Max       = CreateConVar("l4d2_scripted_hud_hud3_x_max", "1.0", "Animated X (horizontal) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD3_Y_Max       = CreateConVar("l4d2_scripted_hud_hud3_y_max", "1.0", "Animated Y (vertical) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD3_Width       = CreateConVar("l4d2_scripted_hud_hud3_width", "1.5", "Text area Width.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD3_Height      = CreateConVar("l4d2_scripted_hud_hud3_height", "0.026", "Text area Height.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD4_Text        = CreateConVar("l4d2_scripted_hud_hud4_text", "", "The text you want to display in the HUD.\nNote: When cvar is empty \"\", plugin will use the predefined HUD text set in the code, check GetHUD*_Text functions.", CVAR_FLAGS);
+    g_hCvar_HUD4_TextAlign   = CreateConVar("l4d2_scripted_hud_hud4_text_align", "1", "Aligns the text horizontally.\n1 = LEFT, 2 = CENTER, 3 = RIGHT.", CVAR_FLAGS, true, 1.0, true, 3.0);
+    g_hCvar_HUD4_BlinkTank   = CreateConVar("l4d2_scripted_hud_hud4_blink_tank", "1", "Makes the text blink from white to red while a tank is alive.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD4_Blink       = CreateConVar("l4d2_scripted_hud_hud4_blink", "0", "Makes the text blink from white to red.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD4_Beep        = CreateConVar("l4d2_scripted_hud_hud4_beep", "0", "Makes the text play a beep sound while blinking.\n0 = OFF, 1 = ON. Note: the blink cvar must be \"1\" to play the beep sound.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD4_Visible     = CreateConVar("l4d2_scripted_hud_hud4_visible", "0", "Makes the text visible.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD4_Background  = CreateConVar("l4d2_scripted_hud_hud4_background", "0", "Shows the text inside a black transparent background.\nNote: the background may not draw properly when initialized as \"0\", start the map with \"1\" to render properly.\n0 = OFF, 1 = ON.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD4_Team        = CreateConVar("l4d2_scripted_hud_hud4_team", "0", "Which team should see the text.\n0 = ALL, 1 = SURVIVOR, 2 = INFECTED.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD4_Flag_Debug  = CreateConVar("l4d2_scripted_hud_hud4_flag_debug", "0", "Overwrite the HUD flag.\nFor debug purposes only.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 32767.0);
+    g_hCvar_HUD4_X           = CreateConVar("l4d2_scripted_hud_hud4_x", "0.75", "X (horizontal) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD4_Y           = CreateConVar("l4d2_scripted_hud_hud4_y", "0.35", "Y (vertical) position of the text.\nNote: setting it to less than 0.0 may cut/hide the text at screen.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD4_X_Speed     = CreateConVar("l4d2_scripted_hud_hud4_x_speed", "0.0", "Animated X (horizontal) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD4_Y_Speed     = CreateConVar("l4d2_scripted_hud_hud4_y_speed", "0.0", "Animated Y (vertical) movement speed of the text.\n0 = OFF.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD4_X_Direction = CreateConVar("l4d2_scripted_hud_hud4_x_direction", "0", "Animated X (horizontal) direction that the text will move.\n0 = Left to Right, 1 = Right to Left.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD4_Y_Direction = CreateConVar("l4d2_scripted_hud_hud4_y_direction", "0", "Animated Y (vertical) direction that the text will move.\n0 = Top to Bottom, 1 = Bottom to Top.", CVAR_FLAGS, true, 0.0, true, 1.0);
+    g_hCvar_HUD4_X_Min       = CreateConVar("l4d2_scripted_hud_hud4_x_min", "0.0", "Animated X (horizontal) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD4_Y_Min       = CreateConVar("l4d2_scripted_hud_hud4_y_min", "0.0", "Animated Y (vertical) minimum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD4_X_Max       = CreateConVar("l4d2_scripted_hud_hud4_x_max", "1.0", "Animated X (horizontal) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD4_Y_Max       = CreateConVar("l4d2_scripted_hud_hud4_y_max", "1.0", "Animated Y (vertical) maximum position that the HUD can reach.", CVAR_FLAGS, true, -1.0, true, 1.0);
+    g_hCvar_HUD4_Width       = CreateConVar("l4d2_scripted_hud_hud4_width", "1.5", "Text area Width.", CVAR_FLAGS, true, 0.0, true, 2.0);
+    g_hCvar_HUD4_Height      = CreateConVar("l4d2_scripted_hud_hud4_height", "0.026", "Text area Height.", CVAR_FLAGS, true, 0.0, true, 2.0);	
+    g_hVsBossBuffer 		 = FindConVar("versus_boss_buffer");
+    
+    // Hook plugin ConVars change
+    g_hCvar_pain_pills_decay_rate.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_Enabled.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_UpdateInterval.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Text.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_TextAlign.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_BlinkTank.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Blink.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Beep.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Visible.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Background.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Team.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Flag_Debug.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_X.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Y.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_X_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Y_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_X_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Y_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_X_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Y_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_X_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Y_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Width.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD1_Height.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Text.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_TextAlign.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_BlinkTank.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Blink.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Beep.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Visible.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Background.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Team.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Flag_Debug.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_X.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Y.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_X_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Y_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_X_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Y_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_X_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Y_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_X_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Y_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Width.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD2_Height.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Text.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_TextAlign.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_BlinkTank.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Blink.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Beep.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Visible.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Background.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Team.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Flag_Debug.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_X.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Y.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_X_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Y_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_X_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Y_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_X_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Y_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_X_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Y_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Width.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD3_Height.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Text.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_TextAlign.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_BlinkTank.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Blink.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Beep.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Visible.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Background.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Team.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Flag_Debug.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_X.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Y.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_X_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Y_Speed.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_X_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Y_Direction.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_X_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Y_Min.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_X_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Y_Max.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Width.AddChangeHook(Event_ConVarChanged);
+    g_hCvar_HUD4_Height.AddChangeHook(Event_ConVarChanged);
+
+    // Load plugin configs from .cfg
+    //AutoExecConfig(true, CONFIG_FILENAME);
+
+    // Admin Commands
+    RegAdminCmd("sm_l4d2_scripted_hud_reload_data", CmdReloadData, ADMFLAG_ROOT, "Reload the HUD texts set in the data file.");
+    RegAdminCmd("sm_print_cvars_l4d2_scripted_hud", CmdPrintCvars, ADMFLAG_ROOT, "Print the plugin related cvars and their respective values to the console.");
+    RegConsoleCmd("sm_spechudon", ShowSpecHud, "打开spechud");
+    RegConsoleCmd("sm_spechudoff", offSpecHud, "打开spechud");
+}
+
+/****************************************************************************************************/
+
+public void LoadPluginData()
+{
+    char path[PLATFORM_MAX_PATH];
+    BuildPath(Path_SM, path, PLATFORM_MAX_PATH, "data/%s.cfg", DATA_FILENAME);
+
+    if (!FileExists(path))
     {
-        g_hCvarFunFactDebug = CreateConVar(
-            "sm_funfact_debug",
-            "0",
-            "趣文诊断日志开关: 1=写 addons/sourcemod/logs/l4d2_funfact.log, 0=关(默认).",
-            _, true, 0.0, true, 1.0);
+        SetFailState("Missing required data file on \"data/%s.cfg\", please re-download.", DATA_FILENAME);
+        return;
     }
 
-    RegConsoleCmd("sm_hud", CommandSwitchHud, "管理员全局开启或关闭HUD显示.");
+    KeyValues kv = new KeyValues("l4d2_scripted_hud");
+    kv.ImportFromFile(path);
+    kv.JumpToKey("HUD_Texts");
 
-    // hud1 队伍显示模式: 默认 0 = 原样(全场同一份 hud1), 12v12/4v4 等配置行为完全不变;
-    // 8v8 全牛盛宴在 applemod8v8allcharger.cfg 里置 1(低门槛显示人数行, 单行同 12v12).
-    g_hCvarHud1TeamMode = CreateConVar(
-        "l4d2_scripted_hud_hud1_team_mode",
-        "0",
-        "hud1 队伍显示模式: 0=原样(全场同一份 hud1, 人数行只在 survivor_limit>=12 时显示, 默认), 1=人数行在 8v8 等 survivor_limit<12 的多人配置下也显示(格式与 12v12 相同, 单行).",
-        FCVAR_NOTIFY, true, 0.0, true, 1.0);
-    g_hCvarHud1TeamMode.AddChangeHook(ConVar_Hud1TeamModeChanged);
+    kv.GetString("HUD1", g_sData_HUD1_Text, sizeof(g_sData_HUD1_Text));
+    TrimString(g_sData_HUD1_Text);
+    g_bData_HUD1_Text = (g_sData_HUD1_Text[0] != 0);
 
-    // 按需更新: 这些事件发生后立即检查HUD内容是否有变化.
-    HookEvent("round_start",  Event_HUDRefresh, EventHookMode_PostNoCopy);
-    HookEvent("round_end",    Event_HUDRefresh, EventHookMode_PostNoCopy);
-    HookEvent("player_team",  Event_HUDRefresh, EventHookMode_PostNoCopy);
-    HookEvent("player_spawn", Event_HUDRefresh, EventHookMode_PostNoCopy);
-    HookEvent("player_death", Event_HUDRefresh, EventHookMode_PostNoCopy);
-    HookEvent("tank_spawn",   Event_HUDRefresh, EventHookMode_PostNoCopy);
-    HookEvent("witch_spawn",  Event_HUDRefresh, EventHookMode_PostNoCopy);
+    kv.GetString("HUD2", g_sData_HUD2_Text, sizeof(g_sData_HUD2_Text));
+    TrimString(g_sData_HUD2_Text);
+    g_bData_HUD2_Text = (g_sData_HUD2_Text[0] != 0);
+
+    kv.GetString("HUD3", g_sData_HUD3_Text, sizeof(g_sData_HUD3_Text));
+    TrimString(g_sData_HUD3_Text);
+    g_bData_HUD3_Text = (g_sData_HUD3_Text[0] != 0);
+
+    kv.GetString("HUD4", g_sData_HUD4_Text, sizeof(g_sData_HUD4_Text));
+    TrimString(g_sData_HUD4_Text);
+    g_bData_HUD4_Text = (g_sData_HUD4_Text[0] != 0);
+
+    delete kv;
 }
 
-// ====================================================================================================
-public void OnAllPluginsLoaded()
-{
-    g_bWitchAndTankSystemAvailable = LibraryExists("witch_and_tankifier");
-    g_bhybridScoringAvailable = LibraryExists("l4d2_hybrid_scoremod");
-
-    g_bFixTeamShuffleAvailable = LibraryExists("l4d2_fix_team_shuffle_edi");
-    UpdateFixTeamShuffleHUD();
+public void OnAllPluginsLoaded(){
+	g_bWitchAndTankSystemAvailable = LibraryExists("witch_and_tankifier");
 }
-
 public void OnLibraryAdded(const char[] name)
 {
-    if (StrEqual(name, "witch_and_tankifier"))
-        g_bWitchAndTankSystemAvailable = true;
-    else if (StrEqual(name, "l4d2_hybrid_scoremod"))
-        g_bhybridScoringAvailable = true;
-    else if (StrEqual(name, "l4d2_fix_team_shuffle_edi"))
-    {
-        g_bFixTeamShuffleAvailable = true;
-        UpdateFixTeamShuffleHUD();
-    }
-
-    UpdateHUD(); //可选插件就绪可能改变HUD1内容.
+    if ( StrEqual(name, "witch_and_tankifier") ) { g_bWitchAndTankSystemAvailable = true; }
+    if ( StrEqual(name, "l4d2_hybrid_scoremod") ) { g_bhybridScoringAvailable = true; }
 }
-
 public void OnLibraryRemoved(const char[] name)
 {
-    if (StrEqual(name, "witch_and_tankifier"))
-        g_bWitchAndTankSystemAvailable = false;
-    else if (StrEqual(name, "l4d2_hybrid_scoremod"))
-        g_bhybridScoringAvailable = false;
-    else if (StrEqual(name, "l4d2_fix_team_shuffle_edi"))
-    {
-        g_bFixTeamShuffleAvailable = false;
-        g_bFixTeamShuffleInProgress = false;
-        HideFixHUD();
-    }
-
-    UpdateHUD(); //可选插件卸载可能改变HUD1内容.
+    if ( StrEqual(name, "witch_and_tankifier") ) { g_bWitchAndTankSystemAvailable = true; }
+    if ( StrEqual(name, "l4d2_hybrid_scoremod") ) { g_bhybridScoringAvailable = true; }
 }
-
-// ====================================================================================================
-public void OnMapStart()
-{
-    g_bHUDDirty = true;
-}
-
-public void OnMapEnd()
-{
-    HideFixHUD();
-
-    // 诊断: 换图把还在展示的趣文清掉了(最后一张图那回合常见"没看到就没了").
-    if (g_bFunFactHUDVisible)
-        FunFactLog("[HUD] 趣文被换图清理: 停在第 %d/%d 条.", g_iFunFactPoolIndex + 1, g_iFunFactPoolCount);
-
-    // 局末趣文 timer 未加 NO_MAPCHANGE: 换图时清掉并复位状态, 避免句柄悬垂.
-    // HideFunFactHUD() 会把重写计时器、池子、"暂缓补放"计时器一起收掉.
-    HideFunFactHUD();
-}
-
+//玩家连接
 public void OnClientConnected(int client)
 {
-    UpdateHUD(); //人数(总在线)变化, 立即刷新.
+	if (!IsFakeClient(client))
+		g_iPlayerNum += 1;
 }
 
-public void OnClientPutInServer(int client)
+//玩家离开.
+public void OnClientDisconnect(int client)
 {
-    UpdateHUD(); //人数(在线)变化, 立即刷新.
+	if (!IsFakeClient(client))
+		g_iPlayerNum -= 1;
 }
-
-public void OnClientDisconnect_Post(int client)
+//地图开始
+public void OnMapStart()
 {
-    UpdateHUD(); //此时代客户端已真正移除, 人数计算才是正确的.
+	g_iPlayerNum = 0;
+	g_iRound = 1;
 }
+/****************************************************************************************************/
 
-// ====================================================================================================
-// hud1 队伍显示模式变更: 立刻按新模式重算并发包(confogl_setcvars / RCON 热改都走这里).
-// ====================================================================================================
-public void ConVar_Hud1TeamModeChanged(ConVar convar, const char[] oldValue, const char[] newValue)
-{
-    g_bHUDDirty = true;
-    UpdateHUD();
-}
-
-// ====================================================================================================
 public void OnConfigsExecuted()
 {
-    if (g_bHUDEnabled)
-    {
-        g_bHUDDirty = true;
-        CreateHUDTimer();
-        UpdateHUD();
-    }
+    GetCvars();
+
+    LateLoad();
+
+    HookEvents();
+
+    delete g_tUpdateInterval;
+    g_tUpdateInterval = CreateTimer(g_fCvar_UpdateInterval, TimerUpdateHUD, _, TIMER_REPEAT);
 }
 
-// 事件触发: 重新计算并仅在内容变化时发包.
-public void Event_HUDRefresh(Event event, const char[] name, bool dontBroadcast)
+/****************************************************************************************************/
+
+public void Event_ConVarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
-    UpdateFixTeamShuffleHUD();
-    UpdateHUD();
+    if (convar == g_hCvar_HUD1_Background)
+        RequestFrame(OnNextFrameHUDBackground, HUD1);
+    else if (convar == g_hCvar_HUD2_Background)
+        RequestFrame(OnNextFrameHUDBackground, HUD2);
+    else if (convar == g_hCvar_HUD3_Background)
+        RequestFrame(OnNextFrameHUDBackground, HUD3);
+    else if (convar == g_hCvar_HUD4_Background)
+        RequestFrame(OnNextFrameHUDBackground, HUD4);
 
-    // 诊断: 回合开始这条时间线最关键 —— 趣文窗口是一次性的(回合结束起算),
-    // 如果这里显示"没有正在显示的趣文", 而玩家只在活局里看得见 HUD, 那就是"放过了但没人看到".
-    if (StrEqual(name, "round_start"))
-    {
-        if (g_bFunFactHUDVisible)
-        {
-            FunFactLog("[HUD] 回合开始: 趣文仍在显示 (第 %d/%d 条, t=%.1f).",
-                g_iFunFactPoolIndex + 1, g_iFunFactPoolCount, GetGameTime());
-        }
-        else
-        {
-            FunFactLog("[HUD] 回合开始: 当前没有正在显示的趣文 (没推送, 或窗口已在记分板/过渡期间结束).");
-        }
-    }
+    GetCvars();
 
-    // 回合结束时屏幕上先是记分板/过渡画面, 脚本 HUD 会被盖住; 若池内还有没显示过的趣文,
-    // 可在新回合开始时(记分板收起后)接着轮 (FUNFACT_ROUNDSTART_SHOW > 0 才启用, 默认关闭).
-    if (StrEqual(name, "round_start") && g_bFunFactPending && !g_bFixTeamShuffleInProgress
-        && FUNFACT_ROUNDSTART_SHOW > 0.0)
-    {
-        ResumeFunFactHUD(FUNFACT_ROUNDSTART_SHOW);
-    }
+    HookEvents();
+
+    delete g_tUpdateInterval;
+    g_tUpdateInterval = CreateTimer(g_fCvar_UpdateInterval, TimerUpdateHUD, _, TIMER_REPEAT);
 }
 
-// ====================================================================================================
-// sm_hud - 全局开启/关闭HUD (管理员, 保持原有行为; votes_applemod 的投票调用它).
-// ====================================================================================================
-public Action CommandSwitchHud(int client, int args)
-{
-    if (client != 0 && !(GetUserFlagBits(client) & ADMFLAG_ROOT))
-    {
-        ReplyToCommand(client, "\x04[提示]\x05你无权使用该指令.");
-        return Plugin_Handled;
-    }
+/****************************************************************************************************/
 
-    char sMsg[32];
-    if (g_bHUDEnabled)
+public void OnNextFrameHUDBackground(int hudid)
+{
+    if (!g_bCvar_Enabled)
+        return;
+
+    // if the background has been changed we need to set it invisible first to refresh the changes
+    GameRules_SetProp("m_iScriptedHUDFlags", HUD_FLAG_NOTVISIBLE, _, hudid);
+}
+
+/****************************************************************************************************/
+
+public void LateLoad()
+{
+    if (g_bCvar_BlinkTank)
+        g_bAliveTank = HasAnyTankAlive();
+}
+
+/****************************************************************************************************/
+
+void GetCvars()
+{
+    g_fCvar_pain_pills_decay_rate = g_hCvar_pain_pills_decay_rate.FloatValue;
+
+    g_bCvar_Enabled = g_hCvar_Enabled.BoolValue;
+    g_fCvar_UpdateInterval = g_hCvar_UpdateInterval.FloatValue;
+
+    g_hCvar_HUD1_Text.GetString(g_sCvar_HUD1_Text, sizeof(g_sCvar_HUD1_Text));
+    g_bCvar_HUD1_Text = (g_sCvar_HUD1_Text[0] != 0);
+    g_iCvar_HUD1_TextAlign = g_hCvar_HUD1_TextAlign.IntValue;
+    g_bCvar_HUD1_BlinkTank = g_hCvar_HUD1_BlinkTank.BoolValue;
+    g_bCvar_HUD1_Blink = g_hCvar_HUD1_Blink.BoolValue;
+    g_bCvar_HUD1_Beep = g_hCvar_HUD1_Beep.BoolValue;
+    g_bCvar_HUD1_Visible = g_hCvar_HUD1_Visible.BoolValue;
+    g_bCvar_HUD1_Background = g_hCvar_HUD1_Background.BoolValue;
+    g_iCvar_HUD1_Team = g_hCvar_HUD1_Team.IntValue;
+    g_iCvar_HUD1_Flag_Debug = g_hCvar_HUD1_Flag_Debug.IntValue;
+    g_bCvar_HUD1_Flag_Debug = (g_iCvar_HUD1_Flag_Debug > 0);
+    g_fCvar_HUD1_X = g_hCvar_HUD1_X.FloatValue;
+    g_fHUD1_X = g_fCvar_HUD1_X;
+    g_fCvar_HUD1_Y = g_hCvar_HUD1_Y.FloatValue;
+    g_fHUD1_Y = g_fCvar_HUD1_Y;
+    g_fCvar_HUD1_X_Speed = g_hCvar_HUD1_X_Speed.FloatValue;
+    g_bCvar_HUD1_X_Speed = (g_fCvar_HUD1_X_Speed > 0.0);
+    g_fCvar_HUD1_Y_Speed = g_hCvar_HUD1_Y_Speed.FloatValue;
+    g_bCvar_HUD1_Y_Speed = (g_fCvar_HUD1_Y_Speed > 0.0);
+    g_iCvar_HUD1_X_Direction = g_hCvar_HUD1_X_Direction.IntValue;
+    g_iCvar_HUD1_Y_Direction = g_hCvar_HUD1_Y_Direction.IntValue;
+    g_fCvar_HUD1_X_Min = g_hCvar_HUD1_X_Min.FloatValue;
+    g_fCvar_HUD1_Y_Min = g_hCvar_HUD1_Y_Min.FloatValue;
+    g_fCvar_HUD1_X_Max = g_hCvar_HUD1_X_Max.FloatValue;
+    g_fCvar_HUD1_Y_Max = g_hCvar_HUD1_Y_Max.FloatValue;
+    g_fCvar_HUD1_Width = g_hCvar_HUD1_Width.FloatValue;
+    g_fCvar_HUD1_Height = g_hCvar_HUD1_Height.FloatValue;
+
+    g_hCvar_HUD2_Text.GetString(g_sCvar_HUD2_Text, sizeof(g_sCvar_HUD2_Text));
+    g_bCvar_HUD2_Text = (g_sCvar_HUD2_Text[0] != 0);
+    g_iCvar_HUD2_TextAlign = g_hCvar_HUD2_TextAlign.IntValue;
+    g_bCvar_HUD2_BlinkTank = g_hCvar_HUD2_BlinkTank.BoolValue;
+    g_bCvar_HUD2_Blink = g_hCvar_HUD2_Blink.BoolValue;
+    g_bCvar_HUD2_Beep = g_hCvar_HUD2_Beep.BoolValue;
+    g_bCvar_HUD2_Visible = g_hCvar_HUD2_Visible.BoolValue;
+    g_bCvar_HUD2_Background = g_hCvar_HUD2_Background.BoolValue;
+    g_iCvar_HUD2_Team = g_hCvar_HUD2_Team.IntValue;
+    g_iCvar_HUD2_Flag_Debug = g_hCvar_HUD2_Flag_Debug.IntValue;
+    g_bCvar_HUD2_Flag_Debug = (g_iCvar_HUD2_Flag_Debug > 0);
+    g_fCvar_HUD2_X = g_hCvar_HUD2_X.FloatValue;
+    g_fHUD2_X = g_fCvar_HUD2_X;
+    g_fCvar_HUD2_Y = g_hCvar_HUD2_Y.FloatValue;
+    g_fHUD2_Y = g_fCvar_HUD2_Y;
+    g_fCvar_HUD2_X_Speed = g_hCvar_HUD2_X_Speed.FloatValue;
+    g_bCvar_HUD2_X_Speed = (g_fCvar_HUD2_X_Speed > 0.0);
+    g_fCvar_HUD2_Y_Speed = g_hCvar_HUD2_Y_Speed.FloatValue;
+    g_bCvar_HUD2_Y_Speed = (g_fCvar_HUD2_Y_Speed > 0.0);
+    g_iCvar_HUD2_X_Direction = g_hCvar_HUD2_X_Direction.IntValue;
+    g_iCvar_HUD2_Y_Direction = g_hCvar_HUD2_Y_Direction.IntValue;
+    g_fCvar_HUD2_X_Min = g_hCvar_HUD2_X_Min.FloatValue;
+    g_fCvar_HUD2_Y_Min = g_hCvar_HUD2_Y_Min.FloatValue;
+    g_fCvar_HUD2_X_Max = g_hCvar_HUD2_X_Max.FloatValue;
+    g_fCvar_HUD2_Y_Max = g_hCvar_HUD2_Y_Max.FloatValue;
+    g_fCvar_HUD2_Width = g_hCvar_HUD2_Width.FloatValue;
+    g_fCvar_HUD2_Height = g_hCvar_HUD2_Height.FloatValue;
+
+    g_hCvar_HUD3_Text.GetString(g_sCvar_HUD3_Text, sizeof(g_sCvar_HUD3_Text));
+    g_bCvar_HUD3_Text = (g_sCvar_HUD3_Text[0] != 0);
+    g_iCvar_HUD3_TextAlign = g_hCvar_HUD3_TextAlign.IntValue;
+    g_bCvar_HUD3_BlinkTank = g_hCvar_HUD3_BlinkTank.BoolValue;
+    g_bCvar_HUD3_Blink = g_hCvar_HUD3_Blink.BoolValue;
+    g_bCvar_HUD3_Beep = g_hCvar_HUD3_Beep.BoolValue;
+    g_bCvar_HUD3_Visible = g_hCvar_HUD3_Visible.BoolValue;
+    g_bCvar_HUD3_Background = g_hCvar_HUD3_Background.BoolValue;
+    g_iCvar_HUD3_Team = g_hCvar_HUD3_Team.IntValue;
+    g_iCvar_HUD3_Flag_Debug = g_hCvar_HUD3_Flag_Debug.IntValue;
+    g_bCvar_HUD3_Flag_Debug = (g_iCvar_HUD3_Flag_Debug > 0);
+    g_fCvar_HUD3_X = g_hCvar_HUD3_X.FloatValue;
+    g_fHUD3_X = g_fCvar_HUD3_X;
+    g_fCvar_HUD3_Y = g_hCvar_HUD3_Y.FloatValue;
+    g_fHUD3_Y = g_fCvar_HUD3_Y;
+    g_fCvar_HUD3_X_Speed = g_hCvar_HUD3_X_Speed.FloatValue;
+    g_bCvar_HUD3_X_Speed = (g_fCvar_HUD3_X_Speed > 0.0);
+    g_fCvar_HUD3_Y_Speed = g_hCvar_HUD3_Y_Speed.FloatValue;
+    g_bCvar_HUD3_Y_Speed = (g_fCvar_HUD3_Y_Speed > 0.0);
+    g_iCvar_HUD3_X_Direction = g_hCvar_HUD3_X_Direction.IntValue;
+    g_iCvar_HUD3_Y_Direction = g_hCvar_HUD3_Y_Direction.IntValue;
+    g_fCvar_HUD3_X_Min = g_hCvar_HUD3_X_Min.FloatValue;
+    g_fCvar_HUD3_Y_Min = g_hCvar_HUD3_Y_Min.FloatValue;
+    g_fCvar_HUD3_X_Max = g_hCvar_HUD3_X_Max.FloatValue;
+    g_fCvar_HUD3_Y_Max = g_hCvar_HUD3_Y_Max.FloatValue;
+    g_fCvar_HUD3_Width = g_hCvar_HUD3_Width.FloatValue;
+    g_fCvar_HUD3_Height = g_hCvar_HUD3_Height.FloatValue;
+
+    g_hCvar_HUD4_Text.GetString(g_sCvar_HUD4_Text, sizeof(g_sCvar_HUD4_Text));
+    g_bCvar_HUD4_Text = (g_sCvar_HUD4_Text[0] != 0);
+    g_iCvar_HUD4_TextAlign = g_hCvar_HUD4_TextAlign.IntValue;
+    g_bCvar_HUD4_BlinkTank = g_hCvar_HUD4_BlinkTank.BoolValue;
+    g_bCvar_HUD4_Blink = g_hCvar_HUD4_Blink.BoolValue;
+    g_bCvar_HUD4_Beep = g_hCvar_HUD4_Beep.BoolValue;
+    g_bCvar_HUD4_Visible = g_hCvar_HUD4_Visible.BoolValue;
+    g_bCvar_HUD4_Background = g_hCvar_HUD4_Background.BoolValue;
+    g_iCvar_HUD4_Team = g_hCvar_HUD4_Team.IntValue;
+    g_iCvar_HUD4_Flag_Debug = g_hCvar_HUD4_Flag_Debug.IntValue;
+    g_bCvar_HUD4_Flag_Debug = (g_iCvar_HUD4_Flag_Debug > 0);
+    g_fCvar_HUD4_X = g_hCvar_HUD4_X.FloatValue;
+    g_fHUD4_X = g_fCvar_HUD4_X;
+    g_fCvar_HUD4_Y = g_hCvar_HUD4_Y.FloatValue;
+    g_fHUD4_Y = g_fCvar_HUD4_Y;
+    g_fCvar_HUD4_X_Speed = g_hCvar_HUD4_X_Speed.FloatValue;
+    g_bCvar_HUD4_X_Speed = (g_fCvar_HUD4_X_Speed > 0.0);
+    g_fCvar_HUD4_Y_Speed = g_hCvar_HUD4_Y_Speed.FloatValue;
+    g_bCvar_HUD4_Y_Speed = (g_fCvar_HUD4_Y_Speed > 0.0);
+    g_iCvar_HUD4_X_Direction = g_hCvar_HUD4_X_Direction.IntValue;
+    g_iCvar_HUD4_Y_Direction = g_hCvar_HUD4_Y_Direction.IntValue;
+    g_fCvar_HUD4_X_Min = g_hCvar_HUD4_X_Min.FloatValue;
+    g_fCvar_HUD4_Y_Min = g_hCvar_HUD4_Y_Min.FloatValue;
+    g_fCvar_HUD4_X_Max = g_hCvar_HUD4_X_Max.FloatValue;
+    g_fCvar_HUD4_Y_Max = g_hCvar_HUD4_Y_Max.FloatValue;
+    g_fCvar_HUD4_Width = g_hCvar_HUD4_Width.FloatValue;
+    g_fCvar_HUD4_Height = g_hCvar_HUD4_Height.FloatValue;
+
+    g_bCvar_BlinkTank = (g_bCvar_HUD1_BlinkTank || g_bCvar_HUD2_BlinkTank || g_bCvar_HUD3_BlinkTank || g_bCvar_HUD4_BlinkTank);
+
+    GetHUD_Flags();
+}
+
+/****************************************************************************************************/
+
+void GetHUD_Flags()
+{
+    if (g_bCvar_HUD1_Flag_Debug)
     {
-        g_bHUDEnabled = false;
-        delete g_hTimerHUD;
-        RequestFrame(OnNextFrameClearHUD); //延迟一帧清除HUD.
-        sMsg = "已关闭HUD显示";
+        g_iHUD1Flags = g_iCvar_HUD1_Flag_Debug;
     }
     else
     {
-        g_bHUDEnabled = true;
-        g_bHUDDirty = true;
-        CreateHUDTimer();
-        UpdateHUD();
-        sMsg = "已开启HUD显示";
+        g_iHUD1Flags = HUD_FLAG_TEXT;
+
+        switch (g_iCvar_HUD1_TextAlign)
+        {
+            case 1: g_iHUD1Flags |= HUD_FLAG_ALIGN_LEFT;
+            case 2: g_iHUD1Flags |= HUD_FLAG_ALIGN_CENTER;
+            case 3: g_iHUD1Flags |= HUD_FLAG_ALIGN_RIGHT;
+        }
+
+        switch (g_iCvar_HUD1_Team)
+        {
+            case 1: g_iHUD1Flags |= HUD_FLAG_TEAM_SURVIVORS;
+            case 2: g_iHUD1Flags |= HUD_FLAG_TEAM_INFECTED;
+        }
+
+        if (!g_bCvar_HUD1_Visible)
+            g_iHUD1Flags |= HUD_FLAG_NOTVISIBLE;
+
+        if (!g_bCvar_HUD1_Background)
+            g_iHUD1Flags |= HUD_FLAG_NOBG;
+
+        if (g_bCvar_HUD1_Blink)
+            g_iHUD1Flags |= HUD_FLAG_BLINK;
+
+        if (g_bCvar_HUD1_Beep)
+            g_iHUD1Flags |= HUD_FLAG_BEEP;
     }
 
-    if (client == 0)
-        PrintToServer("[提示] %s.", sMsg); //服务端控制台/RCON执行.
+    if (g_bCvar_HUD2_Flag_Debug)
+    {
+        g_iHUD2Flags = g_iCvar_HUD2_Flag_Debug;
+    }
     else
-        ReplyToCommand(client, "\x04[提示]\x03%s\x05.", sMsg);
+    {
+        g_iHUD2Flags = HUD_FLAG_TEXT;
 
-    return Plugin_Handled;
+        switch (g_iCvar_HUD2_TextAlign)
+        {
+            case 1: g_iHUD2Flags |= HUD_FLAG_ALIGN_LEFT;
+            case 2: g_iHUD2Flags |= HUD_FLAG_ALIGN_CENTER;
+            case 3: g_iHUD2Flags |= HUD_FLAG_ALIGN_RIGHT;
+        }
+
+        switch (g_iCvar_HUD2_Team)
+        {
+            case 1: g_iHUD2Flags |= HUD_FLAG_TEAM_SURVIVORS;
+            case 2: g_iHUD2Flags |= HUD_FLAG_TEAM_INFECTED;
+        }
+
+        if (!g_bCvar_HUD2_Visible)
+            g_iHUD2Flags |= HUD_FLAG_NOTVISIBLE;
+
+        if (!g_bCvar_HUD2_Background)
+            g_iHUD2Flags |= HUD_FLAG_NOBG;
+
+        if (g_bCvar_HUD2_Blink)
+            g_iHUD2Flags |= HUD_FLAG_BLINK;
+
+        if (g_bCvar_HUD2_Beep)
+            g_iHUD2Flags |= HUD_FLAG_BEEP;
+    }
+
+    if (g_bCvar_HUD3_Flag_Debug)
+    {
+        g_iHUD3Flags = g_iCvar_HUD3_Flag_Debug;
+    }
+    else
+    {
+        g_iHUD3Flags = HUD_FLAG_TEXT;
+
+        switch (g_iCvar_HUD3_TextAlign)
+        {
+            case 1: g_iHUD3Flags |= HUD_FLAG_ALIGN_LEFT;
+            case 2: g_iHUD3Flags |= HUD_FLAG_ALIGN_CENTER;
+            case 3: g_iHUD3Flags |= HUD_FLAG_ALIGN_RIGHT;
+        }
+
+        switch (g_iCvar_HUD3_Team)
+        {
+            case 1: g_iHUD3Flags |= HUD_FLAG_TEAM_SURVIVORS;
+            case 2: g_iHUD3Flags |= HUD_FLAG_TEAM_INFECTED;
+        }
+
+        if (!g_bCvar_HUD3_Visible)
+            g_iHUD3Flags |= HUD_FLAG_NOTVISIBLE;
+
+        if (!g_bCvar_HUD3_Background)
+            g_iHUD3Flags |= HUD_FLAG_NOBG;
+
+        if (g_bCvar_HUD3_Blink)
+            g_iHUD3Flags |= HUD_FLAG_BLINK;
+
+        if (g_bCvar_HUD3_Beep)
+            g_iHUD3Flags |= HUD_FLAG_BEEP;
+    }
+
+    if (g_bCvar_HUD4_Flag_Debug)
+    {
+        g_iHUD4Flags = g_iCvar_HUD4_Flag_Debug;
+    }
+    else
+    {
+        g_iHUD4Flags = HUD_FLAG_TEXT;
+
+        switch (g_iCvar_HUD4_TextAlign)
+        {
+            case 1: g_iHUD4Flags |= HUD_FLAG_ALIGN_LEFT;
+            case 2: g_iHUD4Flags |= HUD_FLAG_ALIGN_CENTER;
+            case 3: g_iHUD4Flags |= HUD_FLAG_ALIGN_RIGHT;
+        }
+
+        switch (g_iCvar_HUD4_Team)
+        {
+            case 1: g_iHUD4Flags |= HUD_FLAG_TEAM_SURVIVORS;
+            case 2: g_iHUD4Flags |= HUD_FLAG_TEAM_INFECTED;
+        }
+
+        if (!g_bCvar_HUD4_Visible)
+            g_iHUD4Flags |= HUD_FLAG_NOTVISIBLE;
+
+        if (!g_bCvar_HUD4_Background)
+            g_iHUD4Flags |= HUD_FLAG_NOBG;
+
+        if (g_bCvar_HUD4_Blink)
+            g_iHUD4Flags |= HUD_FLAG_BLINK;
+
+        if (g_bCvar_HUD4_Beep)
+            g_iHUD4Flags |= HUD_FLAG_BEEP;
+    }
 }
 
-//延迟一帧清除HUD.
-public void OnNextFrameClearHUD(any data)
+/****************************************************************************************************/
+
+public void HookEvents()
 {
-    //同一帧内可能先关后开, 此时不能清除重新开启后的HUD.
-    if (!g_bHUDEnabled)
-        ClearHUD();
+    if (g_bCvar_Enabled && !g_bEventsHooked)
+    {
+        g_bEventsHooked = true;
+
+        HookEvent("tank_spawn", Event_TankSpawn);
+        HookEvent("player_death", Event_TankKilled);
+        HookEvent("round_start", Event_RoundStart);
+        return;
+    }
+
+    if (!g_bCvar_Enabled && g_bEventsHooked)
+    {
+        g_bEventsHooked = false;
+
+        UnhookEvent("tank_spawn", Event_TankSpawn);
+        UnhookEvent("player_death", Event_TankKilled);
+        UnhookEvent("round_start", Event_RoundStart);
+        return;
+    }
 }
 
-// ====================================================================================================
-void CreateHUDTimer()
+/****************************************************************************************************/
+
+public void Event_TankKilled(Handle event, const char[] name, bool dontBroadcast)
 {
-    delete g_hTimerHUD;
-    // 不能加 TIMER_FLAG_NO_MAPCHANGE: 换图时 SourceMod 会杀掉 timer 但 g_hTimerHUD 仍是旧 Handle,
-    // 下一张图 OnConfigsExecuted 再 delete 会报 "Handle is invalid". UpdateHUD 内部已有实体保护.
-    g_hTimerHUD = CreateTimer(HUD_CHECK_INTERVAL, TimerUpdateHUD, _, TIMER_REPEAT);
+	if (!g_bAliveTank) return; // No tank in play; no damage to record
+	
+	int victim = GetClientOfUserId(GetEventInt(event, "userid"));
+
+	if(IsAiTank(victim))
+    {
+        g_bAliveTank = false;
+    }
 }
+
+public  void Event_RoundStart(Handle event, const char[] name, bool dontBroadcast)
+{
+	g_bAliveTank = false;
+	g_iRound++;
+}
+
+bool IsAiTank(int tank)
+{
+	if (tank != 0 && GetClientTeam(tank) == 3 && GetEntProp(tank, Prop_Send, "m_zombieClass") == 8)
+	{
+		return true;
+	}
+	return false;
+}
+
+public void Event_TankSpawn(Event event, const char[] name, bool dontBroadcast)
+{
+    if (g_bCvar_BlinkTank)
+        g_bAliveTank = true;
+}
+
+/****************************************************************************************************/
 
 public Action TimerUpdateHUD(Handle timer)
 {
-    UpdateFixTeamShuffleHUD();
-    UpdateHUD();
+    if (g_bCvar_Enabled)
+        UpdateHUD();
+
     return Plugin_Continue;
 }
 
-// ====================================================================================================
-// 清除所有HUD槽位.
-void ClearHUD()
+/****************************************************************************************************/
+
+public void UpdateHUD()
 {
-    if (FindGameRulesEntity() == INVALID_ENT_REFERENCE)
-        return; //换图瞬间没有 GameRules proxy, 直接跳过.
-
-    GameRules_SetProp("m_iScriptedHUDFlags", HUD_FLAG_NOTVISIBLE, _, HUD1);
-    GameRules_SetPropString("m_szScriptedHUDStringSet", "", _, HUD1);
-    GameRules_SetProp("m_iScriptedHUDFlags", HUD_FLAG_NOTVISIBLE, _, HUD2);
-    GameRules_SetPropString("m_szScriptedHUDStringSet", "", _, HUD2);
-}
-
-// 找到 L4D2 的 CTerrorGameRulesProxy 实体（GameRules_SetProp* / GameRules_GetProp* 需要它存在）.
-int FindGameRulesEntity()
-{
-    int entity = FindEntityByClassname(-1, "terror_gamerules");
-    if (entity == INVALID_ENT_REFERENCE)
-    {
-        int maxEntities = GetEntityCount();
-        for (int i = MaxClients + 1; i < maxEntities; i++)
-        {
-            if (!IsValidEntity(i))
-                continue;
-
-            char sNetClass[64];
-            if (GetEntityNetClass(i, sNetClass, sizeof(sNetClass)) && StrEqual(sNetClass, "CTerrorGameRulesProxy"))
-                return i;
-        }
-
-        return INVALID_ENT_REFERENCE;
-    }
-
-    char sNetClass[64];
-    if (GetEntityNetClass(entity, sNetClass, sizeof(sNetClass)) && StrEqual(sNetClass, "CTerrorGameRulesProxy"))
-        return entity;
-
-    return INVALID_ENT_REFERENCE;
-}
-
-// ====================================================================================================
-// l4d2_fix_team_shuffle_edi 修复队伍 HUD_TICKER (槽位6, 带背景)
-// ====================================================================================================
-void UpdateFixTeamShuffleHUD()
-{
-    if (!g_bFixTeamShuffleAvailable)
-    {
-        if (g_bFixHUDVisible)
-            HideFixHUD();
-        return;
-    }
-
-    if (GetFeatureStatus(FeatureType_Native, "L4D2_FixTeamShuffle_IsFixComplete") != FeatureStatus_Available)
-        return;
-
-    bool bInProgress = !L4D2_FixTeamShuffle_IsFixComplete();
-
-    if (bInProgress && !g_bFixTeamShuffleInProgress)
-    {
-        StartFixHUD();
-    }
-    else if (!bInProgress && g_bFixTeamShuffleInProgress)
-    {
-        CompleteFixHUD();
-    }
-}
-
-void StartFixHUD()
-{
-    g_bFixTeamShuffleInProgress = true;
-    g_iFixDotCount = 0;
-
-    // 修复队伍提示优先: 结束仍在展示的局末趣文 (两者位置接近, 同时显示会互相压字).
-    // 但池子要留着 —— 等修复提示结束后补放, 这样"半场结束推的趣文"不会被白白丢掉.
-    if (g_bFunFactHUDVisible)
-    {
-        // 诊断: 修复提示把趣文顶掉(回合开始瞬间触发修复时, 趣文刚显示就被撤).
-        FunFactLog("[HUD] 趣文被修复队伍提示打断: 停在第 %d/%d 条 -> 暂缓, 等修复提示结束后补放.",
-            g_iFunFactPoolIndex + 1, g_iFunFactPoolCount);
-
-        HideFunFactHUDSlotOnly();
-        DeferFunFactHUD();
-    }
-
-    ShowFixHUDText(FIX_MSG_BASE);
-
-    delete g_hFixAnimTimer;
-    g_hFixAnimTimer = null;
-    g_hFixAnimTimer = CreateTimer(FIX_ANIM_INTERVAL, Timer_FixAnim, _, TIMER_REPEAT);
-
-    delete g_hFixDoneTimer;
-    g_hFixDoneTimer = null;
-}
-
-public Action Timer_FixAnim(Handle timer)
-{
-    if (!g_bFixTeamShuffleInProgress)
-        return Plugin_Stop;
-
-    g_iFixDotCount++;
-    if (g_iFixDotCount > FIX_MSG_MAX_DOTS)
-        g_iFixDotCount = 0;
-
-    char sMsg[512];
-    strcopy(sMsg, sizeof(sMsg), FIX_MSG_BASE);
-    for (int i = 0; i < g_iFixDotCount; i++)
-        StrCat(sMsg, sizeof(sMsg), ".");
-
-    ShowFixHUDText(sMsg);
-    return Plugin_Continue;
-}
-
-void ShowFixHUDText(const char[] sText)
-{
-    if (FindGameRulesEntity() == INVALID_ENT_REFERENCE)
-        return;
-
-    GameRules_SetProp("m_iScriptedHUDFlags", FIX_HUD_FLAGS, _, HUD_TICKER);
-    GameRules_SetPropFloat("m_fScriptedHUDPosX", FIX_HUD_X, HUD_TICKER);
-    GameRules_SetPropFloat("m_fScriptedHUDPosY", FIX_HUD_Y, HUD_TICKER);
-    GameRules_SetPropFloat("m_fScriptedHUDWidth", FIX_HUD_WIDTH, HUD_TICKER);
-    GameRules_SetPropFloat("m_fScriptedHUDHeight", FIX_HUD_HEIGHT, HUD_TICKER);
-    GameRules_SetPropString("m_szScriptedHUDStringSet", sText, _, HUD_TICKER);
-    g_bFixHUDVisible = true;
-}
-
-void CompleteFixHUD()
-{
-    g_bFixTeamShuffleInProgress = false;
-
-    delete g_hFixAnimTimer;
-    g_hFixAnimTimer = null;
-
-    ShowFixHUDText(FIX_MSG_DONE);
-
-    delete g_hFixDoneTimer;
-    g_hFixDoneTimer = null;
-    g_hFixDoneTimer = CreateTimer(FIX_DONE_HIDE_TIME, Timer_HideFixHUD);
-
-    // 刚才因修复提示暂缓的趣文: 等"修正完成"提示消失后再补放(两个槽位位置接近, 不能叠着显示).
-    if (g_bFunFactDeferred)
-    {
-        delete g_hFunFactDeferTimer;
-        g_hFunFactDeferTimer = CreateTimer(FIX_DONE_HIDE_TIME + 0.2, Timer_ResumeDeferredFunFact);
-    }
-}
-
-public Action Timer_HideFixHUD(Handle timer)
-{
-    // 不能在回调里 delete 自己; 只清空句柄和 HUD 槽位.
-    g_hFixDoneTimer = null;
-    ClearFixHUDSlot();
-    return Plugin_Stop;
-}
-
-void HideFixHUD()
-{
-    delete g_hFixAnimTimer;
-    g_hFixAnimTimer = null;
-    delete g_hFixDoneTimer;
-    g_hFixDoneTimer = null;
-
-    ClearFixHUDSlot();
-}
-
-void ClearFixHUDSlot()
-{
-    g_bFixTeamShuffleInProgress = false;
-    g_iFixDotCount = 0;
-
-    if (FindGameRulesEntity() == INVALID_ENT_REFERENCE)
-    {
-        g_bFixHUDVisible = false;
-        return;
-    }
-
-    GameRules_SetProp("m_iScriptedHUDFlags", HUD_FLAG_NOTVISIBLE, _, HUD_TICKER);
-    GameRules_SetPropString("m_szScriptedHUDStringSet", "", _, HUD_TICKER);
-    g_bFixHUDVisible = false;
-}
-
-public void L4D2_FixTeamShuffle_OnFixComplete()
-{
-    CompleteFixHUD();
-}
-
-// ====================================================================================================
-// 趣文链路诊断: 追加一行到专用日志文件(LogToFile 自带时间戳 + 插件名标签).
-// 开关 sm_funfact_debug(默认关 0); 与 SourceMod 通用日志分开, 免得被其它调试信息淹没.
-// ====================================================================================================
-void FunFactLog(const char[] fmt, any ...)
-{
-    // 取不到开关时也当关闭处理(日志默认关, 免得 cvar 异常时反而开始写文件).
-    if (g_hCvarFunFactDebug == null || !g_hCvarFunFactDebug.BoolValue)
-        return;
-
-    char sMsg[512];
-    VFormat(sMsg, sizeof(sMsg), fmt, 2);
-
-    LogToFile(FUNFACT_LOG_FILE, "%s", sMsg);
-}
-
-// ====================================================================================================
-// 局末趣文 HUD (独立槽位 FUNFACT_HUD)
-//    由 l4d2_playstats_tranchi 在回合结束时调用, 一次把多条趣文(每条一行)传进来, 这里轮播.
-//
-//    为什么不能"只写一次":
-//      1) 6 号 HUD_TICKER 是游戏自带 ticker 的槽位, 回合结束时游戏正在往那里写结算/奖励提示,
-//         只写一次会立刻被游戏覆盖;
-//      2) 回合结束~下一回合开始这段时间屏幕上先是记分板/过渡画面, 脚本 HUD 会被盖住,
-//         即使写进去了玩家也看不到.
-//    因此这里: 独立槽位 + 每 FUNFACT_REFRESH_INTERVAL 秒重写当前这条, 直到窗口用完
-//    或到达 FUNFACT_MAX_DISPLAY 上限.
-//
-//    轮播规则: 槽位一次只放一条; 每 FUNFACT_FACT_INTERVAL 秒(1.5 秒)换成池内下一条"还没显示过的"
-//    (池内都显示过后就停在最后一条, 不回头重播); 池内只有一条时整段窗口都显示它, 不换条.
-//    池子内容由调用方决定:
-//      - ScriptedHud_ShowRoundFunFact : l4d2_playstats_tranchi 送"本回合趣文"(全场趣文走它聊天的另一条);
-//      - ScriptedHud_ShowText        : 其它插件想在这个位置显示任意文字时用(同一个槽位, 后来者覆盖).
-// ====================================================================================================
-public int Native_ShowRoundFunFact(Handle plugin, int numParams)
-{
-    return Native_ShowSlotText(numParams, "趣文");
-}
-
-// 通用: 其它插件往"趣文槽位"(槽位 2, 位置/大小/背景同回合趣文)写文字.
-// 与趣文完全共用一套槽位与轮播机制: 文本内换行 = 多条轮播, 聊天颜色码会被去掉, 修复队伍提示优先(暂缓补放).
-public int Native_ShowText(Handle plugin, int numParams)
-{
-    return Native_ShowSlotText(numParams, "外部文本");
-}
-
-// 两个 native 的公共实现: 取文本 -> 建池 -> 起窗口(撞上修复提示则暂缓).
-int Native_ShowSlotText(int numParams, const char[] sSource)
-{
-    if (numParams < 2)
-        return 0;
-
-    // 整段文本: 一行一条 (单条调用方传一行).
-    static char sText[FUNFACT_INPUT_MAX];
-    GetNativeString(1, sText, sizeof(sText));
-
-    if (sText[0] == '\0')
-        return 0;
-
-    float fHideTime = GetNativeCell(2);
-
-    // 修复队伍进行中时, 修复提示优先 —— 但不再直接丢弃:
-    // 先把池子建好、暂缓显示, 等修复提示结束后自动补放(见 Timer_ResumeDeferredFunFact).
-    if (g_bFixTeamShuffleInProgress)
-    {
-        if (BuildFunFactPool(sText) <= 0)
-        {
-            FunFactLog("[HUD] %s 被拒: 拆行后没有有效条目.", sSource);
-            return 0;
-        }
-
-        DeferFunFactHUD();
-        FunFactLog("[HUD] %s 暂缓: 修复队伍流程进行中 -> 池内 %d 条等修复提示结束后补放 (最多等 %.0f 秒).",
-            sSource, g_iFunFactPoolCount, FUNFACT_FIX_DEFER_MAX);
-        return 1;
-    }
-
-    if (BuildFunFactPool(sText) <= 0)
-    {
-        FunFactLog("[HUD] %s 被拒: 拆行后没有有效条目.", sSource);
-        return 0;
-    }
-
-    ClearFunFactDeferral();
-    StartFunFactHUD((fHideTime > 0.0) ? fHideTime : FUNFACT_HIDE_DEFAULT);
-
-    FunFactLog("[HUD] %s 入池显示: %d 条, 窗口 %.1f 秒.", sSource, g_iFunFactPoolCount,
-        (fHideTime > 0.0) ? fHideTime : FUNFACT_HIDE_DEFAULT);
-
-    return 1;
-}
-
-// 暂缓显示: 池子已建好(或被打断时保留着), 等修复提示结束后补放.
-void DeferFunFactHUD()
-{
-    g_bFunFactDeferred = true;
-    g_fFunFactDeferDeadline = GetGameTime() + FUNFACT_FIX_DEFER_MAX;
-}
-
-// 取消暂缓(有新的正常推送时调用, 免得旧的暂缓把新池子又放一遍).
-void ClearFunFactDeferral()
-{
-    g_bFunFactDeferred = false;
-
-    delete g_hFunFactDeferTimer;
-    g_hFunFactDeferTimer = null;
-}
-
-// 修复提示结束后补放: "修正完成"提示会占 5 秒(FIX_DONE_HIDE_TIME), 之后才轮到趣文.
-public Action Timer_ResumeDeferredFunFact(Handle timer)
-{
-    g_hFunFactDeferTimer = null;
-
-    if (!g_bFunFactDeferred)
-        return Plugin_Stop;
-
-    g_bFunFactDeferred = false;
-
-    if (g_iFunFactPoolCount <= 0)
-        return Plugin_Stop;
-
-    // 修复流程又开始了 / 等太久了: 放弃补放, 清掉池子.
-    if (g_bFixTeamShuffleInProgress || GetGameTime() > g_fFunFactDeferDeadline)
-    {
-        FunFactLog("[HUD] 趣文放弃补放: %s (停在第 %d/%d 条).",
-            g_bFixTeamShuffleInProgress ? "修复流程又开始了" : "超过暂缓上限",
-            g_iFunFactPoolIndex + 1, g_iFunFactPoolCount);
-
-        ResetFunFactPool();
-        return Plugin_Stop;
-    }
-
-    FunFactLog("[HUD] 修复提示结束, 补放趣文: 第 %d/%d 条起, 窗口 %.1f 秒.",
-        g_iFunFactPoolIndex + 1, g_iFunFactPoolCount, FUNFACT_DEFER_SHOW);
-
-    ResumeFunFactHUD(FUNFACT_DEFER_SHOW);
-    return Plugin_Stop;
-}
-
-// 把调用方给的整段趣文按行拆成轮播池: 逐条去掉聊天颜色码(\x01-\x05, 脚本 HUD 不解析, 会画成方块)
-// 并裁掉首尾空白. 返回实际入池条数.
-int BuildFunFactPool(const char[] sFacts)
-{
-    g_iFunFactPoolCount = 0;
-    g_iFunFactPoolIndex = 0;
-
-    // 多出来的行直接丢弃(copyRemainder 默认 false), 只保留前 FUNFACT_POOL_MAX 条.
-    int iLines = ExplodeString(sFacts, "\n", g_sFunFactPool, FUNFACT_POOL_MAX, FUNFACT_TEXT_MAX);
-
-    for (int i = 0; i < iLines; i++)
-    {
-        StripFunFactChatColors(g_sFunFactPool[i]);
-        TrimFunFactText(g_sFunFactPool[i]);
-
-        if (g_sFunFactPool[i][0] == '\0')
-            continue;
-
-        // 跳过空行后往前压紧.
-        if (i != g_iFunFactPoolCount)
-            strcopy(g_sFunFactPool[g_iFunFactPoolCount], FUNFACT_TEXT_MAX, g_sFunFactPool[i]);
-
-        g_iFunFactPoolCount++;
-    }
-
-    return g_iFunFactPoolCount;
-}
-
-// 从池子第一条开始显示(整段窗口重新计时).
-void StartFunFactHUD(float fDuration)
-{
-    if (g_iFunFactPoolCount <= 0)
-        return;
-
-    g_iFunFactPoolIndex = 0;
-    ResumeFunFactHUD(fDuration);
-}
-
-// 开启/重启一次展示窗口: 从当前这条继续轮(跨回合续轮时不重置下标).
-void ResumeFunFactHUD(float fDuration)
-{
-    if (g_iFunFactPoolCount <= 0)
-        return;
-
-    float fNow = GetGameTime();
-
-    // 诊断: 上一轮展示还在进行时被新的推送替换(会丢掉剩余时间).
-    if (g_bFunFactHUDVisible)
-        FunFactLog("[HUD] 趣文被新的推送替换: 原来停在第 %d/%d 条.", g_iFunFactPoolIndex + 1, g_iFunFactPoolCount);
-
-    g_fFunFactExpire = fNow + fDuration;
-    g_fFunFactHardExpire = fNow + fDuration + FUNFACT_MAX_DISPLAY;
-    g_fFunFactNextSwitch = fNow + FUNFACT_FACT_INTERVAL;
-    g_bFunFactHUDVisible = true;
-    g_bFunFactPending = (g_iFunFactPoolIndex + 1 < g_iFunFactPoolCount);
-    g_bFunFactNoGameRulesWarned = false; // 新窗口可以再提醒一次.
-    g_bFunFactTimerPropsChecked = false; // 新窗口记录一次槽位计时器属性.
-
-    // 立即显示, 不等第一个 tick.
-    ShowFunFactHUDText(g_sFunFactPool[g_iFunFactPoolIndex]);
-
-    // 诊断: 定位"有的时候不显示"的关键时间线 —— 窗口从第几条开始, 多长, 游戏时间多少.
-    FunFactLog("[HUD] 趣文开始轮播: 第 %d/%d 条起, 窗口 %.1f 秒, 每条 %.1f 秒 (t=%.1f, GameRules=%s).",
-        g_iFunFactPoolIndex + 1, g_iFunFactPoolCount, fDuration, FUNFACT_FACT_INTERVAL, fNow,
-        (FindGameRulesEntity() == INVALID_ENT_REFERENCE) ? "未就绪!" : "OK");
-
-    delete g_hFunFactTimer;
-    g_hFunFactTimer = CreateTimer(FUNFACT_REFRESH_INTERVAL, Timer_FunFactHUD, _, TIMER_REPEAT);
-}
-
-public Action Timer_FunFactHUD(Handle timer)
-{
-    float fNow = GetGameTime();
-
-    if (!g_bFunFactHUDVisible || fNow >= g_fFunFactExpire || fNow >= g_fFunFactHardExpire)
-    {
-        // 诊断: 窗口正常到点结束(或已被别处隐藏) —— 看它一共放到第几条, 用来判断是否够玩家看到.
-        if (g_bFunFactHUDVisible)
-        {
-            FunFactLog("[HUD] 趣文窗口结束: 停在第 %d/%d 条 (t=%.1f, 计划结束 %.1f).",
-                g_iFunFactPoolIndex + 1, g_iFunFactPoolCount, fNow, g_fFunFactExpire);
-        }
-
-        // 不能在回调里 delete 自己; 只清句柄和槽位.
-        g_hFunFactTimer = null;
-        HideFunFactHUD();
-        return Plugin_Stop;
-    }
-
-    // 到点换下一条"还没显示过的"; 池内都显示过了就停在最后一条.
-    // FUNFACT_FACT_INTERVAL 是重写间隔的整数倍, 到点了才换下一条, 所以放宽 0.01 秒兜住浮点/帧抖动.
-    if (fNow + 0.01 >= g_fFunFactNextSwitch && g_iFunFactPoolIndex + 1 < g_iFunFactPoolCount)
-    {
-        g_iFunFactPoolIndex++;
-        g_bFunFactPending = (g_iFunFactPoolIndex + 1 < g_iFunFactPoolCount);
-
-        // 从当前时间重新起步(不追帧): 卡顿/暂停后不会连跳好几条.
-        g_fFunFactNextSwitch = fNow + FUNFACT_FACT_INTERVAL;
-    }
-
-    // 游戏/其它插件可能已经清掉或改写了该槽位: 每次重新写入整组属性, 保证整段显示时间都可见.
-    ShowFunFactHUDText(g_sFunFactPool[g_iFunFactPoolIndex]);
-    return Plugin_Continue;
-}
-
-void ShowFunFactHUDText(const char[] sText)
-{
-    if (FindGameRulesEntity() == INVALID_ENT_REFERENCE)
-    {
-        // 诊断: GameRules 没就绪时整组属性都写不进去(换图瞬间会这样), 每个窗口只提醒一次, 别每 0.5 秒刷.
-        if (!g_bFunFactNoGameRulesWarned)
-        {
-            g_bFunFactNoGameRulesWarned = true;
-            FunFactLog("[HUD] 趣文写入被跳过: GameRules 实体未就绪 (本窗口只提醒一次).");
-        }
-
-        return;
-    }
-
-    // 脚本 HUD 每个槽位还带一组"自动隐藏计时器"属性(m_iScriptedHUDTimerMode / m_fScriptedHUDTimerBase /
-    // m_fScriptedHUDTimerAdd; 注意这组属性只有 0~3 号槽位有, 趣文用的正是 2 号).
-    // 若那里留着非 0 值, 计时到期后引擎会持续把该槽位判为隐藏, 我们每 0.5 秒重写 flags 也压不住 ——
-    // 表现就是"窗口设了 8 秒, 实际只显示四五秒". 这里每次写入都把该槽位的计时属性清零(只动我们自己的槽位).
-    if (!g_bFunFactTimerPropsChecked)
-    {
-        g_bFunFactTimerPropsChecked = true;
-        FunFactLog("[HUD] 槽位计时器属性(清零前): mode=%d base=%.2f add=%.2f.",
-            GameRules_GetProp("m_iScriptedHUDTimerMode", _, FUNFACT_HUD),
-            GameRules_GetPropFloat("m_fScriptedHUDTimerBase", FUNFACT_HUD),
-            GameRules_GetPropFloat("m_fScriptedHUDTimerAdd", FUNFACT_HUD));
-    }
-
-    GameRules_SetProp("m_iScriptedHUDTimerMode", 0, _, FUNFACT_HUD);
-    GameRules_SetPropFloat("m_fScriptedHUDTimerBase", 0.0, FUNFACT_HUD);
-    GameRules_SetPropFloat("m_fScriptedHUDTimerAdd", 0.0, FUNFACT_HUD);
-
-    GameRules_SetProp("m_iScriptedHUDFlags", FUNFACT_HUD_FLAGS, _, FUNFACT_HUD);
-    GameRules_SetPropFloat("m_fScriptedHUDPosX", FUNFACT_HUD_X, FUNFACT_HUD);
-    GameRules_SetPropFloat("m_fScriptedHUDPosY", FUNFACT_HUD_Y, FUNFACT_HUD);
-    GameRules_SetPropFloat("m_fScriptedHUDWidth", FUNFACT_HUD_WIDTH, FUNFACT_HUD);
-    GameRules_SetPropFloat("m_fScriptedHUDHeight", FUNFACT_HUD_HEIGHT, FUNFACT_HUD);
-    GameRules_SetPropString("m_szScriptedHUDStringSet", sText, _, FUNFACT_HUD);
-    g_bFunFactHUDVisible = true;
-}
-
-// 只撤下槽位与重写计时器, 保留池子和当前下标(暂缓补放要用).
-void HideFunFactHUDSlotOnly()
-{
-    ClearFunFactHUDSlot();
-
-    g_bFunFactHUDVisible = false;
-
-    delete g_hFunFactTimer;
-    g_hFunFactTimer = null;
-}
-
-// 清空轮播池状态.
-void ResetFunFactPool()
-{
-    g_iFunFactPoolCount = 0;
-    g_iFunFactPoolIndex = 0;
-    g_bFunFactPending = false;
-}
-
-// 彻底收尾: 槽位 + 池子 + 暂缓状态.
-void HideFunFactHUD()
-{
-    HideFunFactHUDSlotOnly();
-    ResetFunFactPool();
-    ClearFunFactDeferral();
-}
-
-// 当前正在显示的那条趣文(池空时给空串).
-void GetFunFactCurrentText(char[] sBuffer, int iLen)
-{
-    if (g_iFunFactPoolCount <= 0 || g_iFunFactPoolIndex < 0 || g_iFunFactPoolIndex >= g_iFunFactPoolCount)
-    {
-        sBuffer[0] = '\0';
-        return;
-    }
-
-    strcopy(sBuffer, iLen, g_sFunFactPool[g_iFunFactPoolIndex]);
-}
-
-// 只有当槽位里还是我们写进去的文字时才清空: 若期间游戏/其它插件改写了该槽位, 保持原样不破坏它们.
-void ClearFunFactHUDSlot()
-{
-    if (FindGameRulesEntity() == INVALID_ENT_REFERENCE)
-        return;
-
-    char sOurs[FUNFACT_TEXT_MAX];
-    GetFunFactCurrentText(sOurs, sizeof(sOurs));
-
-    char sCurrent[FUNFACT_TEXT_MAX];
-    GameRules_GetPropString("m_szScriptedHUDStringSet", sCurrent, sizeof(sCurrent), FUNFACT_HUD);
-
-    if (sOurs[0] != '\0' && sCurrent[0] != '\0' && !StrEqual(sCurrent, sOurs))
-        return;
-
-    GameRules_SetProp("m_iScriptedHUDFlags", HUD_FLAG_NOTVISIBLE, _, FUNFACT_HUD);
-    GameRules_SetPropString("m_szScriptedHUDStringSet", "", _, FUNFACT_HUD);
-}
-
-// 去掉聊天颜色控制码 \x01-\x05 (PrintToChat 专用, 脚本 HUD 不认识).
-void StripFunFactChatColors(char[] sText)
-{
-    int iWrite = 0;
-
-    for (int iRead = 0; sText[iRead] != '\0'; iRead++)
-    {
-        if (sText[iRead] >= 1 && sText[iRead] <= 5)
-            continue;
-
-        sText[iWrite++] = sText[iRead];
-    }
-
-    sText[iWrite] = '\0';
-}
-
-// 去掉首尾空白/换行: HUD 每行是单行框, 换行会撑高并挤掉正文(轮播池里每条都已拆成单独一行).
-void TrimFunFactText(char[] sText)
-{
-    int iStart = 0;
-    while (sText[iStart] == ' ' || sText[iStart] == '\t' || sText[iStart] == '\r' || sText[iStart] == '\n')
-        iStart++;
-
-    int iEnd = strlen(sText);
-    while (iEnd > iStart && (sText[iEnd - 1] == ' ' || sText[iEnd - 1] == '\t' || sText[iEnd - 1] == '\r' || sText[iEnd - 1] == '\n'))
-        iEnd--;
-
-    // 统一在这里收尾: 全空白输入也会得到空串.
-    int iWrite = 0;
-    for (int i = iStart; i < iEnd; i++)
-        sText[iWrite++] = sText[i];
-
-    sText[iWrite] = '\0';
-}
-
-// ====================================================================================================
-// 按需更新: 内容/标志与上次发送的一致且无强制标记时直接跳过, 不调用 GameRules_SetProp*.
-// ====================================================================================================
-void UpdateHUD()
-{
-    if (!g_bHUDEnabled)
-        return;
-
-    // 开图前/换图瞬间 GameRules proxy 可能不存在, 此时不能调用 GameRules_SetProp*.
-    if (FindGameRulesEntity() == INVALID_ENT_REFERENCE)
-    {
-        g_bHUDDirty = true; //等实体存在后强制补发一次.
-        return;
-    }
-
     GetHUD_Texts();
+    GetHUD_Pos();
 
-    bool bTankAlive = HasAnyTankAlive();
-    int iFlags1 = bTankAlive ? (HUD1_FLAGS | HUD_FLAG_BLINK) : HUD1_FLAGS;
-    int iFlags2 = HUD2_FLAGS;
-
-    bool bChanged1 = g_bHUDDirty || iFlags1 != g_iHUDLastFlags[HUD1] || !StrEqual(g_sHUD_TextArray[HUD1], g_sHUD_LastTextArray[HUD1]);
-    bool bChanged2 = g_bHUDDirty || iFlags2 != g_iHUDLastFlags[HUD2] || !StrEqual(g_sHUD_TextArray[HUD2], g_sHUD_LastTextArray[HUD2]);
-
-    if (!bChanged1 && !bChanged2)
-        return;
-
-    g_bHUDDirty = false;
-
-    if (bChanged1)
-    {
-        g_iHUDLastFlags[HUD1] = iFlags1;
-        strcopy(g_sHUD_LastTextArray[HUD1], sizeof(g_sHUD_LastTextArray[]), g_sHUD_TextArray[HUD1]);
-
-        // HUD1: 进度/坦克/女巫/奖励分. 有坦克存活时闪烁.
-        GameRules_SetProp("m_iScriptedHUDFlags", iFlags1, _, HUD1);
-        GameRules_SetPropFloat("m_fScriptedHUDPosX", HUD1_X, HUD1);
-        GameRules_SetPropFloat("m_fScriptedHUDPosY", HUD1_Y, HUD1);
-        GameRules_SetPropFloat("m_fScriptedHUDWidth", HUD_WIDTH, HUD1);
-        GameRules_SetPropFloat("m_fScriptedHUDHeight", HUD_HEIGHT * (CountCharInString(g_sHUD_TextArray[HUD1], '\n') + 1), HUD1);
-        GameRules_SetPropString("m_szScriptedHUDStringSet", g_sHUD_TextArray[HUD1], _, HUD1);
-    }
-
-    if (bChanged2)
-    {
-        g_iHUDLastFlags[HUD2] = iFlags2;
-        strcopy(g_sHUD_LastTextArray[HUD2], sizeof(g_sHUD_LastTextArray[]), g_sHUD_TextArray[HUD2]);
-
-        // HUD2: 服务器名字/人数/时间.
-        GameRules_SetProp("m_iScriptedHUDFlags", iFlags2, _, HUD2);
-        GameRules_SetPropFloat("m_fScriptedHUDPosX", HUD2_X, HUD2);
-        GameRules_SetPropFloat("m_fScriptedHUDPosY", HUD2_Y, HUD2);
-        GameRules_SetPropFloat("m_fScriptedHUDWidth", HUD_WIDTH, HUD2);
-        GameRules_SetPropFloat("m_fScriptedHUDHeight", HUD_HEIGHT * (CountCharInString(g_sHUD_TextArray[HUD2], '\n') + 1), HUD2);
-        GameRules_SetPropString("m_szScriptedHUDStringSet", g_sHUD_TextArray[HUD2], _, HUD2);
-    }
-}
-
-// ====================================================================================================
-void GetHUD_Texts()
-{
-    GetHUD1_Text(g_sHUD_TextArray[HUD1], sizeof(g_sHUD_TextArray[]));
-    GetHUD2_Text(g_sHUD_TextArray[HUD2], sizeof(g_sHUD_TextArray[]));
-}
-
-// ====================================================================================================
-void GetHUD1_Text(char[] output, int size)
-{
-    bool IsStaticTank = false, IsStaticWitch = false;
-    ConVar cv;
-    if (g_bWitchAndTankSystemAvailable)
-    {
-        cv = FindConVar("sm_tank_can_spawn");
-        if (cv != null && cv.IntValue)
-        {
-            if (IsStaticTankMap())
-                IsStaticTank = false;
-            else
-                IsStaticTank = true;
-        }
-        cv = FindConVar("sm_witch_can_spawn");
-        if (cv != null && cv.IntValue)
-        {
-            if (IsStaticWitchMap())
-                IsStaticWitch = false;
-            else
-                IsStaticWitch = true;
-        }
-    }
-    FormatEx(output, size, "\0");
-
-    // left4dhooks 卸载/重载瞬间其 native 会解绑, 调用前必须确认可用, 否则报 "Native is not bound".
-    bool bL4DReady = LibraryExists("left4dhooks")
-        && GetFeatureStatus(FeatureType_Native, "L4D2Direct_GetTerrorNavArea") == FeatureStatus_Available;
-
-    if (bL4DReady)
-    {
-        int boss_proximity = RoundToNearest(GetBossProximity() * 100.0);
-        int g_fWitchPercent, g_fTankPercent;
-        g_fTankPercent = RoundToNearest(GetTankFlow(0) * 100.0);
-        g_fWitchPercent = RoundToNearest(GetWitchFlow(0) * 100.0);
-        FormatEx(output, size, "进度: [ %d%% ]", boss_proximity);
-        if (IsStaticTank || (!g_bWitchAndTankSystemAvailable && g_fTankPercent))
-        {
-            Format(output, size, "%s    坦克: [ %d%% ]", output, g_fTankPercent);
-        }
-        else if (!IsStaticTank)
-        {
-            Format(output, size, "%s    坦克: [ 固定 ]", output);
-        }
-        if (IsStaticWitch || (!g_bWitchAndTankSystemAvailable && g_fWitchPercent))
-        {
-            Format(output, size, "%s    女巫: [ %d%% ]", output, g_fWitchPercent);
-        }
-        else if (!IsStaticWitch)
-        {
-            Format(output, size, "%s    女巫: [ 固定 ]", output);
-        }
-    }
+    if (g_bCvar_HUD1_BlinkTank && g_bAliveTank)
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD1Flags | HUD_FLAG_BLINK, _, HUD1);
     else
-    {
-        // left4dhooks 暂不可用: 进度无法计算, 显示占位; 静态 boss 信息仍可来自 witch_and_tankifier.
-        FormatEx(output, size, "进度: [ -- ]");
-        if (IsStaticTank)
-            Format(output, size, "%s    坦克: [ 固定 ]", output);
-        if (IsStaticWitch)
-            Format(output, size, "%s    女巫: [ 固定 ]", output);
-    }
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD1Flags, _, HUD1);
+    GameRules_SetPropFloat("m_fScriptedHUDPosX", g_fHUD1_X, HUD1);
+    GameRules_SetPropFloat("m_fScriptedHUDPosY", g_fHUD1_Y, HUD1);
+    GameRules_SetPropFloat("m_fScriptedHUDWidth", g_fCvar_HUD1_Width, HUD1);
+    GameRules_SetPropFloat("m_fScriptedHUDHeight", g_fCvar_HUD1_Height * (CountCharInString(g_sHUD_TextArray[HUD1], '\n') + 1), HUD1);
 
-    // 第二行：队伍人数概览 —— **只在多人配置下显示**（默认要求 survivor_limit>=12，见 IsMultiplayerMode）。
-    // 4 人配置（applemod 4v4）不显示人数行：那里是原版 4v4 语义，
-    // 人数、l4d_superversus 的 !jg/!sur/!inf 这些都不存在，打出来只会误导。
-    // 取数口径见 GetHUDRoundCounts() / GetTeamLimit() 的注释。
-    // 队伍上限: **优先读游戏自身的 cvar**（survivor_limit / z_max_player_zombies，
-    // 它们永远反映当前配置的真实人数：4v4=4、12v12=12），读不到才退回
-    // l4d_superversus 的别名（l4d_survivor_limit / l4d_infected_limit）。
-    // 顺序不能反：superversus 的 cvar 默认就是 12，而且插件被卸载后 cvar 仍可能
-    // 保留上一次的值 —— 先读它会导致 4v4 的 applemod 配置里 HUD 显示 /12。
-    //
-    // 队伍显示模式（l4d2_scripted_hud_hud1_team_mode）：
-    //   0 = 原样：一行把所有队伍串起来，且只在本插件认定的"多人配置"（>=12）下出现。
-    //   1 = 低门槛（8v8 用）：**同样是一行**，格式与 12v12 逐字相同
-    //       （生还者：a/b/c/d；感染者：e/f；旁观者：g），只是启用条件放宽成"两队任一有真人"。
-    //       8v8 的 survivor_limit=8 < 12，走原样模式会整行消失，所以低门槛模式自带启用条件。
-    //       —— 需求明确要求不要换行：hud1 只占 2 行（进度行 + 人数行），高度 0.052。
-    //
-    // 为什么不做成"每个观察者只看到自己队伍那行"：脚本 HUD 的文本是 GameRules 网络属性
-    // (m_szScriptedHUDStringSet)，**全服同一份**，逐客户端不同的内容需要 SendProxy 扩展，
-    // 本服没有装；而引擎的 HUD_FLAG_TEAM_SURVIVORS / HUD_FLAG_TEAM_INFECTED 是整槽位过滤，
-    // 命中某队后旁观者会被一起挡掉 —— 本模式有旁观位（min 24 / max 30）且需要看进度信息。
-    // 所以用"一字排开"：单行把两队 + 旁观者串起来，任何观察者（含旁观/解说）都能一眼读全。
-    //
-    // 行数固定 2 行（进度行 + 人数行），高度 0.052，不越过 y=0.08 的修复队伍提示。
-    int iTeamMode = (g_hCvarHud1TeamMode != null) ? g_hCvarHud1TeamMode.IntValue : HUD1_TEAM_MODE_OFF;
-    if (iTeamMode == HUD1_TEAM_MODE_ON)
-    {
-        int survivorsAlive, survivorsUp, survivorPlayers, infectedCount, spectatorCount;
-        GetHUDRoundCounts(survivorsAlive, survivorsUp, survivorPlayers, infectedCount, spectatorCount);
+    if (g_bCvar_HUD2_BlinkTank && g_bAliveTank)
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD2Flags | HUD_FLAG_BLINK, _, HUD2);
+    else
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD2Flags, _, HUD2);
+    GameRules_SetPropFloat("m_fScriptedHUDPosX", g_fHUD2_X, HUD2);
+    GameRules_SetPropFloat("m_fScriptedHUDPosY", g_fHUD2_Y, HUD2);
+    GameRules_SetPropFloat("m_fScriptedHUDWidth", g_fCvar_HUD2_Width, HUD2);
+    GameRules_SetPropFloat("m_fScriptedHUDHeight", g_fCvar_HUD2_Height * (CountCharInString(g_sHUD_TextArray[HUD2], '\n') + 1), HUD2);
 
-        // 两队都没真人（开图前/换图瞬间/全空服）：不打这一行空表。
-        if (survivorPlayers > 0 || infectedCount > 0)
-        {
-            int survivorLimit = GetTeamLimit("survivor_limit", "l4d_survivor_limit");
-            int infectedLimit = GetTeamLimit("z_max_player_zombies", "l4d_infected_limit");
+    if (g_bCvar_HUD3_BlinkTank && g_bAliveTank)
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD3Flags | HUD_FLAG_BLINK, _, HUD3);
+    else
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD3Flags, _, HUD3);
+    GameRules_SetPropFloat("m_fScriptedHUDPosX", g_fHUD3_X, HUD3);
+    GameRules_SetPropFloat("m_fScriptedHUDPosY", g_fHUD3_Y, HUD3);
+    GameRules_SetPropFloat("m_fScriptedHUDWidth", g_fCvar_HUD3_Width, HUD3);
+    GameRules_SetPropFloat("m_fScriptedHUDHeight", g_fCvar_HUD3_Height * (CountCharInString(g_sHUD_TextArray[HUD3], '\n') + 1), HUD3);
 
-            // 与下方 12v12 分支**同一个格式串**：单行，不换行。
-            // 生还者段：存活/未倒地/真人玩家/上限；感染者段：真人玩家/上限；末尾旁观者。
-            Format(output, size, "%s\n生还者：%d/%d/%d/%d；感染者：%d/%d；旁观者：%d",
-                output, survivorsAlive, survivorsUp, survivorPlayers, survivorLimit,
-                infectedCount, infectedLimit, spectatorCount);
-        }
-    }
-    else if (IsMultiplayerMode())
-    {
-        int survivorsAlive, survivorsUp, survivorPlayers, infectedCount, spectatorCount;
-        GetHUDRoundCounts(survivorsAlive, survivorsUp, survivorPlayers, infectedCount, spectatorCount);
-        int survivorLimit = GetTeamLimit("survivor_limit", "l4d_survivor_limit");
-        int infectedLimit = GetTeamLimit("z_max_player_zombies", "l4d_infected_limit");
-        // 生还者段: 存活数/未倒地数/真人玩家数/上限
-        //   前两个含 bot(12v12 空位被 bot 填，bot 也是要清的目标)；
-        //   真人玩家数 = 生还者队里 !IsFakeClient 的数量(不要求存活)，
-        //   用来一眼看出「这队里几个是真人」。
-        Format(output, size, "%s\n生还者：%d/%d/%d/%d；感染者：%d/%d；旁观者：%d",
-            output, survivorsAlive, survivorsUp, survivorPlayers, survivorLimit, infectedCount, infectedLimit, spectatorCount);
-    }
+    if (g_bCvar_HUD4_BlinkTank && g_bAliveTank)
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD4Flags | HUD_FLAG_BLINK, _, HUD4);
+    else
+        GameRules_SetProp("m_iScriptedHUDFlags", g_iHUD4Flags, _, HUD4);
+    GameRules_SetPropFloat("m_fScriptedHUDPosX", g_fHUD4_X, HUD4);
+    GameRules_SetPropFloat("m_fScriptedHUDPosY", g_fHUD4_Y, HUD4);
+    GameRules_SetPropFloat("m_fScriptedHUDWidth", g_fCvar_HUD4_Width, HUD4);
+    GameRules_SetPropFloat("m_fScriptedHUDHeight", g_fCvar_HUD4_Height * (CountCharInString(g_sHUD_TextArray[HUD4], '\n') + 1), HUD4);
 
-    // 装了 scoremod 才有奖励分; 作为第三行追加, 不打乱上面的人数行格式.
-    if (g_bhybridScoringAvailable)
-    {
-        float maxBouns = float(SMPlus_GetHealthBonus()) + float(SMPlus_GetDamageBonus()) + float(SMPlus_GetPillsBonus());
-        float healthBonusPercent = float(SMPlus_GetHealthBonus()) / float(SMPlus_GetMaxHealthBonus()) * 100;
-        float damageBonusPercent = float(SMPlus_GetDamageBonus()) / float(SMPlus_GetMaxDamageBonus()) * 100;
-        float pillsBpnusPercent = float(SMPlus_GetPillsBonus()) / float(SMPlus_GetMaxPillsBonus()) * 100;
-        Format(output, size, "%s\n奖励分: %.0f [实血分: %.0f%% | 虚血分: %.0f%% | 药分: %.0f%% ]", output, maxBouns, healthBonusPercent, damageBonusPercent, pillsBpnusPercent);
-    }
+    ImplodeStrings(g_sHUD_TextArray, sizeof(g_sHUD_TextArray), " ", g_sHUD_Text, sizeof(g_sHUD_Text));
+    GameRules_SetPropString("m_szScriptedHUDStringSet", g_sHUD_Text);
 }
 
-// 生还者存活/未倒地、感染者、旁观者人数.
-// 口径(12v12 语境), 与用户给的原话「生还者：当前总存活人数/未倒地人数/12；
-// 感染者：当前感染者玩家数量/12；旁观者：旁观者人数」逐项对应:
-//   - 生还者「总存活人数」= 在队生还者里 IsPlayerAlive 为真的数量, **包含 bot**.
-//     12v12 里空位会被 bot 填上, bot 也是要清掉的实际目标, 漏掉它们会让数字比场上实况小.
-//   - 「未倒地人数」= 上述存活者里 m_isIncapacitated 为 0 的数量, 即还能自由行动的战力.
-//     挂在边缘(m_isHangingFromLedge)不算倒地, 不计入扣减, 与社区口径一致.
-//   - 感染者「玩家数量」= 在队感染者里的真人玩家(!IsFakeClient). 原版 L4D2 对抗没有
-//     AI 特感 bot, 若服上装了会生成 SI bot 的插件, 那些也不算「玩家」.
-//   - 旁观者 = 在游戏但不在生还者/感染者两队的真人(含 caster_system 上的解说),
-//     与本插件其它地方「旁观/解说都算旁观者」的口径一致.
-//   - 「生还者队伍的玩家数」= 在生还者队伍里的**真人**玩家(!IsFakeClient)数量,
-//     不要求存活(死了但仍在生还者队也算), 用来区分「9 个人里面几个是真人的」.
-void GetHUDRoundCounts(int &survivorsAlive, int &survivorsUp, int &survivorPlayers, int &infectedCount, int &spectatorCount)
-{
-    survivorsAlive = 0;
-    survivorsUp = 0;
-    survivorPlayers = 0;
-    infectedCount = 0;
-    spectatorCount = 0;
+/****************************************************************************************************/
 
-    for (int i = 1; i <= MaxClients; i++)
+void GetHUD_Pos()
+{
+    if (g_bCvar_HUD1_X_Speed)
     {
-        if (!IsClientInGame(i))
-            continue;
-
-        int team = GetClientTeam(i);
-        if (team == 2) // TEAM_SURVIVOR: 本文件没有该宏, 沿用文件里既有的字面量写法
+        switch (g_iCvar_HUD1_X_Direction)
         {
-            // 真人生还者: 不要求存活
-            if (!IsFakeClient(i))
-                survivorPlayers++;
-
-            if (!IsPlayerAlive(i))
-                continue;
-
-            survivorsAlive++;
-            if (!IsPlayerIncapacitated(i))
-                survivorsUp++;
-        }
-        else if (team == TEAM_INFECTED)
-        {
-            if (!IsFakeClient(i))
-                infectedCount++;
-        }
-        else
-        {
-            if (!IsFakeClient(i))
-                spectatorCount++;
-        }
-    }
-}
-
-// 队伍上限: 先读 primary(游戏自带 cvar: survivor_limit / z_max_player_zombies),
-// 再回退 fallback(l4d_superversus 的 l4d_*_limit 别名).
-// 都读不到才回退 4（L4D2 默认人数, **不是 12** —— 用 12 会让 4v4 模式打出 /12）;
-// 结果夹在 [1, MaxClients] 内, 避免 cvar 被改坏时打出荒谬的分母.
-int GetTeamLimit(const char[] primary, const char[] fallback)
-{
-    ConVar cv = FindConVar(primary);
-    int limit = (cv != null) ? cv.IntValue : 0;
-    if (limit <= 0)
-    {
-        cv = FindConVar(fallback);
-        if (cv != null)
-            limit = cv.IntValue;
-    }
-
-    if (limit <= 0)
-        limit = 4;
-
-    if (limit > MaxClients)
-        limit = MaxClients;
-
-    return limit;
-}
-
-// ====================================================================================================
-float GetBossProximity()
-{
-    float proximity = GetMaxSurvivorCompletion() + g_hVsBossBuffer.FloatValue / L4D2Direct_GetMapMaxFlowDistance();
-
-    return (proximity > 1.0) ? 1.0 : proximity;
-}
-
-float GetMaxSurvivorCompletion()
-{
-    float flow = 0.0, tmp_flow = 0.0, origin[3];
-    Address pNavArea;
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (IsClientInGame(i) && GetClientTeam(i) == 2 && IsPlayerAlive(i))
-        {
-            GetClientAbsOrigin(i, origin);
-            pNavArea = L4D2Direct_GetTerrorNavArea(origin);
-            if (pNavArea == Address_Null)
-                pNavArea = L4D_GetNearestNavArea(origin, 300.0, false, false, false, 2);
-            if (pNavArea != Address_Null)
+            case HUD_X_LEFT_TO_RIGHT:
             {
-                tmp_flow = L4D2Direct_GetTerrorNavAreaFlow(pNavArea);
-                flow = (flow > tmp_flow) ? flow : tmp_flow;
+                g_fHUD1_X += g_fCvar_HUD1_X_Speed;
+
+                if (g_fHUD1_X > g_fCvar_HUD1_X_Max)
+                    g_fHUD1_X = g_fCvar_HUD1_X_Min;
+            }
+            case HUD_X_RIGHT_TO_LEFT:
+            {
+                g_fHUD1_X -= g_fCvar_HUD1_X_Speed;
+
+                if (g_fHUD1_X < g_fCvar_HUD1_X_Min)
+                    g_fHUD1_X = g_fCvar_HUD1_X_Max;
             }
         }
     }
 
-    return (flow / L4D2Direct_GetMapMaxFlowDistance());
-}
-
-// 返回指定回合的坦克刷新路程.
-float GetTankFlow(int round)
-{
-    return L4D2Direct_GetVSTankFlowPercent(round);
-}
-
-// 返回指定回合的女巫刷新路程.
-float GetWitchFlow(int round)
-{
-    return L4D2Direct_GetVSWitchFlowPercent(round);
-}
-
-// 当前在游戏的真人玩家数量（排除连接中）.
-int GetPlayerNumber()
-{
-    int number = 0;
-    for (int i = 1; i <= MaxClients; i++)
+    if (g_bCvar_HUD1_Y_Speed)
     {
-        if (IsClientConnected(i) && IsClientInGame(i) && !IsFakeClient(i))
-            number++;
-    }
-    return number;
-}
+        switch (g_iCvar_HUD1_Y_Direction)
+        {
+            case HUD_Y_TOP_TO_BOTTOM:
+            {
+                g_fHUD1_Y += g_fCvar_HUD1_Y_Speed;
 
-// 总在线真人玩家数量（包括连接中）.
-int GetConnectedNumber()
-{
-    int number = 0;
-    for (int i = 1; i <= MaxClients; i++)
+                if (g_fHUD1_Y > g_fCvar_HUD1_Y_Max)
+                    g_fHUD1_Y = g_fCvar_HUD1_Y_Min;
+            }
+            case HUD_Y_BOTTOM_TO_TOP:
+            {
+                g_fHUD1_Y -= g_fCvar_HUD1_Y_Speed;
+
+                if (g_fHUD1_Y < g_fCvar_HUD1_Y_Min)
+                    g_fHUD1_Y = g_fCvar_HUD1_X_Max;
+            }
+        }
+    }
+
+    if (g_bCvar_HUD2_X_Speed)
     {
-        if (IsClientConnected(i) && !IsFakeClient(i))
-            number++;
+        switch (g_iCvar_HUD2_X_Direction)
+        {
+            case HUD_X_LEFT_TO_RIGHT:
+            {
+                g_fHUD2_X += g_fCvar_HUD2_X_Speed;
+
+                if (g_fHUD2_X > g_fCvar_HUD2_X_Max)
+                    g_fHUD2_X = g_fCvar_HUD2_X_Min;
+            }
+            case HUD_X_RIGHT_TO_LEFT:
+            {
+                g_fHUD2_X -= g_fCvar_HUD2_X_Speed;
+
+                if (g_fHUD2_X < g_fCvar_HUD2_X_Min)
+                    g_fHUD2_X = g_fCvar_HUD2_X_Max;
+            }
+        }
     }
-    return number;
+
+    if (g_bCvar_HUD2_Y_Speed)
+    {
+        switch (g_iCvar_HUD2_Y_Direction)
+        {
+            case HUD_Y_TOP_TO_BOTTOM:
+            {
+                g_fHUD2_Y += g_fCvar_HUD2_Y_Speed;
+
+                if (g_fHUD2_Y > g_fCvar_HUD2_Y_Max)
+                    g_fHUD2_Y = g_fCvar_HUD2_Y_Min;
+            }
+            case HUD_Y_BOTTOM_TO_TOP:
+            {
+                g_fHUD2_Y -= g_fCvar_HUD2_Y_Speed;
+
+                if (g_fHUD2_Y < g_fCvar_HUD2_Y_Min)
+                    g_fHUD2_Y = g_fCvar_HUD2_X_Max;
+            }
+        }
+    }
+
+    if (g_bCvar_HUD3_X_Speed)
+    {
+        switch (g_iCvar_HUD3_X_Direction)
+        {
+            case HUD_X_LEFT_TO_RIGHT:
+            {
+                g_fHUD3_X += g_fCvar_HUD3_X_Speed;
+
+                if (g_fHUD3_X > g_fCvar_HUD3_X_Max)
+                    g_fHUD3_X = g_fCvar_HUD3_X_Min;
+            }
+            case HUD_X_RIGHT_TO_LEFT:
+            {
+                g_fHUD3_X -= g_fCvar_HUD3_X_Speed;
+
+                if (g_fHUD3_X < g_fCvar_HUD3_X_Min)
+                    g_fHUD3_X = g_fCvar_HUD3_X_Max;
+            }
+        }
+    }
+
+    if (g_bCvar_HUD3_Y_Speed)
+    {
+        switch (g_iCvar_HUD3_Y_Direction)
+        {
+            case HUD_Y_TOP_TO_BOTTOM:
+            {
+                g_fHUD3_Y += g_fCvar_HUD3_Y_Speed;
+
+                if (g_fHUD3_Y > g_fCvar_HUD3_Y_Max)
+                    g_fHUD3_Y = g_fCvar_HUD3_Y_Min;
+            }
+            case HUD_Y_BOTTOM_TO_TOP:
+            {
+                g_fHUD3_Y -= g_fCvar_HUD3_Y_Speed;
+
+                if (g_fHUD3_Y < g_fCvar_HUD3_Y_Min)
+                    g_fHUD3_Y = g_fCvar_HUD3_X_Max;
+            }
+        }
+    }
+
+    if (g_bCvar_HUD4_X_Speed)
+    {
+        switch (g_iCvar_HUD4_X_Direction)
+        {
+            case HUD_X_LEFT_TO_RIGHT:
+            {
+                g_fHUD4_X += g_fCvar_HUD4_X_Speed;
+
+                if (g_fHUD4_X > g_fCvar_HUD4_X_Max)
+                    g_fHUD4_X = g_fCvar_HUD4_X_Min;
+            }
+            case HUD_X_RIGHT_TO_LEFT:
+            {
+                g_fHUD4_X -= g_fCvar_HUD4_X_Speed;
+
+                if (g_fHUD4_X < g_fCvar_HUD4_X_Min)
+                    g_fHUD4_X = g_fCvar_HUD4_X_Max;
+            }
+        }
+    }
+
+    if (g_bCvar_HUD4_Y_Speed)
+    {
+        switch (g_iCvar_HUD4_Y_Direction)
+        {
+            case HUD_Y_TOP_TO_BOTTOM:
+            {
+                g_fHUD4_Y += g_fCvar_HUD4_Y_Speed;
+
+                if (g_fHUD4_Y > g_fCvar_HUD4_Y_Max)
+                    g_fHUD4_Y = g_fCvar_HUD4_Y_Min;
+            }
+            case HUD_Y_BOTTOM_TO_TOP:
+            {
+                g_fHUD4_Y -= g_fCvar_HUD4_Y_Speed;
+
+                if (g_fHUD4_Y < g_fCvar_HUD4_Y_Min)
+                    g_fHUD4_Y = g_fCvar_HUD4_X_Max;
+            }
+        }
+    }
 }
 
-// ====================================================================================================
-// 是否"多人配置"（12v12 及其它 survivor_limit>=12 的模式）。
-// 判据用游戏自身的 survivor_limit：12v12 配置设 12，原版/4v4 是 4。
-// 不优先用 l4d_survivor_limit —— 那是 l4d_superversus 注册的 cvar，默认值就是 12，
-// 插件卸载后值还会留着，会把 4v4 误判成多人。
-bool IsMultiplayerMode()
+/****************************************************************************************************/
+
+void GetHUD_Texts()
 {
-    ConVar cv = FindConVar("survivor_limit");
-    return (cv != null && cv.IntValue >= MULTIPLAYER_SURVIVOR_LIMIT);
+    g_sBuffer = "\0";
+    if (g_bData_HUD1_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sData_HUD1_Text, g_sSpaces);
+    }
+    else if (g_bCvar_HUD1_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sCvar_HUD1_Text, g_sSpaces);
+    }
+    else
+    {
+        GetHUD1_Text(g_sHUD1_Text, sizeof(g_sHUD1_Text));
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sHUD1_Text, g_sSpaces);
+    }
+    g_sHUD_TextArray[HUD1] = g_sBuffer;
+
+    g_sBuffer = "\0";
+    if (g_bData_HUD2_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sData_HUD2_Text, g_sSpaces);
+    }
+    else if (g_bCvar_HUD2_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sCvar_HUD2_Text, g_sSpaces);
+    }
+    else
+    {
+        GetHUD2_Text(g_sHUD2_Text, sizeof(g_sHUD2_Text));
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sHUD2_Text, g_sSpaces);
+    }
+    g_sHUD_TextArray[HUD2] = g_sBuffer;
+
+    g_sBuffer = "\0";
+    if (g_bData_HUD3_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sData_HUD3_Text, g_sSpaces);
+    }
+    else if (g_bCvar_HUD3_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sCvar_HUD3_Text, g_sSpaces);
+    }
+    else
+    {
+        GetHUD3_Text(g_sHUD3_Text, sizeof(g_sHUD3_Text));
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sHUD3_Text, g_sSpaces);
+    }
+    g_sHUD_TextArray[HUD3] = g_sBuffer;
+
+    g_sBuffer = "\0";
+    if (g_bData_HUD4_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sData_HUD4_Text, g_sSpaces);
+    }
+    else if (g_bCvar_HUD4_Text)
+    {
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sCvar_HUD4_Text, g_sSpaces);
+    }
+    else
+    {
+        GetHUD4_Text(g_sHUD4_Text, sizeof(g_sHUD4_Text));
+        FormatEx(g_sBuffer, sizeof(g_sBuffer), "%s%s", g_sHUD4_Text, g_sSpaces);
+    }
+    g_sHUD_TextArray[HUD4] = g_sBuffer;
 }
 
-// ====================================================================================================
+/****************************************************************************************************/
+/*
+void GetHUD1_Text(char[] output, int size)
+{
+   	FormatEx(output, size, "\0");
+	int boss_proximity = RoundToNearest(GetBossProximity() * 100.0);
+	int g_fWitchPercent, g_fTankPercent;
+	if(GetWitchFlow(0))
+	{
+		g_fWitchPercent = RoundToNearest(GetWitchFlow(0) * 100.0);
+	}
+	else
+	{
+		g_fWitchPercent = 0;
+	}
+	if(GetTankFlow(0))
+	{
+		g_fTankPercent = RoundToNearest(GetTankFlow(0) * 100.0);
+	}
+	else
+	{
+		g_fTankPercent = 0;
+	}
+	if(g_fTankPercent)
+	{
+		if(g_fWitchPercent)
+		{
+			FormatEx(output, size, "当前: [%d] 坦克: [%d] 女巫: [%d]", boss_proximity, g_fTankPercent, g_fWitchPercent);
+		}
+		else
+		{
+			FormatEx(output, size, "当前: [%d] 坦克: [%d] 女巫: [Null]", boss_proximity, g_fTankPercent);
+		}
+	} 
+	else if(g_fWitchPercent)
+	{
+		FormatEx(output, size, "当前: [%d] 坦克: [Null] 女巫: [%d]", boss_proximity, g_fWitchPercent);
+	}
+	else
+	{
+		FormatEx(output, size, "当前: [%d] 坦克: [Null] 女巫: [Null]", boss_proximity);
+	}
+}
+*/
+
+
+void GetHUD1_Text(char[] output, int size)
+{
+	bool IsStaticTank,IsStaticWitch;
+	ConVar cv;
+	if(g_bWitchAndTankSystemAvailable){
+		cv = FindConVar("sm_tank_can_spawn");
+		if(cv.IntValue){
+			if(IsStaticTankMap()){
+				IsStaticTank = false;
+			}else{
+				IsStaticTank = true;
+			}
+	        
+	    }
+		cv = FindConVar("sm_witch_can_spawn");
+		if(cv.IntValue){
+			if(IsStaticWitchMap())
+			{
+				IsStaticWitch = false;
+			}else
+			{
+				IsStaticWitch = true;
+			}	    
+		}
+	}	
+	FormatEx(output, size, "\0");
+	int boss_proximity = RoundToNearest(GetBossProximity() * 100.0);
+	int g_fWitchPercent, g_fTankPercent;
+	g_fTankPercent = RoundToNearest(GetTankFlow(0)* 100.0);
+	g_fWitchPercent = RoundToNearest(GetWitchFlow(0) * 100.0);
+	//int max_dist = GetConVarInt(FindConVar("inf_SpawnDistanceMin"));
+	FormatEx(output, size, "第%d回合 进度: [ %d%% ]", g_iRound, boss_proximity);
+	if(IsStaticTank || (!g_bWitchAndTankSystemAvailable && g_fTankPercent))
+	{
+		FormatEx(output, size, "%s  坦克: [ %d%% ]", output, g_fTankPercent);
+	}else if(!IsStaticTank)
+	{
+		FormatEx(output, size, "%s  坦克: [固定]", output);
+	}
+	if(IsStaticWitch || (!g_bWitchAndTankSystemAvailable && g_fWitchPercent))
+	{
+		FormatEx(output, size, "%s  女巫: [ %d%% ]", output, g_fWitchPercent);
+	}
+	else if(!IsStaticWitch)
+	{
+		FormatEx(output, size, "%s  女巫: [固定]", output);
+	}
+	if (g_bhybridScoringAvailable)
+	{
+		int maxBouns = SMPlus_GetHealthBonus() + SMPlus_GetDamageBonus() + SMPlus_GetPillsBonus();
+		int healthBonus = SMPlus_GetHealthBonus();
+		int maxHealthBonus = SMPlus_GetMaxHealthBonus();
+		int damageBonus = SMPlus_GetDamageBonus();
+		int maxDamageBonus = SMPlus_GetMaxDamageBonus();
+		int pillsBonus = SMPlus_GetPillsBonus();
+		FormatEx(output, size, "%s\n奖励分: %d [实血分: %d%% | 倒地分: %d%% | 药分: %d]", output, maxBouns, maxHealthBonus > 0 ? RoundToNearest(float(healthBonus) / float(maxHealthBonus) * 100) : 0, maxDamageBonus > 0 ? RoundToNearest(float(damageBonus) / float(maxDamageBonus) * 100) : 0, pillsBonus);
+	}
+	//PrintToConsoleAll("tank: %d witch: %d", IsStaticTank, IsStaticTank);
+}
+
+/****************************************************************************************************/
+float GetBossProximity()
+{
+	float proximity = GetMaxSurvivorCompletion() + g_hVsBossBuffer.FloatValue / L4D2Direct_GetMapMaxFlowDistance();
+
+	return (proximity > 1.0) ? 1.0 : proximity;
+}
+
+float GetMaxSurvivorCompletion()
+{
+	float flow = 0.0, tmp_flow = 0.0, origin[3];
+	Address pNavArea;
+	for (int i = 1; i <= MaxClients; i++) {
+		if (IsClientInGame(i) && GetClientTeam(i) == 2 && IsPlayerAlive(i)) {
+			GetClientAbsOrigin(i, origin);
+			pNavArea = L4D2Direct_GetTerrorNavArea(origin);
+			if (pNavArea == Address_Null) 
+			{
+				pNavArea = L4D_GetNearestNavArea(origin, 300.0, false, false, false, 2);
+			}
+			if (pNavArea != Address_Null) {
+				tmp_flow = L4D2Direct_GetTerrorNavAreaFlow(pNavArea);
+				flow = (flow > tmp_flow) ? flow : tmp_flow;
+			}
+		}
+	}
+
+	return (flow / L4D2Direct_GetMapMaxFlowDistance());
+}
+
+// This method will return the Tank flow for a specified round
+stock float GetTankFlow(int round)
+{
+	return L4D2Direct_GetVSTankFlowPercent(round);
+}
+
+stock float GetWitchFlow(int round)
+{
+	return L4D2Direct_GetVSWitchFlowPercent(round);
+}
+stock int GetPlayerNumber()
+{
+	int number = 0;
+	for(int i = 1; i <= MaxClients; i++)
+	{
+		if(IsClientConnected(i) && IsClientInGame(i) && !IsFakeClient(i))
+			number ++;
+	}
+	return number;
+}
 void GetHUD2_Text(char[] output, int size)
 {
+	FormatEx(output, size, "\0");
+	int PlayerLimit = GetConVarInt(FindConVar("sv_maxplayers"));
+	char hostname[64];
+ 	FindConVar("hostname").GetString(hostname,sizeof(hostname));   
+ 	FormatEx(output, size, "%s(%d/%d/%d)",  hostname, GetPlayerNumber(), g_iPlayerNum, PlayerLimit);
+}
+
+/****************************************************************************************************/
+
+bool HavePills(int client)
+{
+	char weapon[32];
+	int KidSlot=GetPlayerWeaponSlot(client, 4);
+ 
+	if(KidSlot !=-1)
+	{
+		GetEdictClassname(KidSlot, weapon, 32);
+		if(StrEqual(weapon, "weapon_pain_pills"))
+		{
+			return true;
+		}
+ 	}
+	return false;
+}
+
+void GetHUD3_Text(char[] output, int size)
+{
+	FormatEx(output, size, "\0");
+		
+	int num = 0;
+	for (int client = 1; client <= MaxClients; client++)
+	{
+		if (!IsClientInGame(client))
+		    continue;
+
+		if (GetClientTeam(client) != TEAM_SURVIVOR)
+		    continue;
+		num += 1;
+		if (num > 4)
+			continue;
+		char health[64];
+		if (!IsPlayerAlive(client))
+		    FormatEx(health, sizeof(health), "☠");
+		else if(L4D_IsPlayerIncapacitated(client))
+			FormatEx(health, sizeof(health), "(%dHP)",GetClientHealth(client) + GetClientTempHealth(client));
+		else
+		    FormatEx(health, sizeof(health), "%dHP", GetClientHealth(client) + GetClientTempHealth(client));
+		char name[12];
+		GetClientName(client,name,sizeof(name));
+		if (output[0] == 0)
+			FormatEx(output, size, "玩家状态[药][倒地]\n%s: %s", name, health);
+		else
+			Format(output, size, "%s\n%s: %s", output, name, health);
+		if(HavePills(client)&&IsPlayerAlive(client))
+			Format(output, size, "%s[%s][%d]", output, "有",L4D_GetPlayerReviveCount(client));  
+		else if(!HavePills(client)&&IsPlayerAlive(client))
+			Format(output, size, "%s[%s][%d]", output, "无",L4D_GetPlayerReviveCount(client));	
+    }
+}
+
+/****************************************************************************************************/
+
+void GetHUD4_Text(char[] output, int size)
+{
     FormatEx(output, size, "\0");
-    int PlayerLimit = GetConVarInt(FindConVar("sv_maxplayers"));
-    char hostname[64];
-    /* 缓冲区按 UTF-8 字节数算，不是按"字"算：
-         完整格式 "%Y年%m月%d日 %H时%M分%S秒" 展开后是
-         4 + 3(年) + 2 + 3(月) + 2 + 3(日) + 1(空格) + 2 + 3(时) + 2 + 3(分) + 2 + 3(秒) = 33 字节，
-         再加结尾的 '\0' 一共 34 字节；原来只有 32，strftime 装不下就返回 0，
-         SM 的 FormatTime 于是抛 "Invalid time format or buffer too small"（每帧刷一条）。
-       4v4 用完整日期，多人配置用 "%H:%M:%S"，统一留足余量。 */
-    char sTime[64];
-    FindConVar("hostname").GetString(hostname, sizeof(hostname));
 
-    // 1.6.1：时间部分按配置分两种写法（判据统一走 survivor_limit，见 IsMultiplayerMode）：
-    //   - 4v4 对抗（survivor_limit < MULTIPLAYER_SURVIVOR_LIMIT）：显示完整日期时间，
-    //     例如 "2026/11/14 20:21:23"，方便玩家直接看到现实日期/时间；
-    //   - 多人配置（12v12 等）：那一行后面还要接 !jg/!sur/!inf 指令提示，位置不够，
-    //     保持只显示 "时:分:秒"。
-    bool bMultiplayer = IsMultiplayerMode();
+    // for (int client = 1; client <= MaxClients; client++)
+    // {
+        // if (!IsClientInGame(client))
+            // continue;
 
-    if (bMultiplayer)
-        FormatTime(sTime, sizeof(sTime), "%H:%M:%S", GetTime());
-    else
-        FormatTime(sTime, sizeof(sTime), "%Y年%m月%d日 %H时%M分%S秒", GetTime());
+        // if (IsFakeClient(client))
+            // continue;
 
-    // 第二行按模式给对应的指令提示（第一行永远是 服务器名(玩家/在线/上限)）：
-    //   - 多人配置（12v12）：!jg / !sur / !inf 是 l4d_superversus（多人插件）的指令，只有这种配置才有；
-    //   - 其它配置（原版/4v4）：这些指令不存在，敲了没反应，第二行只留日期时间。
-    if (bMultiplayer)
-    {
-        FormatEx(output, size, "%s(%d/%d/%d)\n%s !jg 随机加入 !sur 生还者 !inf 感染者",
-            hostname, GetPlayerNumber(), GetConnectedNumber(), PlayerLimit, sTime);
-    }
-    else
-    {
-        FormatEx(output, size, "%s(%d/%d/%d)\n%s",
-            hostname, GetPlayerNumber(), GetConnectedNumber(), PlayerLimit, sTime);
-    }
+        // if (BaseComm_IsClientMuted(client))
+            // continue;
+
+        // if (!IsClientSpeaking(client))
+            // continue;
+
+        // if (output[0] == 0)
+            // FormatEx(output, size, "Players Speaking:\n%N", client);
+        // else
+            // Format(output, size, "%s\n%N", output, client);
+    // }
+}
+
+public Action ShowSpecHud(int client, int args)
+{
+    g_hCvar_HUD3_Visible.SetInt(1);
+    return Plugin_Continue;
+}
+
+public Action offSpecHud(int client, int args)
+{
+    g_hCvar_HUD3_Visible.SetInt(0);
+    return Plugin_Continue;
+}
+
+// ====================================================================================================
+// Admin Commands
+// ====================================================================================================
+public Action CmdReloadData(int client, int args)
+{
+    LoadPluginData();
+
+    if (IsValidClient(client))
+        PrintToChat(client, "\x04[HUD texts from data file reloaded]");
+
+    return Plugin_Handled;
+}
+
+/****************************************************************************************************/
+
+public Action CmdPrintCvars(int client, int args)
+{
+    PrintToConsole(client, "");
+    PrintToConsole(client, "======================================================================");
+    PrintToConsole(client, "");
+    PrintToConsole(client, "------------------ Plugin Cvars (l4d2_scripted_hud) ------------------");
+    PrintToConsole(client, "");
+    PrintToConsole(client, "l4d2_scripted_hud_version : %s", PLUGIN_VERSION);
+    PrintToConsole(client, "l4d2_scripted_hud_enable : %b (%s)", g_bCvar_Enabled, g_bCvar_Enabled ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_update_interval : %.1f", g_fCvar_UpdateInterval);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_text : \"%s\"", g_sCvar_HUD1_Text);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_text_align : %i (%s)", g_iCvar_HUD1_TextAlign, g_iCvar_HUD1_TextAlign == HUD_TEXT_ALIGN_LEFT ? "LEFT" : g_iCvar_HUD1_TextAlign == HUD_TEXT_ALIGN_CENTER ? "CENTER" : "RIGHT");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_blink_tank : %b (%s)", g_bCvar_HUD1_BlinkTank, g_bCvar_HUD1_BlinkTank ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_blink : %b (%s)", g_bCvar_HUD1_Blink, g_bCvar_HUD1_Blink ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_beep : %b (%s)", g_bCvar_HUD1_Beep, g_bCvar_HUD1_Beep ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_visible : %b (%s)", g_bCvar_HUD1_Visible, g_bCvar_HUD1_Visible ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_background : %i (%s)", g_bCvar_HUD1_Background, g_bCvar_HUD1_Background ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_team : %i (%s)", g_iCvar_HUD1_Team, g_iCvar_HUD1_Team == HUD_TEAM_ALL ? "ALL" : g_iCvar_HUD1_Team == HUD_TEAM_SURVIVOR ? "SURVIVOR" : "INFECTED");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_flag_debug : %i (%s)", g_iCvar_HUD1_Flag_Debug, g_bCvar_HUD1_Flag_Debug ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_x : %.4f", g_fCvar_HUD1_X);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_y : %.4f", g_fCvar_HUD1_Y);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_x_speed : %.4f", g_fCvar_HUD1_X_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_y_speed : %.4f", g_fCvar_HUD1_Y_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_x_direction : %i (%s)", g_iCvar_HUD1_X_Direction, g_iCvar_HUD1_X_Direction == HUD_X_LEFT_TO_RIGHT ? "Left to Right" : "Right to Left");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_y_direction : %i (%s)", g_iCvar_HUD1_Y_Direction, g_iCvar_HUD1_Y_Direction == HUD_Y_TOP_TO_BOTTOM ? "Top to Bottom" : "Bottom to Top");
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_x_min : %.4f", g_fCvar_HUD1_X_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_y_min : %.4f", g_fCvar_HUD1_Y_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_x_max : %.4f", g_fCvar_HUD1_X_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_y_max : %.4f", g_fCvar_HUD1_Y_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_width : %.4f", g_fCvar_HUD1_Width);
+    PrintToConsole(client, "l4d2_scripted_hud_hud1_height : %.4f", g_fCvar_HUD1_Height);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_text : \"%s\"", g_sCvar_HUD2_Text);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_text_align : %i (%s)", g_iCvar_HUD2_TextAlign, g_iCvar_HUD2_TextAlign == HUD_TEXT_ALIGN_LEFT ? "LEFT" : g_iCvar_HUD2_TextAlign == HUD_TEXT_ALIGN_CENTER ? "CENTER" : "RIGHT");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_blink_tank : %b (%s)", g_bCvar_HUD2_BlinkTank, g_bCvar_HUD2_BlinkTank ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_blink : %b (%s)", g_bCvar_HUD2_Blink, g_bCvar_HUD2_Blink ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_beep : %b (%s)", g_bCvar_HUD2_Beep, g_bCvar_HUD2_Beep ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_visible : %b (%s)", g_bCvar_HUD2_Visible, g_bCvar_HUD2_Visible ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_background : %i (%s)", g_bCvar_HUD2_Background, g_bCvar_HUD2_Background ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_team : %i (%s)", g_iCvar_HUD2_Team, g_iCvar_HUD2_Team == HUD_TEAM_ALL ? "ALL" : g_iCvar_HUD2_Team == HUD_TEAM_SURVIVOR ? "SURVIVOR" : "INFECTED");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_flag_debug : %i (%s)", g_iCvar_HUD2_Flag_Debug, g_bCvar_HUD2_Flag_Debug ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_x : %.4f", g_fCvar_HUD2_X);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_y : %.4f", g_fCvar_HUD2_Y);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_x_speed : %.4f", g_fCvar_HUD2_X_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_y_speed : %.4f", g_fCvar_HUD2_Y_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_x_direction : %i (%s)", g_iCvar_HUD2_X_Direction, g_iCvar_HUD2_X_Direction == HUD_X_LEFT_TO_RIGHT ? "Left to Right" : "Right to Left");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_y_direction : %i (%s)", g_iCvar_HUD2_Y_Direction, g_iCvar_HUD2_Y_Direction == HUD_Y_TOP_TO_BOTTOM ? "Top to Bottom" : "Bottom to Top");
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_x_min : %.4f", g_fCvar_HUD2_X_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_y_min : %.4f", g_fCvar_HUD2_Y_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_x_max : %.4f", g_fCvar_HUD2_X_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_y_max : %.4f", g_fCvar_HUD2_Y_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_width : %.4f", g_fCvar_HUD2_Width);
+    PrintToConsole(client, "l4d2_scripted_hud_hud2_height : %.4f", g_fCvar_HUD2_Height);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_text : \"%s\"", g_sCvar_HUD3_Text);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_text_align : %i (%s)", g_iCvar_HUD3_TextAlign, g_iCvar_HUD3_TextAlign == HUD_TEXT_ALIGN_LEFT ? "LEFT" : g_iCvar_HUD3_TextAlign == HUD_TEXT_ALIGN_CENTER ? "CENTER" : "RIGHT");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_blink_tank : %b (%s)", g_bCvar_HUD3_BlinkTank, g_bCvar_HUD3_BlinkTank ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_blink : %b (%s)", g_bCvar_HUD3_Blink, g_bCvar_HUD3_Blink ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_beep : %b (%s)", g_bCvar_HUD3_Beep, g_bCvar_HUD3_Beep ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_visible : %b (%s)", g_bCvar_HUD3_Visible, g_bCvar_HUD3_Visible ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_background : %i (%s)", g_bCvar_HUD3_Background, g_bCvar_HUD3_Background ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_team : %i (%s)", g_iCvar_HUD3_Team, g_iCvar_HUD3_Team == HUD_TEAM_ALL ? "ALL" : g_iCvar_HUD3_Team == HUD_TEAM_SURVIVOR ? "SURVIVOR" : "INFECTED");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_flag_debug : %i (%s)", g_iCvar_HUD3_Flag_Debug, g_bCvar_HUD3_Flag_Debug ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_x : %.4f", g_fCvar_HUD3_X);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_y : %.4f", g_fCvar_HUD3_Y);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_x_speed : %.4f", g_fCvar_HUD3_X_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_y_speed : %.4f", g_fCvar_HUD3_Y_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_x_direction : %i (%s)", g_iCvar_HUD3_X_Direction, g_iCvar_HUD3_X_Direction == HUD_X_LEFT_TO_RIGHT ? "Left to Right" : "Right to Left");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_y_direction : %i (%s)", g_iCvar_HUD3_Y_Direction, g_iCvar_HUD3_Y_Direction == HUD_Y_TOP_TO_BOTTOM ? "Top to Bottom" : "Bottom to Top");
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_x_min : %.4f", g_fCvar_HUD3_X_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_y_min : %.4f", g_fCvar_HUD3_Y_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_x_max : %.4f", g_fCvar_HUD3_X_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_y_max : %.4f", g_fCvar_HUD3_Y_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_width : %.4f", g_fCvar_HUD3_Width);
+    PrintToConsole(client, "l4d2_scripted_hud_hud3_height : %.4f", g_fCvar_HUD3_Height);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_text : \"%s\"", g_sCvar_HUD4_Text);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_text_align : %i (%s)", g_iCvar_HUD4_TextAlign, g_iCvar_HUD4_TextAlign == HUD_TEXT_ALIGN_LEFT ? "LEFT" : g_iCvar_HUD4_TextAlign == HUD_TEXT_ALIGN_CENTER ? "CENTER" : "RIGHT");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_blink_tank : %b (%s)", g_bCvar_HUD4_BlinkTank, g_bCvar_HUD4_BlinkTank ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_blink : %b (%s)", g_bCvar_HUD4_Blink, g_bCvar_HUD4_Blink ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_beep : %b (%s)", g_bCvar_HUD4_Beep, g_bCvar_HUD4_Beep ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_visible : %b (%s)", g_bCvar_HUD4_Visible, g_bCvar_HUD4_Visible ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_background : %i (%s)", g_bCvar_HUD4_Background, g_bCvar_HUD4_Background ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_team : %i (%s)", g_iCvar_HUD4_Team, g_iCvar_HUD4_Team == HUD_TEAM_ALL ? "ALL" : g_iCvar_HUD4_Team == HUD_TEAM_SURVIVOR ? "SURVIVOR" : "INFECTED");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_flag_debug : %i (%s)", g_iCvar_HUD4_Flag_Debug, g_bCvar_HUD4_Flag_Debug ? "true" : "false");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_x : %.4f", g_fCvar_HUD4_X);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_y : %.4f", g_fCvar_HUD4_Y);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_x_speed : %.4f", g_fCvar_HUD4_X_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_y_speed : %.4f", g_fCvar_HUD4_Y_Speed);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_x_direction : %i (%s)", g_iCvar_HUD4_X_Direction, g_iCvar_HUD4_X_Direction == HUD_X_LEFT_TO_RIGHT ? "Left to Right" : "Right to Left");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_y_direction : %i (%s)", g_iCvar_HUD4_Y_Direction, g_iCvar_HUD4_Y_Direction == HUD_Y_TOP_TO_BOTTOM ? "Top to Bottom" : "Bottom to Top");
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_x_min : %.4f", g_fCvar_HUD4_X_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_y_min : %.4f", g_fCvar_HUD4_Y_Min);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_x_max : %.4f", g_fCvar_HUD4_X_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_y_max : %.4f", g_fCvar_HUD4_Y_Max);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_width : %.4f", g_fCvar_HUD4_Width);
+    PrintToConsole(client, "l4d2_scripted_hud_hud4_height : %.4f", g_fCvar_HUD4_Height);
+    PrintToConsole(client, "");
+    PrintToConsole(client, "-------------------------- HUD Texts (data)---------------------------");
+    PrintToConsole(client, "");
+    PrintToConsole(client, "HUD1 : \"%s\"", g_sData_HUD1_Text);
+    PrintToConsole(client, "HUD2 : \"%s\"", g_sData_HUD2_Text);
+    PrintToConsole(client, "HUD3 : \"%s\"", g_sData_HUD3_Text);
+    PrintToConsole(client, "HUD4 : \"%s\"", g_sData_HUD4_Text);
+    PrintToConsole(client, "");
+    PrintToConsole(client, "----------------------------------------------------------------------");
+    PrintToConsole(client, "");
+    PrintToConsole(client, "HUD 1 Flags : %i", g_iHUD1Flags);
+    PrintToConsole(client, "HUD 2 Flags : %i", g_iHUD2Flags);
+    PrintToConsole(client, "HUD 3 Flags : %i", g_iHUD3Flags);
+    PrintToConsole(client, "HUD 4 Flags : %i", g_iHUD4Flags);
+    PrintToConsole(client, "");
+    PrintToConsole(client, "======================================================================");
+    PrintToConsole(client, "");
+
+    return Plugin_Handled;
 }
 
 // ====================================================================================================
 // Helpers
 // ====================================================================================================
+/**
+ * Validates if is a valid client index.
+ *
+ * @param client        Client index.
+ * @return              True if client index is valid, false otherwise.
+ */
+bool IsValidClientIndex(int client)
+{
+    return (1 <= client <= MaxClients);
+}
+
+/****************************************************************************************************/
+
+/**
+ * Validates if is a valid client.
+ *
+ * @param client        Client index.
+ * @return              True if client index is valid and client is in game, false otherwise.
+ */
+bool IsValidClient(int client)
+{
+    return (IsValidClientIndex(client) && IsClientInGame(client));
+}
+
+/****************************************************************************************************/
+
+/**
+ * Gets the client L4D1/L4D2 zombie class id.
+ *
+ * @param client     Client index.
+ * @return L4D1      1=SMOKER, 2=BOOMER, 3=HUNTER, 4=WITCH, 5=TANK, 6=NOT INFECTED
+ * @return L4D2      1=SMOKER, 2=BOOMER, 3=HUNTER, 4=SPITTER, 5=JOCKEY, 6=CHARGER, 7=WITCH, 8=TANK, 9=NOT INFECTED
+ */
 int GetZombieClass(int client)
 {
     return (GetEntProp(client, Prop_Send, "m_zombieClass"));
 }
 
+/****************************************************************************************************/
+
+/**
+ * Returns if the client is in ghost state.
+ *
+ * @param client        Client index.
+ * @return              True if client is in ghost state, false otherwise.
+ */
 bool IsPlayerGhost(int client)
 {
     return (GetEntProp(client, Prop_Send, "m_isGhost") == 1);
 }
 
+/****************************************************************************************************/
+
+/**
+ * Validates if the client is incapacitated.
+ *
+ * @param client        Client index.
+ * @return              True if the client is incapacitated, false otherwise.
+ */
 bool IsPlayerIncapacitated(int client)
 {
     return (GetEntProp(client, Prop_Send, "m_isIncapacitated") == 1);
 }
 
+/****************************************************************************************************/
+
+/**
+ * Returns if the client is a valid tank.
+ *
+ * @param client        Client index.
+ * @return              True if client is a tank, false otherwise.
+ */
 bool IsPlayerTank(int client)
 {
     if (GetClientTeam(client) != TEAM_INFECTED)
@@ -1407,7 +1862,13 @@ bool IsPlayerTank(int client)
     return true;
 }
 
-// 是否存活中的坦克.
+/****************************************************************************************************/
+
+/**
+ * Returns if any tank is alive.
+ *
+ * @return              True if any tank is alive, false otherwise.
+ */
 bool HasAnyTankAlive()
 {
     for (int client = 1; client <= MaxClients; client++)
@@ -1427,7 +1888,15 @@ bool HasAnyTankAlive()
     return false;
 }
 
-// 统计字符串中指定字符的出现次数.
+/****************************************************************************************************/
+
+/**
+ * Counts the number of occurences of a character in a string.
+ *
+ * @param str           String.
+ * @param c             Character to count.
+ * @return              The number of occurences of the character in the string.
+ */
 int CountCharInString(const char[] str, char c)
 {
     int i;
@@ -1440,4 +1909,21 @@ int CountCharInString(const char[] str, char c)
     }
 
     return count;
+}
+
+/****************************************************************************************************/
+
+// ====================================================================================================
+// Thanks to Silvers
+// ====================================================================================================
+/**
+ * Returns the client temporary health.
+ *
+ * @param client        Client index.
+ * @return              Client temporary health.
+ */
+int GetClientTempHealth(int client)
+{
+    int tempHealth = RoundToCeil(GetEntPropFloat(client, Prop_Send, "m_healthBuffer") - ((GetGameTime() - GetEntPropFloat(client, Prop_Send, "m_healthBufferTime")) * g_fCvar_pain_pills_decay_rate));
+    return tempHealth < 0 ? 0 : tempHealth;
 }

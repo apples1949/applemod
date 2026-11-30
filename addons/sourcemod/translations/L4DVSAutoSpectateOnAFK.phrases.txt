@@ -94,4 +94,28 @@
 		"chi"	"[AFK] 你因旁观不补位超过{1}秒而被踢出!"
 		"hu"	"[AFK] Kirúgtak a szerverről, mert több mint {1} másodpercig néző voltál, és nem csatlakoztál a játékhoz!"
 	}
+	"4v4 spectating hint"
+	{
+		"#format"	"{1:d},{2:d},{3:d},{4:d}"
+		"en"	"[Spectate] Survivors {1}/{2}, Infected {3}/{4}. Press M to open the team menu and join a team with an open slot."
+		"zho"	"[旁觀] 生還者 {1}/{2}，感染者 {3}/{4}。按 M 選擇有空位的一隊加入遊戲。"
+		"chi"	"[旁观] 生还者 {1}/{2}，感染者 {3}/{4}。按 M 选择有空位的一队加入游戏。"
+		"hu"	"[4V4] Néző vagy. Túlélők {1}/{2}, fertőzöttek {3}/{4}. Nyomd meg az M-et a csapatmenühöz, és lépj be egy szabad helyes csapatba."
+	}
+	"4v4 open slot warning"
+	{
+		"#format"	"{1:d},{2:d},{3:d},{4:d},{5:d}"
+		"en"	"[AFK] Open slot: Survivors {1}/{2}, Infected {3}/{4}. Press M to fill a slot within {5} seconds or be kicked."
+		"zho"	"[AFK] 有空位：生還者 {1}/{2}，感染者 {3}/{4}。請在 {5} 秒內按 M 補位，否則踢出。"
+		"chi"	"[AFK] 有空位：生还者 {1}/{2}，感染者 {3}/{4}。请在 {5} 秒内按 M 补位，否则踢出。"
+		"hu"	"[AFK] Szabad hely: túlélők {1}/{2}, fertőzöttek {3}/{4}. Nyomd meg az M-et, és foglald el a helyet {5} másodpercen belül, különben kirúgunk."
+	}
+	"4v4 afkForceSpectate"
+	{
+		"#format"	"{1:d},{2:d},{3:d},{4:d}"
+		"en"	"[AFK] You are now spectating: Survivors {1}/{2}, Infected {3}/{4}. Press M to open the team menu and join a team with an open slot."
+		"zho"	"[AFK] 你已轉為旁觀：生還者 {1}/{2}，感染者 {3}/{4}。按 M 選擇有空位的一隊加入遊戲。"
+		"chi"	"[AFK] 你已转为旁观：生还者 {1}/{2}，感染者 {3}/{4}。按 M 选择有空位的一队加入游戏。"
+		"hu"	"[AFK] Mostantól néző vagy: túlélők {1}/{2}, fertőzöttek {3}/{4}. Nyomd meg az M-et a csapatmenühöz, és lépj be egy szabad helyes csapatba."
+	}
 }

@@ -353,6 +353,48 @@ bool IsMultiSlotMode()
 	return g_bMultiSlotMode;
 }
 
+// ===== 4v4 专属提示：两队真人 / 上限 =====
+// 上限口径：survivor_limit / z_max_player_zombies，缺失或非正数时依次回退
+// l4d_survivor_limit / l4d_infected_limit，最后回退引擎默认 4（与 RefreshSlotMode 同源）。
+int Get4v4Limit(const char[] primary, const char[] fallback)
+{
+	int limit = GetLimitInt(primary);
+	if (limit <= 0)
+		limit = GetLimitInt(fallback);
+	if (limit <= 0)
+		limit = 4;
+	return limit;
+}
+
+// 真人计数口径与 CanClientFillTeamMulti 保持一致：
+//   生还者：真人计 1；AI Bot 若正被挂机玩家托管（GetIdleOwner > 0）按其 owner 计 1，该席位实际已被真人占用；
+//   感染者：只数真人，AI 特感不算。
+// 提示频率很低（旁观循环 5 秒 / 倒计时每秒），调用点现算即可，不做缓存以免换队/托管后显示过期数字。
+void Get4v4TeamCounts(int &iSurvivorHumans, int &iSurvivorLimit, int &iInfectedHumans, int &iInfectedLimit)
+{
+	iSurvivorLimit = Get4v4Limit("survivor_limit", "l4d_survivor_limit");
+	iInfectedLimit = Get4v4Limit("z_max_player_zombies", "l4d_infected_limit");
+
+	iSurvivorHumans = 0;
+	iInfectedHumans = 0;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i))
+			continue;
+
+		int team = GetClientTeam(i);
+		if (team == 2)
+		{
+			if (!IsFakeClient(i) || GetIdleOwner(i) > 0)
+				iSurvivorHumans++;
+		}
+		else if (team == 3 && !IsFakeClient(i))
+		{
+			iInfectedHumans++;
+		}
+	}
+}
+
 // 多人管理插件是否可用于"主动补位"（软依赖，缺失不影响 4v4 的警告/踢人）
 bool HasActiveManagement()
 {
@@ -456,6 +498,22 @@ void AFKFormatBodyName(char[] sBuf, int iMaxlen, int client, const char[] phrase
 void AFKFormatBodyNameSec(char[] sBuf, int iMaxlen, int client, const char[] phrase, const char[] name, int seconds)
 {
 	Format(sBuf, iMaxlen, "%T", phrase, client, name, seconds);
+	AFKApplyPrefix(sBuf, iMaxlen);
+}
+
+// 4v4 专属 #format：4 个整数（生还者真人/上限、感染者真人/上限）
+void AFKFormatBodyFour(char[] sBuf, int iMaxlen, int client, const char[] phrase,
+	int iSurvivorHumans, int iSurvivorLimit, int iInfectedHumans, int iInfectedLimit)
+{
+	Format(sBuf, iMaxlen, "%T", phrase, client, iSurvivorHumans, iSurvivorLimit, iInfectedHumans, iInfectedLimit);
+	AFKApplyPrefix(sBuf, iMaxlen);
+}
+
+// 4v4 专属 #format：上面 4 个整数 + 第 5 个剩余秒数（倒计时提示用）
+void AFKFormatBodyFourSec(char[] sBuf, int iMaxlen, int client, const char[] phrase,
+	int iSurvivorHumans, int iSurvivorLimit, int iInfectedHumans, int iInfectedLimit, int seconds)
+{
+	Format(sBuf, iMaxlen, "%T", phrase, client, iSurvivorHumans, iSurvivorLimit, iInfectedHumans, iInfectedLimit, seconds);
 	AFKApplyPrefix(sBuf, iMaxlen);
 }
 
@@ -1143,11 +1201,24 @@ Action afkJoinHint (Handle Timer, int client)
 		if (GetClientTeam(client) == 1)
 		{
 			// We send him a hint text ...
-			AFKPrintHint(client, "You're spectating. Join any team to play.");
-			// 聊天框同步：这条提示每 5 秒循环一次，聊天框按 AFK_JOIN_HINT_CHAT_INTERVAL 节流后才输出，
-			// 否则旁观期间聊天框会被同一句话刷屏（只发给该玩家本人）
-			if (g_bChatMirror && ChatMirrorAllowed(g_fLastChatJoinHint[client], AFK_JOIN_HINT_CHAT_INTERVAL))
-				AFKChatToClient(client, "You're spectating. Join any team to play.");
+			// 4v4 没有多人管理插件的 !jg：改为显示两队真人/上限，引导按 M 选择有空位的一队加入。
+			// 多人（12v12/8v8）保持原文案与行为完全不变。
+			if (!IsMultiSlotMode())
+			{
+				AFKPrintHint4v4(client, "4v4 spectating hint");
+				// 聊天框同步：这条提示每 5 秒循环一次，聊天框按 AFK_JOIN_HINT_CHAT_INTERVAL 节流后才输出，
+				// 否则旁观期间聊天框会被同一句话刷屏（只发给该玩家本人）
+				if (g_bChatMirror && ChatMirrorAllowed(g_fLastChatJoinHint[client], AFK_JOIN_HINT_CHAT_INTERVAL))
+					AFKChat4v4ToClient(client, "4v4 spectating hint");
+			}
+			else
+			{
+				AFKPrintHint(client, "You're spectating. Join any team to play.");
+				// 聊天框同步：这条提示每 5 秒循环一次，聊天框按 AFK_JOIN_HINT_CHAT_INTERVAL 节流后才输出，
+				// 否则旁观期间聊天框会被同一句话刷屏（只发给该玩家本人）
+				if (g_bChatMirror && ChatMirrorAllowed(g_fLastChatJoinHint[client], AFK_JOIN_HINT_CHAT_INTERVAL))
+					AFKChatToClient(client, "You're spectating. Join any team to play.");
+			}
 			
 			return Plugin_Continue;
 		}
@@ -1259,6 +1330,66 @@ void AFKCountdownWarn(int client, const char[] phrase, int seconds)
 	if (ChatMirrorAllowed(g_fLastChatWarn[client], AFK_COUNTDOWN_CHAT_INTERVAL))
 		AFKChatMirror(client, phrase, seconds, true);
 	AFKPlayBlipSound(client);
+}
+
+// ===== 4v4 专属提示输出（Hint + 聊天框）=====
+// 4v4（applemod / zonemodedi，survivor_limit <= 4）没有多人插件 l4d_superversus 的 !jg，
+// 因此文案改为显示两队真人/上限，并引导按 M 打开队伍菜单、选择有空位的一队加入。
+// 每条提示都现算人数：调用频率低，不缓存，避免换队/挂机托管后显示过期数字。
+void AFKFormat4v4(char[] sBuf, int iMaxlen, int client, const char[] phrase, int seconds, bool bHasSeconds)
+{
+	int iSurvivorHumans, iSurvivorLimit, iInfectedHumans, iInfectedLimit;
+	Get4v4TeamCounts(iSurvivorHumans, iSurvivorLimit, iInfectedHumans, iInfectedLimit);
+
+	if (bHasSeconds)
+		AFKFormatBodyFourSec(sBuf, iMaxlen, client, phrase,
+			iSurvivorHumans, iSurvivorLimit, iInfectedHumans, iInfectedLimit, seconds);
+	else
+		AFKFormatBodyFour(sBuf, iMaxlen, client, phrase,
+			iSurvivorHumans, iSurvivorLimit, iInfectedHumans, iInfectedLimit);
+}
+
+// 4v4 中央 Hint（不支持颜色标签，与 AFKPrintHint 一样先 CRemoveTags）
+void AFKPrintHint4v4(int client, const char[] phrase, int seconds = 0, bool bHasSeconds = false)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client))
+		return;
+
+	char sBuffer[512];
+	AFKFormat4v4(sBuffer, sizeof(sBuffer), client, phrase, seconds, bHasSeconds);
+	CRemoveTags(sBuffer, sizeof(sBuffer));
+	PrintHintText(client, "%s", sBuffer);
+}
+
+// 4v4 聊天框单播（换行折叠成空格，颜色标签交给 multicolors，与 AFKChatToClient 一致）
+void AFKChat4v4ToClient(int client, const char[] phrase, int seconds = 0, bool bHasSeconds = false)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client))
+		return;
+
+	char sBuffer[512];
+	AFKFormat4v4(sBuffer, sizeof(sBuffer), client, phrase, seconds, bHasSeconds);
+	ReplaceString(sBuffer, sizeof(sBuffer), "\n", " ");
+	CPrintToChat(client, "%s", sBuffer);
+}
+
+// 4v4 旁观补位倒计时：Hint 每秒刷新 + 提示音；聊天框沿用 AFKCountdownWarn 的节流与单播口径
+void AFKCountdownWarn4v4(int client, const char[] phrase, int seconds)
+{
+	AFKPrintHint4v4(client, phrase, seconds, true);
+	if (g_bChatMirror && ChatMirrorAllowed(g_fLastChatWarn[client], AFK_COUNTDOWN_CHAT_INTERVAL))
+		AFKChat4v4ToClient(client, phrase, seconds, true);
+	AFKPlayBlipSound(client);
+}
+
+// 旁观补位提示按模式分流：多人（12v12/8v8）保持原 phrase 与行为，4v4 用专属 phrase。
+// 三处调用点（警告开始 / 不踢模式续期 / 继续倒计时）共用，避免重复判断。
+void AFKCountdownWarnJoinSlot(int client, int seconds)
+{
+	if (IsMultiSlotMode())
+		AFKCountdownWarn(client, "[AFK] Inactivity detected! 3", seconds);
+	else
+		AFKCountdownWarn4v4(client, "4v4 open slot warning", seconds);
 }
 
 // 玩家是否适合参与闲置检测
@@ -1490,7 +1621,7 @@ Action afkCheckThread(Handle timer)
 						{
 							g_bSpectatorPunish[i] = true;
 							// We warn the player ....
-							AFKCountdownWarn(i, "[AFK] Inactivity detected! 3", afkPlayerTimeLeftAction[i]);
+							AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i]);
 						}
 					}
 					else // player warn timeout reached ...
@@ -1511,11 +1642,11 @@ Action afkCheckThread(Handle timer)
 							{
 								// l4d2_afk_punish_mode 0：不踢人，重新计时并继续提示
 								afkPlayerTimeLeftAction[i] = afkKickTime;
-								AFKCountdownWarn(i, "[AFK] Inactivity detected! 3", afkPlayerTimeLeftAction[i]);
+								AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i]);
 							}
 						}
 						else // we just warn him ...
-							AFKCountdownWarn(i, "[AFK] Inactivity detected! 3", afkPlayerTimeLeftAction[i]);
+							AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i]);
 					}			
 				} // player is not admin
 			} // player is on spectators
@@ -1591,9 +1722,18 @@ void afkForceSpectate (int client, bool advertise)
 		GetClientName(client, sName, sizeof(sName));
 
 		// 被强制旁观者：聊天框 + 中央 Hint
+		// 4v4 用专属文案（两队真人/上限 + 按 M 选队）；多人分支保持原 afkForceSpectate 文案与行为
 		if (g_bChatMirror)
-			AFKChatToClient(client, "afkForceSpectate");
-		AFKPrintHint(client, "afkForceSpectate");
+		{
+			if (IsMultiSlotMode())
+				AFKChatToClient(client, "afkForceSpectate");
+			else
+				AFKChat4v4ToClient(client, "4v4 afkForceSpectate");
+		}
+		if (IsMultiSlotMode())
+			AFKPrintHint(client, "afkForceSpectate");
+		else
+			AFKPrintHint4v4(client, "4v4 afkForceSpectate");
 
 		// 所有人：聊天框 + 中央 Hint
 		if (g_bChatMirror)

@@ -7,7 +7,7 @@
 #include <left4dhooks>
 #include <colors>
 
-#define PLUGIN_VERSION "1.3.0"
+#define PLUGIN_VERSION "1.3.1"
 
 #define TEAM_SURVIVOR 2
 
@@ -41,23 +41,35 @@
  *	------------------ v1.3.0：冷却时长改为"投掷物持续时长 + 1 秒" ------------------
  *	需求：不需要再配冷却秒数 —— 扔出「雷」或「胆汁」，冷却自动等于该投掷物的
  *	实际持续时长再加 1 秒：
- *	  · 土制炸弹：读投掷物实体的 `m_flDetonateTime`（datamap，CPipeBombProjectile），
- *	    冷却结束时刻 = 引信爆炸时刻 + 1 秒。这样即使服务器用
- *	    `l4d2_pipebomb_duration_offset` 改过引信，冷却也会自动跟着变。
+ *	  · 土制炸弹：优先读投掷物实体的 `m_flDetonateTime`（datamap，CPipeBombProjectile），
+ *	    冷却结束时刻 = 引信爆炸时刻 + 1 秒。实体属性还没写入/读不到时回退读
+ *	    `pipe_bomb_timer_duration` 当前值（15 秒 → 16 秒），并在 0.15 秒后再复查
+ *	    一次实体属性做最终校正。这样服务器用 `l4d2_pipebomb_duration_base`
+ *	    / `l4d2_pipebomb_duration_offset` 改过引信时，冷却也会自动跟着变。
  *	  · 胆汁瓶：等它炸出来的 `info_goal_infected_chase`（胆汁地面吸引点）消失，
  *	    冷却结束时刻 = 胆汁结束时刻 + 1 秒；3 秒内没抓到吸引点则回退到
  *	    BILE_FALLBACK(20) + 1 秒。
  *	  · 燃烧瓶：保持原样，用 sm_grenade_cooldown_time（未改需求）。
- *	投掷瞬间仍会先按"兜底时长"立刻置位（保持 v1.2.0 的"放行即置位"防双扔语义），
- *	随后在 _Post / 胆汁结束回调里把结束时刻**重新校正**成上面算出来的值。
+ *	投掷瞬间仍会先按"预期时长"立刻置位（保持 v1.2.0 的"放行即置位"防双扔语义）：
+ *	土雷 = `pipe_bomb_timer_duration` 当前值 + 1 秒（15 → 16），聊天提示也按这个
+ *	秒数播报。随后在 _Post / 胆汁结束回调里把结束时刻**重新校正**成上面算出来的值。
  *	sm_grenade_cooldown_time 现在只对燃烧瓶生效（<=0 时用 MOLOTOV_FALLBACK）。
+ *
+ *	------------------ v1.3.1：修正土雷冷却秒数 ------------------
+ *	此前 GetProvisionalDuration 把土雷写死成 PIPE_FUSE_FALLBACK(6)+1=7 秒，
+ *	与 applemod 的 15 秒引诱时长不符，聊天提示因此只显示 7 秒。现在：
+ *	  · 投掷瞬间置位与 NotifyCooldownStart 提示 = 「真实/预期时长 + 1」（15 → 16）；
+ *	  · _Post 校正 = 实体 m_flDetonateTime 优先 → pipe_bomb_timer_duration 当前值
+ *	    → PIPE_FUSE_FALLBACK 三级回退；
+ *	  · 0.15 秒后按 entref 复查一次实体属性，把结束时刻最终校成「炸开时刻 + 1 秒」。
+ *	燃烧瓶/胆汁逻辑与 v1.3.0 完全一致。
  */
 
 #define THROWABLE_COUNT 3
 
 // v1.3.0：冷却 = 投掷物实际持续时长 + 这 1 秒
 #define COOLDOWN_EXTRA        1.0
-// 读不到 m_flDetonateTime 时，土雷引信兜底时长（引擎默认 6 秒）
+// 既读不到实体 m_flDetonateTime、也读不到 pipe_bomb_timer_duration 时的土雷引信兜底（引擎默认 6 秒）
 #define PIPE_FUSE_FALLBACK    6.0
 // 3 秒内没抓到胆汁吸引点时，胆汁持续时长兜底
 #define BILE_FALLBACK         20.0
@@ -67,12 +79,17 @@
 #define MOLOTOV_FALLBACK      7.0
 
 #define CLASS_BILE_GOAL       "info_goal_infected_chase"
+#define CLASS_PIPE_PROJECTILE "pipe_bomb_projectile"
 #define ENTPROP_PARENT        "m_pParent"
+
+// v1.3.1：土雷投掷后延迟复查实体 m_flDetonateTime（_Post 时该属性可能还没写入）
+#define PIPE_FUSE_RECHECK_DELAY 0.15
 
 ConVar g_cvEnable;
 ConVar g_cvCooldownTime;
 ConVar g_cvScope;
 ConVar g_cvDebug;
+ConVar g_cvPipeFuse;
 
 static const char g_sThrowableClasses[THROWABLE_COUNT][] = {
 	"weapon_pipe_bomb",
@@ -117,6 +134,10 @@ public void OnPluginStart()
 		"1=全队共享冷却（一段时间内全队只能扔一个，原版语义）；0=每个玩家各自冷却", _, true, 0.0, true, 1.0);
 	g_cvDebug = CreateConVar("sm_grenade_cooldown_debug", "0",
 		"1=把放行/拦截原因打到服务器控制台，便于线上确认", _, true, 0.0, true, 1.0);
+
+	// 土雷实际引信来自引擎 cvar（applemod 配置里为 15 秒）；读不到实体
+	// m_flDetonateTime 时用它回退。只读，不创建/不修改这个 cvar。
+	g_cvPipeFuse = FindConVar("pipe_bomb_timer_duration");
 
 	RegAdminCmd("sm_grenadecd", Cmd_GrenadeCd, ADMFLAG_GENERIC, "查看投掷物冷却状态：sm_grenadecd");
 
@@ -316,14 +337,45 @@ void SetCooldownEnd(int thrower, float endTime)
 	ArmCooldown(thrower, remain);
 }
 
+// 土雷预期引诱时长：优先用引擎 cvar 当前值（applemod 配置为 15 秒）；
+// 只有 cvar 取不到（null）或值非法（<0）时才用兜底常量。
+float GetPipeBombDuration()
+{
+	if (g_cvPipeFuse != null)
+	{
+		float t = g_cvPipeFuse.FloatValue;
+		if (t >= 0.0)
+			return t;
+	}
+
+	return PIPE_FUSE_FALLBACK;
+}
+
+// 读投掷物实体 m_flDetonateTime 的剩余秒数；属性没写入/已过期/读不到时返回 0
+float GetPipeFuseRemain(int projectile, float now)
+{
+	if (projectile <= 0 || !IsValidEntity(projectile))
+		return 0.0;
+
+	if (!HasEntProp(projectile, Prop_Data, "m_flDetonateTime"))
+		return 0.0;
+
+	float det = GetEntPropFloat(projectile, Prop_Data, "m_flDetonateTime");
+	if (det <= now)
+		return 0.0;
+
+	return det - now;
+}
+
 /**
- * v1.3.0：投掷瞬间先按兜底时长置位（保住 v1.2.0「放行即置位」的防同 tick 双扔语义），
+ * v1.3.0：投掷瞬间先按预期时长置位（保住 v1.2.0「放行即置位」的防同 tick 双扔语义），
  * 随后由 _Post / 胆汁结束回调校正成真实时长 + 1 秒。
+ * v1.3.1：土雷按 pipe_bomb_timer_duration 当前值 + 1 秒置位（15 → 16），不再写死 7 秒。
  */
 float GetProvisionalDuration(const char[] sType)
 {
 	if (StrEqual(sType, "pipebomb", false))
-		return PIPE_FUSE_FALLBACK + COOLDOWN_EXTRA;
+		return GetPipeBombDuration() + COOLDOWN_EXTRA;
 
 	if (StrEqual(sType, "vomitjar", false))
 		return BILE_FALLBACK + COOLDOWN_EXTRA;
@@ -338,7 +390,8 @@ float GetProvisionalDuration(const char[] sType)
 
 void NotifyCooldownStart(int thrower)
 {
-	// v1.3.0：实际时长在 _Post / 胆汁结束时会校正，这里只报"当前置位的兜底时长"
+	// v1.3.1：按当前置位的预期时长播报（土雷 = 真实时长 + 1，例如 15 → 16 秒）；
+	// 实际结束时刻稍后由 _Post / 胆汁结束回调再校正。
 	float duration = 0.0;
 	float now = GetGameTime();
 
@@ -545,20 +598,66 @@ void HandleProjectileCreated(int client, const char[] sType, int projectile)
 }
 
 // 土雷：冷却结束 = 真实引信爆炸时刻 + COOLDOWN_EXTRA
+// 引信三级来源：实体 m_flDetonateTime 优先；读不到/<=0 回退 pipe_bomb_timer_duration
+// 当前值；两者都拿不到才用 PIPE_FUSE_FALLBACK。随后 0.15 秒复查实体属性做最终校正。
 void AdjustCooldownByFuse(int client, int projectile)
 {
 	float now = GetGameTime();
-	float fuse = PIPE_FUSE_FALLBACK;
+	float fuse = GetPipeFuseRemain(projectile, now);
+	bool bFromEntity = (fuse > 0.0);
 
-	if (projectile > 0 && IsValidEntity(projectile) && HasEntProp(projectile, Prop_Data, "m_flDetonateTime"))
-	{
-		float det = GetEntPropFloat(projectile, Prop_Data, "m_flDetonateTime");
-		if (det > now)
-			fuse = det - now;
-	}
+	if (!bFromEntity)
+		fuse = GetPipeBombDuration();
 
 	SetCooldownEnd(client, now + fuse + COOLDOWN_EXTRA);
-	DebugLog("PIPE fuse=%.2fs -> cooldown %.2fs", fuse, fuse + COOLDOWN_EXTRA);
+	DebugLog("PIPE fuse=%.2fs (%s) -> cooldown %.2fs", fuse,
+		bFromEntity ? "entity m_flDetonateTime" : "pipe_bomb_timer_duration/fallback",
+		fuse + COOLDOWN_EXTRA);
+
+	SchedulePipeFuseRecheck(client, projectile);
+}
+
+// 延迟复查：用 entref 保存投掷物，0.15 秒后如果 m_flDetonateTime 已经写入，
+// 就把冷却结束时刻最终校成「炸开时刻 + 1 秒」。
+void SchedulePipeFuseRecheck(int client, int projectile)
+{
+	if (projectile <= 0 || !IsValidEntity(projectile))
+		return;
+
+	Handle pack;
+	CreateDataTimer(PIPE_FUSE_RECHECK_DELAY, Timer_PipeFuseRecheck, pack, TIMER_FLAG_NO_MAPCHANGE);
+	DataPack dp = view_as<DataPack>(pack);
+	dp.WriteCell(IsValidClient(client) ? GetClientUserId(client) : 0);
+	dp.WriteCell(EntIndexToEntRef(projectile));
+}
+
+public Action Timer_PipeFuseRecheck(Handle timer, any data)
+{
+	DataPack pack = view_as<DataPack>(data);
+	pack.Reset();
+
+	int userid = pack.ReadCell();
+	int entref = pack.ReadCell();
+
+	int entity = EntRefToEntIndex(entref);
+	if (entity == INVALID_ENT_REFERENCE || entity <= 0 || !IsValidEntity(entity))
+		return Plugin_Stop;
+
+	// entref 只保证还是同一个实体；再校验类名，避免实体被回收后误读别的属性
+	char classname[64];
+	GetEdictClassname(entity, classname, sizeof(classname));
+	if (!StrEqual(classname, CLASS_PIPE_PROJECTILE, false))
+		return Plugin_Stop;
+
+	float now = GetGameTime();
+	float fuse = GetPipeFuseRemain(entity, now);
+	if (fuse <= 0.0)
+		return Plugin_Stop;
+
+	int thrower = GetClientOfUserId(userid);
+	SetCooldownEnd(thrower, now + fuse + COOLDOWN_EXTRA);
+	DebugLog("PIPE recheck: entity fuse=%.2fs -> cooldown %.2fs", fuse, fuse + COOLDOWN_EXTRA);
+	return Plugin_Stop;
 }
 
 // 胆汁：等 info_goal_infected_chase 消失，冷却结束 = 消失时刻 + COOLDOWN_EXTRA

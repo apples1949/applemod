@@ -82,6 +82,13 @@ ConVar g_hSurvivorLimit;		// survivor_limit（判断多人模式）
 ConVar g_hGameMaxIncap;
 ConVar g_hPillsDecayRate;
 
+// l4d2_tank_defib_initial_revive_count 的默认值是否仍"自动跟随" survivor_max_incapacitated_count。
+// 原因：OnPluginStart 里那次快照可能早于配置脚本设好 survivor_max_incapacitated_count（此时读到 0），
+// 默认值被固化成 0 -> StartHealing 里 "initialReviveCount >= maxIncap" 永不成立 -> 复活后没有黑白。
+// 该标记为 true 时，StartHealing 按"当前"最大倒地次数补正；管理员手动改过该 cvar 则置 false，
+// 尊重 "0 = 复活后未倒地状态" 这个合法取值。
+bool g_bReviveCountDefaultAuto;
+
 // 每个客户端的回血状态
 bool g_bHealing[MAXPLAYERS + 1];
 int g_iHealTick[MAXPLAYERS + 1];
@@ -175,6 +182,11 @@ public void OnPluginStart()
 	g_cvMultiTeleport			= CreateConVar("l4d2_tank_defib_multi_teleport", "1", "直接复活后是否把生还者传送到队伍(离坦克死亡点最近的存活生还者)身边. 0=原地复活.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_cvInitialReviveCount.SetInt(defaultReviveCount, false, false);
+	// 此处 defaultReviveCount 可能是 0（survivor_max_incapacitated_count 还没就绪/或本图就是 0）。
+	// 标记为"自动默认值"，由 StartHealing 在真正电击复活时按实时最大倒地次数补正；
+	// 一旦管理员手动改过该 cvar，标记清除，不再干预（见 CvarInitialReviveCountChanged）。
+	g_bReviveCountDefaultAuto = true;
+	g_cvInitialReviveCount.AddChangeHook(CvarInitialReviveCountChanged);
 
 	// 总开关/接管开关被关闭时，立即停止正在进行的回血流程
 	g_cvEnable.AddChangeHook(CvarFeatureChanged);
@@ -280,6 +292,19 @@ public void CvarFeatureChanged(ConVar convar, const char[] oldValue, const char[
 		StopAllHealing();
 		StopAllSpitImmunity();
 	}
+}
+
+// l4d2_tank_defib_initial_revive_count 被外部改动 -> 交出"自动默认值"的处置权。
+// isCode=false/true 两个重载版本都会进到这里，但只有在真正换了值时 g_bReviveCountDefaultAuto 才需要清；
+// 更稳妥的做法是：只要这次写入的值与"当前实时最大倒地次数"不同，就视为管理员显式指定。
+public void CvarInitialReviveCountChanged(ConVar convar, const char[] oldValue, const char[] newValue)
+{
+	int iNewValue = StringToInt(newValue);
+	int iMaxIncap = GetGameMaxIncap();
+
+	// 值等于实时最大倒地次数，说明这条写入正是我们想要的"自动默认值"（或管理员手填了一样的数），
+	// 继续保留自动跟随；否则（含显式填 0 = 复活后未倒地）交出控制权。
+	g_bReviveCountDefaultAuto = (iMaxIncap > 0 && iNewValue == iMaxIncap);
 }
 
 void StopAllHealing()
@@ -970,6 +995,16 @@ void StartHealing(int client)
 	int maxIncap = GetGameMaxIncap();
 
 	int initialReviveCount = g_cvInitialReviveCount.IntValue;
+
+	// 兜底：该 cvar 的默认值只在 OnPluginStart 快照过一次 survivor_max_incapacitated_count。
+	// 插件是由 sm plugins load 在 confogl 配置执行过程中加载的，快照瞬间那个 cvar 可能还是 0，
+	// 默认值就被固化成 0 —— 于是下面 "initialReviveCount >= maxIncap" 永不成立，复活后没有黑白。
+	// 只要默认值仍由本插件自动维护（管理员没手动改过），就在这里按"当前实时"最大倒地次数补正。
+	if (g_bReviveCountDefaultAuto && maxIncap > 0 && initialReviveCount < maxIncap)
+	{
+		initialReviveCount = maxIncap;
+	}
+
 	if (initialReviveCount < 0)
 	{
 		initialReviveCount = 0;

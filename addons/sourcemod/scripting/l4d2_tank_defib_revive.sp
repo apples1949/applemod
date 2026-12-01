@@ -17,10 +17,17 @@
  * 1.7/1.8（多人模式；多人判定 = survivor_limit >= l4d2_tank_defib_multi_min_survivors，默认 5）：
  *   - 坦克死亡时只要有生还者"已阵亡"：不再给存活生还者/地面发除颤器，
  *     而是直接把一名阵亡生还者救回来（1.8：多人阵亡时随机挑一位）——
- *     传送到队伍(离坦克死亡点最近的存活生还者)身边，
+ *     传送到队伍(生还者扎堆处)身边，
  *     未倒地，血量 = l4d2_tank_defib_multi_health(默认 50)，主武器槽为空时补
  *     l4d2_tank_defib_multi_weapon(默认 weapon_smg 冲锋枪)。
  *   - 无论其他生还者是死是活都按同样规则处理；场上没有阵亡者时保持上面的原逻辑。
+ *
+ * 1.8.1（修复：直接复活后"有时没被传送到队伍身边"）：
+ *   - 归队传送从"复活后 0.15 秒传送一次"改为"按帧校正"：复活后一段时间内持续把玩家
+ *     对齐到队伍旁，直到确认玩家确实站在队伍附近。原来的单次传送会被引擎自己的出生落点
+ *     覆盖（出生流程晚于那一次传送），表现就是有时人还留在出生点、没归队。
+ *   - 归队点从"离坦克死亡点最近的一名生还者"改为"队伍扎堆处"（身边生还者最多的那位），
+ *     并在落点上做地面/站立空间检测，避免传送到墙里、半空或孤身一人的队友旁边。
  * ========================================================================== */
 
 #pragma semicolon 1
@@ -31,7 +38,7 @@
 #include <sdkhooks>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION		"1.8"
+#define PLUGIN_VERSION		"1.8.1"
 
 #define TEAM_SURVIVOR		2
 #define TEAM_INFECTED		3
@@ -53,6 +60,21 @@
 #define SPIT_IMMUNE_GRACE		0.3
 // 起身豁免：迟迟观察不到起身状态时，最多再等这么久就按兜底收手
 #define SPIT_IMMUNE_WAIT_MAX	1.5
+
+// 1.8.1 直接复活后的归队传送修正
+// 引擎会自己给复活出来的生还者落一次出生点，且出生流程可能晚几帧；
+// 只传送一次时，那次落点一旦晚于传送就会覆盖它 —— 所以改成按帧持续校正。
+#define REVIVE_TP_TICK			0.1		// 校正循环的间隔(秒)
+#define REVIVE_TP_WAIT_TICKS	30		// 等待引擎把人真正复活的上限(约 3 秒)
+#define REVIVE_TP_FIX_TICKS		20		// 复活后继续校正归队的上限(约 2 秒)
+#define REVIVE_TP_STATUS_TICKS	2		// 复活后写血量/倒地状态/武器的帧数(引擎可能紧接着再写一遍)
+#define REVIVE_TP_HOLD_TICKS	5		// 复活后前几帧强制对齐，覆盖引擎自己的出生落点
+#define REVIVE_TP_NEAR_DIST		150.0	// 离归队点这么近就算已归队
+#define REVIVE_TP_SETTLE_TICKS	3		// 连续这么多帧都在归队点旁才收手
+#define REVIVE_TP_MAX_FIXES		5		// 复活后"被引擎挪走 -> 补传"的次数上限
+#define REVIVE_TP_JUMP_DIST		250.0	// 单帧位移超过这个值只可能是被外部传送，不是自己跑
+#define REVIVE_GROUP_RADIUS		400.0	// 判定生还者"扎堆"的水平半径
+#define REVIVE_GROUP_HEIGHT		200.0	// 判定生还者"扎堆"的垂直容差
 
 ConVar g_cvEnable;
 ConVar g_cvGiveMode;
@@ -112,8 +134,17 @@ bool g_bSwappedTank[MAXPLAYERS + 1];
 // 本插件复活后给黑白生还者加的蓝色轮廓
 bool g_bBWOutline[MAXPLAYERS + 1];
 
-// 1.7：直接复活后的归队目标点（坦克死亡那一刻算好，复活后再传送）
-float g_vReviveDest[MAXPLAYERS + 1][3];
+// 1.8.1：直接复活后的归队传送校正（坦克死亡点 -> 复活后算一次归队点 -> 按帧校正）
+float g_vReviveDest[MAXPLAYERS + 1][3];		// 归队点（复活后第一次确认存活时算一次，之后固定）
+float g_vReviveTankPos[MAXPLAYERS + 1][3];	// 坦克死亡点（没有其他存活生还者时的落点，也是扎堆评分的参照）
+float g_vReviveLastPos[MAXPLAYERS + 1][3];	// 上一帧坐标（用来区分"玩家自己跑开"和"被引擎挪走"）
+Handle g_hReviveTimer[MAXPLAYERS + 1];		// 归队校正循环
+int g_iReviveWaitTick[MAXPLAYERS + 1];		// 还没复活时的等待帧数
+int g_iReviveAliveTick[MAXPLAYERS + 1];		// 复活后的帧数
+int g_iReviveNearTicks[MAXPLAYERS + 1];		// 连续确认已在队伍旁的帧数
+int g_iReviveFixCount[MAXPLAYERS + 1];		// 复活后额外补传的次数
+bool g_bReviveDestValid[MAXPLAYERS + 1];	// 归队点是否已确定
+bool g_bReviveAnnounced[MAXPLAYERS + 1];	// 是否已经播报过复活
 
 // 起身期间 Spitter 酸液豁免（除颤器复活 -> 完全站立）
 bool g_bSpitImmune[MAXPLAYERS + 1];			// 豁免生效中（伤害钩子只看这个）
@@ -179,7 +210,7 @@ public void OnPluginStart()
 	g_cvMultiMinSurvivors		= CreateConVar("l4d2_tank_defib_multi_min_survivors", "5", "survivor_limit 达到该值即视为\"多人模式\"(默认 5 = 超过原版 4 人).", FCVAR_NOTIFY, true, 2.0, true, 24.0);
 	g_cvMultiHealth				= CreateConVar("l4d2_tank_defib_multi_health", "50", "直接复活后的血量(实血, 会先清空虚血).", FCVAR_NOTIFY, true, 1.0, true, 100.0);
 	g_cvMultiWeapon				= CreateConVar("l4d2_tank_defib_multi_weapon", "weapon_smg", "直接复活后补的武器(仅在主武器槽为空时补). 默认 weapon_smg = 冲锋枪; 留空=不补.");
-	g_cvMultiTeleport			= CreateConVar("l4d2_tank_defib_multi_teleport", "1", "直接复活后是否把生还者传送到队伍(离坦克死亡点最近的存活生还者)身边. 0=原地复活.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_cvMultiTeleport			= CreateConVar("l4d2_tank_defib_multi_teleport", "1", "直接复活后是否把生还者传送到队伍(生还者扎堆处)身边. 0=原地复活.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
 	g_cvInitialReviveCount.SetInt(defaultReviveCount, false, false);
 	// 此处 defaultReviveCount 可能是 0（survivor_max_incapacitated_count 还没就绪/或本图就是 0）。
@@ -199,6 +230,8 @@ public void OnPluginStart()
 	HookEvent("player_incapacitated", Event_PlayerIncapacitated);
 	HookEvent("round_start", Event_RoundStart);
 	HookEvent("tank_spawn", Event_TankSpawn);
+	// 回合结束时别再把人从回合结束的位置传送走
+	HookEvent("round_end", Event_RoundEnd);
 
 	// 起身中被特感直接控住 -> 取消酸液豁免
 	HookEvent("lunge_pounce", Event_SIControl);
@@ -247,6 +280,7 @@ public void OnMapEnd()
 	{
 		ClearHealingState(i);
 		ClearSpitImmunity(i);
+		ClearMultiReviveState(i);
 		g_bHasDeathPos[i] = false;
 		g_bSwappedTank[i] = false;
 		ResetBWOutline(i);
@@ -280,6 +314,7 @@ public void OnClientDisconnect(int client)
 {
 	ClearHealingState(client);
 	ClearSpitImmunity(client);
+	ClearMultiReviveState(client);
 	g_bHasDeathPos[client] = false;
 	g_bSwappedTank[client] = false;
 	ResetBWOutline(client);
@@ -455,6 +490,8 @@ public void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
 {
 	int userid = GetClientOfUserId(event.GetInt("userid"));
 	ClearSpitImmunity(userid);
+	// 换队不需要单独清归队校正：校正循环每帧都会核对队伍，离开生还者队会自行收手，
+	// 这样也避免无关的 player_team 事件把正在进行的复活打断
 	ResetBWOutline(userid);
 }
 
@@ -464,9 +501,19 @@ public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 	{
 		ClearHealingState(i);
 		ClearSpitImmunity(i);
+		ClearMultiReviveState(i);
 		g_bHasDeathPos[i] = false;
 		g_bSwappedTank[i] = false;
 		ResetBWOutline(i);
+	}
+}
+
+// 回合结束：结束所有还在跑复活归队校正的循环
+public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
+{
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		ClearMultiReviveState(i);
 	}
 }
 
@@ -492,6 +539,7 @@ public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast
 		ResetBWOutline(victim);
 		ClearHealingState(victim);
 		ClearSpitImmunity(victim);
+		ClearMultiReviveState(victim);
 		return;
 	}
 
@@ -852,25 +900,22 @@ bool TryMultiplayerRevive(const float tankPos[3])
 		return false;
 	}
 
-	// 先算好归队点：离坦克死亡点最近的存活生还者脚下（没人在就退到坦克死亡点）
-	if (g_cvMultiTeleport.BoolValue)
-	{
-		if (!GetTeamRallyPoint(tankPos, g_vReviveDest[target]))
-		{
-			g_vReviveDest[target] = tankPos;
-		}
-	}
-	else
-	{
-		GetEntPropVector(target, Prop_Send, "m_vecOrigin", g_vReviveDest[target]);
-	}
+	// 先记下坦克死亡点：复活那一刻若场上没有其他存活生还者，就落在这里（与 1.8 一致）。
+	// 真正的归队点在复活后第一次确认存活时再算 —— 那时队伍位置才是最新的，
+	// 而且只算一次，避免每帧重选落点把玩家来回拽。
+	ClearMultiReviveState(target);
+	g_vReviveTankPos[target] = tankPos;
+	g_vReviveDest[target] = tankPos;
+	g_bReviveDestValid[target] = false;
 
 	// 原地复活（reset=false 保留击杀等统计）
 	L4D_RespawnPlayer(target, false);
 
-	// 血量/武器/传送统一在下一帧处理：引擎的出生流程可能晚一帧才把人刷出来，
-	// 这里不再做"立刻检查是否存活"的回退（否则会在同一次坦克死亡里既复活又发除颤器）。
-	CreateTimer(0.15, Timer_FinishMultiRevive, GetClientUserId(target), TIMER_FLAG_NO_MAPCHANGE);
+	// 血量/武器/归队传送统一放进取校正循环：
+	// 引擎的出生流程可能晚几帧才把人刷出来（原来 0.15 秒就查存活，查不到直接放弃本次复活），
+	// 而且会自己再落一次出生点，可能晚于那次单次传送 —— 这两条都会表现为"有时没被传送到队伍身边"。
+	g_hReviveTimer[target] = CreateTimer(REVIVE_TP_TICK, Timer_MultiReviveTick,
+		GetClientUserId(target), TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 	return true;
 }
 
@@ -899,61 +944,392 @@ int FindDeadSurvivorForRevive()
 	return candidates[GetRandomInt(0, count - 1)];
 }
 
-// 归队点：离 refPos 最近的存活生还者位置，稍微错开避免重叠
-bool GetTeamRallyPoint(const float refPos[3], float dest[3])
+// 归队点：队伍"扎堆"的位置。
+// 1.8.1：原来取的是"离坦克死亡点最近的那名生还者"，多人时那人可能自己单独在一处，
+// 复活出来的生还者就落在了孤零零的队友旁、而不是"其他多个生还者附近"；
+// 现在改为选"身边生还者最多"的那位（队伍中心），人数相同时优先离坦克死亡点近的。
+// 有能站着的生还者时优先拿他们当落点参照，避免把人丢到正在倒地/挂边的队友身边。
+bool GetGroupRallyPoint(int excludeClient, const float refPos[3], float dest[3])
 {
-	int living = FindNearestLivingTo(refPos);
-	if (living == -1)
+	float allOrigins[MAXPLAYERS + 1][3];
+	float anchorOrigins[MAXPLAYERS + 1][3];
+	int allCount = 0;
+	int anchorCount = 0;
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (i == excludeClient || !IsValidSurvivor(i) || !IsPlayerAlive(i))
+		{
+			continue;
+		}
+
+		float origin[3];
+		GetClientAbsOrigin(i, origin);
+		allOrigins[allCount++] = origin;
+
+		if (!IsIncapacitated(i))
+		{
+			anchorOrigins[anchorCount++] = origin;
+		}
+	}
+
+	if (allCount <= 0)
 	{
 		return false;
 	}
 
-	GetEntPropVector(living, Prop_Send, "m_vecOrigin", dest);
+	// 全员倒地/挂边：只能拿他们当落点参照（总比落空强）
+	if (anchorCount <= 0)
+	{
+		for (int k = 0; k < allCount; k++)
+		{
+			anchorOrigins[k] = allOrigins[k];
+		}
+		anchorCount = allCount;
+	}
 
-	float angle = GetRandomFloat(0.0, 6.283185);
-	dest[0] += Cosine(angle) * 40.0;
-	dest[1] += Sine(angle) * 40.0;
+	int bestIndex = -1;
+	int bestNeighbors = -1;
+	float bestRefDist = 0.0;
+
+	for (int c = 0; c < anchorCount; c++)
+	{
+		int neighbors = 0;
+		for (int o = 0; o < allCount; o++)
+		{
+			if (GetHorizontalDistance(anchorOrigins[c], allOrigins[o]) <= REVIVE_GROUP_RADIUS
+				&& FloatAbs(anchorOrigins[c][2] - allOrigins[o][2]) <= REVIVE_GROUP_HEIGHT)
+			{
+				neighbors++;
+			}
+		}
+
+		float refDist = GetHorizontalDistance(refPos, anchorOrigins[c]);
+
+		bool better = (bestIndex == -1)
+			|| (neighbors > bestNeighbors)
+			|| (neighbors == bestNeighbors && refDist < bestRefDist);
+
+		if (better)
+		{
+			bestIndex = c;
+			bestNeighbors = neighbors;
+			bestRefDist = refDist;
+		}
+	}
+
+	FindReviveSpotNear(excludeClient, anchorOrigins[bestIndex], dest);
+	return true;
+}
+
+// 在队友身边找一个离其他人最远的可站立落点；一个都没有就落到队友脚下（引擎会把重叠的两人推开）
+void FindReviveSpotNear(int excludeClient, const float base[3], float dest[3])
+{
+	float angles[8] = {0.0, 0.7853982, 1.5707963, 2.3561945, 3.1415927, 3.9269908, 4.7123890, 5.4977871};
+	float radii[2] = {32.0, 16.0};
+
+	float bestSpot[3];
+	float bestClearance = -1.0;
+
+	for (int r = 0; r < 2; r++)
+	{
+		for (int a = 0; a < 8; a++)
+		{
+			float pos[3];
+			pos[0] = base[0] + Cosine(angles[a]) * radii[r];
+			pos[1] = base[1] + Sine(angles[a]) * radii[r];
+			pos[2] = base[2];
+
+			float spot[3];
+			if (!FindGroundSpot(pos, spot))
+			{
+				continue;
+			}
+
+			// 12v12 人挤在一起时，优先挑离其他生还者最远的落脚点，别把人叠在队友身上
+			float clearance = GetSurvivorClearance(excludeClient, spot);
+			if (clearance > bestClearance)
+			{
+				bestClearance = clearance;
+				bestSpot = spot;
+			}
+		}
+	}
+
+	if (bestClearance >= 0.0)
+	{
+		dest = bestSpot;
+		return;
+	}
+
+	dest = base;
+}
+
+// 某个位置到"其他存活生还者"的最近水平距离（用来给落点挑空位）
+float GetSurvivorClearance(int excludeClient, const float pos[3])
+{
+	float nearest = 99999.0;
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (i == excludeClient || !IsValidSurvivor(i) || !IsPlayerAlive(i))
+		{
+			continue;
+		}
+
+		float other[3];
+		GetClientAbsOrigin(i, other);
+		float dist = GetHorizontalDistance(pos, other);
+		if (dist < nearest)
+		{
+			nearest = dist;
+		}
+	}
+
+	return nearest;
+}
+
+float GetHorizontalDistance(const float a[3], const float b[3])
+{
+	float dx = a[0] - b[0];
+	float dy = a[1] - b[1];
+	return SquareRoot(dx * dx + dy * dy);
+}
+
+// 从 pos 上方沿生还者碰撞体向下探，命中可站立的地面才算有效落点
+bool FindGroundSpot(const float pos[3], float dest[3])
+{
+	float hullMins[3] = {-16.0, -16.0, 0.0};
+	float hullMaxs[3] = {16.0, 16.0, 72.0};
+
+	float start[3], end[3];
+	start[0] = pos[0];
+	start[1] = pos[1];
+	start[2] = pos[2] + 24.0;
+	end[0] = pos[0];
+	end[1] = pos[1];
+	end[2] = pos[2] - 64.0;
+
+	Handle trace = TR_TraceHullFilterEx(start, end, hullMins, hullMaxs, MASK_PLAYERSOLID, TraceFilter_OnlyWorld);
+	bool startSolid = TR_StartSolid(trace);
+	bool didHit = TR_DidHit(trace);
+	float endPos[3];
+	TR_GetEndPosition(endPos, trace);
+	float normal[3];
+	TR_GetPlaneNormal(trace, normal);
+	CloseHandle(trace);
+
+	// 起点就在墙/天花板里、下方没有地面、或者命中面太陡：都不是能站的地方
+	if (startSolid || !didHit || normal[2] < 0.7)
+	{
+		return false;
+	}
+
+	// 地面必须和队友脚下同一层：队友站在高处边缘时别把复活的人送到底下一层
+	float heightDiff = endPos[2] - pos[2];
+	if (heightDiff > 32.0 || heightDiff < -32.0)
+	{
+		return false;
+	}
+
+	dest[0] = endPos[0];
+	dest[1] = endPos[1];
+	dest[2] = endPos[2] + 1.0;
+	return true;
+}
+
+// 找落点时只让地图几何挡视线：人多的时候不要因为队友的身体挡住判定
+public bool TraceFilter_OnlyWorld(int entity, int contentsMask)
+{
+	return entity <= 0 || entity > MaxClients;
+}
+
+// 复活后的校正循环：等引擎真正把人复活 -> 写血量/状态/武器 -> 把玩家对齐到队伍旁
+public Action Timer_MultiReviveTick(Handle timer, int userid)
+{
+	int client = GetClientOfUserId(userid);
+	if (client <= 0 || client > MaxClients)
+	{
+		// 这条定时器的主人已经不在服务器上了，句柄/状态早已被清理
+		return Plugin_Stop;
+	}
+
+	if (TickMultiRevive(client))
+	{
+		return Plugin_Continue;
+	}
+
+	// 这一轮结束：先摘下句柄再清状态（避免 KillTimer 自己），定时器交给 Plugin_Stop 销毁
+	g_hReviveTimer[client] = null;
+	ClearMultiReviveState(client);
+	return Plugin_Stop;
+}
+
+// 返回 false 表示这一轮归队校正结束（正常完成或放弃）
+bool TickMultiRevive(int client)
+{
+	// 总开关/功能开关在窗口内被关掉、或玩家换了队伍：本轮作废
+	if (!g_cvEnable.BoolValue || !g_cvMultiRevive.BoolValue
+		|| !IsClientInGame(client) || GetClientTeam(client) != TEAM_SURVIVOR)
+	{
+		return false;
+	}
+
+	// 引擎的出生流程有时要晚好几帧（人多、掉帧、正在过场），等不到存活状态就一直等，不在一帧上放弃
+	if (!IsPlayerAlive(client))
+	{
+		if (++g_iReviveWaitTick[client] >= REVIVE_TP_WAIT_TICKS)
+		{
+			LogError("[TankDefib] 多人模式直接复活 %L 失败（%.1f 秒内没有回到存活状态），本次坦克奖励作废",
+				client, REVIVE_TP_TICK * g_iReviveWaitTick[client]);
+			return false;
+		}
+		return true;
+	}
+
+	g_iReviveAliveTick[client]++;
+
+	// 归队点只在复活后第一次确认存活时算一次：每帧重算会在人多时来回改目标，
+	// 也会让"引擎把人挪走"和自己跑动混在一起分不清
+	if (!g_bReviveDestValid[client])
+	{
+		float dest[3];
+		// 算不出归队点（场上没有其他存活生还者）就保持坦克死亡点
+		if (GetGroupRallyPoint(client, g_vReviveTankPos[client], dest))
+		{
+			g_vReviveDest[client] = dest;
+		}
+		g_bReviveDestValid[client] = true;
+	}
+
+	// 血量/倒地状态/主武器：引擎的出生流程可能紧接着再写一遍，所以复活后头几帧重写一次；
+	// 窗口只留两帧，之后不再动，免得把玩家受到的伤害/新吃的药一起刷掉
+	if (g_iReviveAliveTick[client] <= REVIVE_TP_STATUS_TICKS)
+	{
+		ApplyMultiReviveStatus(client);
+		EnsurePrimaryWeapon(client);
+	}
+
+	if (!g_bReviveAnnounced[client])
+	{
+		g_bReviveAnnounced[client] = true;
+		char name[MAX_NAME_LENGTH];
+		GetClientName(client, name, sizeof(name));
+		PrintToChatAll("\x03[复活] \x01坦克已被击杀：%s 被直接救回队伍（%d 血）", name, GetMultiReviveHealth());
+	}
+
+	if (!g_cvMultiTeleport.BoolValue)
+	{
+		// 不传送：写完状态就收手
+		return g_iReviveAliveTick[client] <= REVIVE_TP_STATUS_TICKS;
+	}
+
+	float current[3];
+	GetClientAbsOrigin(client, current);
+	float distToDest = GetVectorDistance(current, g_vReviveDest[client]);
+	bool needFix = false;
+
+	if (g_iReviveAliveTick[client] <= REVIVE_TP_HOLD_TICKS)
+	{
+		// 复活后的头几帧强制对齐：引擎自己的出生落点一般就发生在这个窗口里
+		needFix = true;
+	}
+	else if (distToDest > REVIVE_TP_NEAR_DIST)
+	{
+		// 人不在队伍旁：只有"这一帧位移大到不可能是走路"时才认定是被引擎挪走了并补传；
+		// 玩家自己跑开（或被打飞/被拖走）一律不拽回来，避免复活后被人反复拉回去
+		if (GetVectorDistance(current, g_vReviveLastPos[client]) > REVIVE_TP_JUMP_DIST)
+		{
+			if (g_iReviveFixCount[client] >= REVIVE_TP_MAX_FIXES)
+			{
+				LogError("[TankDefib] 多人模式直接复活 %L 后始终无法归队（已补传 %d 次），放弃继续传送",
+					client, g_iReviveFixCount[client]);
+				return false;
+			}
+
+			g_iReviveFixCount[client]++;
+			needFix = true;
+		}
+	}
+
+	if (needFix)
+	{
+		TeleportEntity(client, g_vReviveDest[client], NULL_VECTOR, NULL_VECTOR);
+		g_iReviveNearTicks[client] = 0;
+	}
+	else if (distToDest <= REVIVE_TP_NEAR_DIST)
+	{
+		g_iReviveNearTicks[client]++;
+	}
+	else
+	{
+		// 离队伍远但只是自己在走：不算"已归队"，继续观察到校正窗口结束，
+		// 这样引擎若在这个窗口里又把人挪走，还能补传回来
+		g_iReviveNearTicks[client] = 0;
+	}
+
+	// 记录本帧坐标：下一帧用"位移多大"区分玩家自己走开还是被引擎挪走
+	if (needFix)
+	{
+		g_vReviveLastPos[client] = g_vReviveDest[client];
+	}
+	else
+	{
+		g_vReviveLastPos[client] = current;
+	}
+
+	// 收手：已在队伍旁连续稳定若干帧
+	if (g_iReviveNearTicks[client] >= REVIVE_TP_SETTLE_TICKS)
+	{
+		return false;
+	}
+
+	// 校正窗口用完：之后玩家再跑开是他自己的事，不再干预
+	if (g_iReviveAliveTick[client] >= REVIVE_TP_FIX_TICKS)
+	{
+		return false;
+	}
 
 	return true;
 }
 
-public Action Timer_FinishMultiRevive(Handle timer, int userid)
+int GetMultiReviveHealth()
 {
-	int client = GetClientOfUserId(userid);
-	if (!IsValidSurvivor(client) || !IsPlayerAlive(client))
-	{
-		LogError("[TankDefib] 多人模式直接复活 %L 失败（复活后仍不是存活状态），本次坦克奖励作废", client);
-		return Plugin_Stop;
-	}
+	int health = g_cvMultiHealth.IntValue;
+	return health > 0 ? health : 1;
+}
 
-	// 传送归队
-	if (g_cvMultiTeleport.BoolValue)
-	{
-		TeleportEntity(client, g_vReviveDest[client], NULL_VECTOR, NULL_VECTOR);
-	}
-
+void ApplyMultiReviveStatus(int client)
+{
 	// 未倒地 / 未挂边
 	SetEntProp(client, Prop_Send, "m_isIncapacitated", 0, 1);
 	SetEntProp(client, Prop_Send, "m_isHangingFromLedge", 0, 1);
 
 	// 血量：先清虚血，再设实血（总血量 = 目标值）
 	L4D_SetTempHealth(client, 0.0);
+	SetEntityHealth(client, GetMultiReviveHealth());
+}
 
-	int health = g_cvMultiHealth.IntValue;
-	if (health < 1)
+// 清掉一次多人复活的全部校正状态与定时器
+void ClearMultiReviveState(int client)
+{
+	if (client < 1 || client > MaxClients)
 	{
-		health = 1;
+		return;
 	}
-	SetEntityHealth(client, health);
 
-	// 补武器（主武器槽为空时才补）
-	EnsurePrimaryWeapon(client);
+	if (g_hReviveTimer[client] != null)
+	{
+		KillTimer(g_hReviveTimer[client]);
+		g_hReviveTimer[client] = null;
+	}
 
-	char name[MAX_NAME_LENGTH];
-	GetClientName(client, name, sizeof(name));
-	PrintToChatAll("\x03[复活] \x01坦克已被击杀：%s 被直接救回队伍（%d 血）", name, health);
-
-	return Plugin_Stop;
+	g_iReviveWaitTick[client]	= 0;
+	g_iReviveAliveTick[client]	= 0;
+	g_iReviveNearTicks[client]	= 0;
+	g_iReviveFixCount[client]	= 0;
+	g_bReviveDestValid[client]	= false;
+	g_bReviveAnnounced[client]	= false;
 }
 
 // 主武器槽为空时补一把配置里的武器；被武器上限/拾取链拦住时退回 cheat "give"

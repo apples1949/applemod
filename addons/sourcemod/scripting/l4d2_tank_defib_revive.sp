@@ -28,6 +28,8 @@
  *     覆盖（出生流程晚于那一次传送），表现就是有时人还留在出生点、没归队。
  *   - 归队点从"离坦克死亡点最近的一名生还者"改为"队伍扎堆处"（身边生还者最多的那位），
  *     并在落点上做地面/站立空间检测，避免传送到墙里、半空或孤身一人的队友旁边。
+ *   - 只校正"引擎把人落在别处"：复活后玩家自己跑开/被拖走不会被反复拽回；校正窗口(约 2 秒)
+ *     结束时若人仍被落在远处、且一路没自己走动过，最后再补一次传送。
  * ========================================================================== */
 
 #pragma semicolon 1
@@ -70,9 +72,10 @@
 #define REVIVE_TP_STATUS_TICKS	2		// 复活后写血量/倒地状态/武器的帧数(引擎可能紧接着再写一遍)
 #define REVIVE_TP_HOLD_TICKS	5		// 复活后前几帧强制对齐，覆盖引擎自己的出生落点
 #define REVIVE_TP_NEAR_DIST		150.0	// 离归队点这么近就算已归队
-#define REVIVE_TP_SETTLE_TICKS	3		// 连续这么多帧都在归队点旁才收手
 #define REVIVE_TP_MAX_FIXES		5		// 复活后"被引擎挪走 -> 补传"的次数上限
-#define REVIVE_TP_JUMP_DIST		250.0	// 单帧位移超过这个值只可能是被外部传送，不是自己跑
+#define REVIVE_TP_TELEPORT_SPEED	900.0	// 速度超过这个值(u/s)只可能是被外部传送：跑动/狂奔/拖拽/击退都远低于它
+#define REVIVE_TP_WALK_STEP		10.0	// 单帧位移超过这个值算"这一帧在动"
+#define REVIVE_TP_WALK_TICKS	2		// 连续这么多帧都在动才算"玩家自己在走"，避免落地/互推/击退误判
 #define REVIVE_GROUP_RADIUS		400.0	// 判定生还者"扎堆"的水平半径
 #define REVIVE_GROUP_HEIGHT		200.0	// 判定生还者"扎堆"的垂直容差
 
@@ -137,14 +140,17 @@ bool g_bBWOutline[MAXPLAYERS + 1];
 // 1.8.1：直接复活后的归队传送校正（坦克死亡点 -> 复活后算一次归队点 -> 按帧校正）
 float g_vReviveDest[MAXPLAYERS + 1][3];		// 归队点（复活后第一次确认存活时算一次，之后固定）
 float g_vReviveTankPos[MAXPLAYERS + 1][3];	// 坦克死亡点（没有其他存活生还者时的落点，也是扎堆评分的参照）
-float g_vReviveLastPos[MAXPLAYERS + 1][3];	// 上一帧坐标（用来区分"玩家自己跑开"和"被引擎挪走"）
+float g_vReviveLastPos[MAXPLAYERS + 1][3];	// 上一帧坐标（用来区分"玩家自己走开"和"被引擎挪走"）
+float g_fReviveLastTick[MAXPLAYERS + 1];	// 上一帧的时刻（用速度而不是位移判断外部传送，抗掉帧）
 Handle g_hReviveTimer[MAXPLAYERS + 1];		// 归队校正循环
 int g_iReviveWaitTick[MAXPLAYERS + 1];		// 还没复活时的等待帧数
 int g_iReviveAliveTick[MAXPLAYERS + 1];		// 复活后的帧数
-int g_iReviveNearTicks[MAXPLAYERS + 1];		// 连续确认已在队伍旁的帧数
+int g_iReviveWalkTicks[MAXPLAYERS + 1];		// 连续"自己在动"的帧数
 int g_iReviveFixCount[MAXPLAYERS + 1];		// 复活后额外补传的次数
 bool g_bReviveDestValid[MAXPLAYERS + 1];	// 归队点是否已确定
 bool g_bReviveAnnounced[MAXPLAYERS + 1];	// 是否已经播报过复活
+bool g_bRevivePlayerWalked[MAXPLAYERS + 1];	// 复活后玩家自己持续走动过（就不再强行拉回队伍）
+bool g_bReviveFixLocked[MAXPLAYERS + 1];	// 补传次数用尽，只观察不再传送
 
 // 起身期间 Spitter 酸液豁免（除颤器复活 -> 完全站立）
 bool g_bSpitImmune[MAXPLAYERS + 1];			// 豁免生效中（伤害钩子只看这个）
@@ -490,8 +496,6 @@ public void Event_PlayerTeam(Event event, const char[] name, bool dontBroadcast)
 {
 	int userid = GetClientOfUserId(event.GetInt("userid"));
 	ClearSpitImmunity(userid);
-	// 换队不需要单独清归队校正：校正循环每帧都会核对队伍，离开生还者队会自行收手，
-	// 这样也避免无关的 player_team 事件把正在进行的复活打断
 	ResetBWOutline(userid);
 }
 
@@ -539,7 +543,12 @@ public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast
 		ResetBWOutline(victim);
 		ClearHealingState(victim);
 		ClearSpitImmunity(victim);
-		ClearMultiReviveState(victim);
+		// 复活序列里若因为"先死后生"的引擎实现又冒出一次 player_death（此时人其实已经复活），
+		// 不要把它正在进行中的归队校正清掉
+		if (!IsPlayerAlive(victim))
+		{
+			ClearMultiReviveState(victim);
+		}
 		return;
 	}
 
@@ -1224,6 +1233,7 @@ bool TickMultiRevive(int client)
 		return g_iReviveAliveTick[client] <= REVIVE_TP_STATUS_TICKS;
 	}
 
+	float now = GetGameTime();
 	float current[3];
 	GetClientAbsOrigin(client, current);
 	float distToDest = GetVectorDistance(current, g_vReviveDest[client]);
@@ -1234,57 +1244,88 @@ bool TickMultiRevive(int client)
 		// 复活后的头几帧强制对齐：引擎自己的出生落点一般就发生在这个窗口里
 		needFix = true;
 	}
-	else if (distToDest > REVIVE_TP_NEAR_DIST)
+	else
 	{
-		// 人不在队伍旁：只有"这一帧位移大到不可能是走路"时才认定是被引擎挪走了并补传；
-		// 玩家自己跑开（或被打飞/被拖走）一律不拽回来，避免复活后被人反复拉回去
-		if (GetVectorDistance(current, g_vReviveLastPos[client]) > REVIVE_TP_JUMP_DIST)
+		// 保持被动观察：不再无条件重传（否则复活后想自己走的玩家会被反复拽回），
+		// 只在"人确实被挪出队伍"且"这一帧快到不可能是自己移动"时才补传。
+		float step = GetVectorDistance(current, g_vReviveLastPos[client]);
+		float dt = now - g_fReviveLastTick[client];
+		// 夹住单帧时长：既避免同帧/异常值把速度算错，也不让掉帧把速度稀释掉
+		if (dt < 0.05)
 		{
-			if (g_iReviveFixCount[client] >= REVIVE_TP_MAX_FIXES)
+			dt = 0.05;
+		}
+		else if (dt > 0.20)
+		{
+			dt = 0.20;
+		}
+		float speed = step / dt;
+
+		if (distToDest > REVIVE_TP_NEAR_DIST)
+		{
+			// "玩家自己在动"：只在"已经离队伍远"之后统计，语义是"自己走开了"；
+			// 连续几帧都有位移才算，单帧的落地/互推/击退不算
+			if (step > REVIVE_TP_WALK_STEP && speed <= REVIVE_TP_TELEPORT_SPEED)
 			{
-				LogError("[TankDefib] 多人模式直接复活 %L 后始终无法归队（已补传 %d 次），放弃继续传送",
-					client, g_iReviveFixCount[client]);
-				return false;
+				if (++g_iReviveWalkTicks[client] >= REVIVE_TP_WALK_TICKS)
+				{
+					g_bRevivePlayerWalked[client] = true;
+				}
+			}
+			else
+			{
+				g_iReviveWalkTicks[client] = 0;
 			}
 
-			g_iReviveFixCount[client]++;
-			needFix = true;
+			// 速度超过人能被拖拽/击退的速度上限：这是被引擎（或别的插件）传送走了，把人补回来
+			if (!g_bReviveFixLocked[client] && speed > REVIVE_TP_TELEPORT_SPEED)
+			{
+				if (g_iReviveFixCount[client] >= REVIVE_TP_MAX_FIXES)
+				{
+					// 补传次数用尽：只记一次日志，然后停止补传但继续观察（不要提前结束窗口）
+					g_bReviveFixLocked[client] = true;
+					LogError("[TankDefib] 多人模式直接复活 %L 后始终无法归队（已补传 %d 次），不再继续补传",
+						client, g_iReviveFixCount[client]);
+				}
+				else
+				{
+					g_iReviveFixCount[client]++;
+					needFix = true;
+				}
+			}
 		}
+	}
+
+	// 校正窗口末尾的最后确认：人还在远处、这一路也没自己走过（说明一直被落在别处），
+	// 按"现在"的队伍位置再放一次。只做一次，不会来回拉。
+	bool finalConfirm = (g_iReviveAliveTick[client] >= REVIVE_TP_FIX_TICKS
+		&& !needFix && !g_bReviveFixLocked[client]
+		&& distToDest > REVIVE_TP_NEAR_DIST && !g_bRevivePlayerWalked[client]);
+
+	if (finalConfirm)
+	{
+		float dest[3];
+		if (GetGroupRallyPoint(client, g_vReviveTankPos[client], dest))
+		{
+			g_vReviveDest[client] = dest;
+		}
+
+		needFix = true;
+		LogMessage("[TankDefib] 多人模式直接复活 %L 后仍离队伍 %.0f 单位，已在校正窗口末尾再传送一次",
+			client, distToDest);
 	}
 
 	if (needFix)
 	{
 		TeleportEntity(client, g_vReviveDest[client], NULL_VECTOR, NULL_VECTOR);
-		g_iReviveNearTicks[client] = 0;
-	}
-	else if (distToDest <= REVIVE_TP_NEAR_DIST)
-	{
-		g_iReviveNearTicks[client]++;
-	}
-	else
-	{
-		// 离队伍远但只是自己在走：不算"已归队"，继续观察到校正窗口结束，
-		// 这样引擎若在这个窗口里又把人挪走，还能补传回来
-		g_iReviveNearTicks[client] = 0;
-	}
-
-	// 记录本帧坐标：下一帧用"位移多大"区分玩家自己走开还是被引擎挪走
-	if (needFix)
-	{
 		g_vReviveLastPos[client] = g_vReviveDest[client];
 	}
 	else
 	{
 		g_vReviveLastPos[client] = current;
 	}
+	g_fReviveLastTick[client] = now;
 
-	// 收手：已在队伍旁连续稳定若干帧
-	if (g_iReviveNearTicks[client] >= REVIVE_TP_SETTLE_TICKS)
-	{
-		return false;
-	}
-
-	// 校正窗口用完：之后玩家再跑开是他自己的事，不再干预
 	if (g_iReviveAliveTick[client] >= REVIVE_TP_FIX_TICKS)
 	{
 		return false;
@@ -1324,12 +1365,15 @@ void ClearMultiReviveState(int client)
 		g_hReviveTimer[client] = null;
 	}
 
-	g_iReviveWaitTick[client]	= 0;
-	g_iReviveAliveTick[client]	= 0;
-	g_iReviveNearTicks[client]	= 0;
-	g_iReviveFixCount[client]	= 0;
-	g_bReviveDestValid[client]	= false;
-	g_bReviveAnnounced[client]	= false;
+	g_iReviveWaitTick[client]		= 0;
+	g_iReviveAliveTick[client]		= 0;
+	g_iReviveWalkTicks[client]		= 0;
+	g_iReviveFixCount[client]		= 0;
+	g_fReviveLastTick[client]		= 0.0;
+	g_bReviveDestValid[client]		= false;
+	g_bReviveAnnounced[client]		= false;
+	g_bRevivePlayerWalked[client]	= false;
+	g_bReviveFixLocked[client]		= false;
 }
 
 // 主武器槽为空时补一把配置里的武器；被武器上限/拾取链拦住时退回 cheat "give"

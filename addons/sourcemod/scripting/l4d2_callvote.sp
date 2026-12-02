@@ -1,7 +1,21 @@
 /*
- *	v1.0.0
+ *	v2.1.0 (apples1949)
  *
- *	1:初始版本发布.
+ *	1:修复"服务器投票插件当前不可用"的误判(内置换图/踢人/全体语音全部被拦掉).
+ *	   - v2.0.0 的后端探测同时要求 LibraryExists("votes_applemod") 和 votesmap 命令,
+ *	     这两个都只有新版 votes_applemod 才有; 服务器上跑旧版(只有 votesmapsmenu /
+ *	     votesmaps2menu / voteskick / votesalltalk*, 也没有 RegPluginLibrary)时两个探测
+ *	     都失败, 于是所有内置投票都被当成"后端不可用"直接吃掉.
+ *	     现在改成"库名或任一投票命令存在即算就绪", 旧版后端也能正常接管.
+ *	   - 旧版 votes_applemod 的 votesmapsmenu / votesmaps2menu 不接受参数, 所以没有
+ *	     votesmap 命令时不再硬直发, 退回打开它自己的地图菜单让玩家选; 有 votesmap 才直发.
+ *	   - 缺少后端 / 后端版本过旧时在 sourcemod/logs 里各报一次, 写清缺哪个命令, 便于定位.
+ *	2:依赖加载顺序: votes_applemod(后端)必须先于 l4d2_callvote 加载,
+ *	   cfg/cfgogl/<模式>/shared_plugins*.cfg 里的加载行已调到它前面.
+ *	3:内置换图带上来的引擎任务代号(L4D2C5 / #L4D360UI_CampaignName_C5)在 votes_applemod
+ *	   的 votesmap 里做归一化, 这里只负责原样转发.
+ *	4:保留 v2.0.0 的接管规则: 全体语音/踢人/换图转交; 重置地图/返回大厅强制阻止;
+ *	   难度投票拦截; 防递归 + 防刷.
  *
  *	v2.0.0 (apples1949)
  *
@@ -25,8 +39,8 @@
  */
 #pragma semicolon 1				//添加结束符.
 #pragma newdecls required		//强制新语法.
-#include <sourcemod>			//加载函数库.
-#define PLUGIN_VERSION		"2.0.0"	//定义插件版本.
+#include <sourcemod>				//加载函数库.
+#define PLUGIN_VERSION		"2.1.0"	//定义插件版本.
 
 //同一玩家在这段时间内重复 callvote 只处理第一次(防刷/连点).
 #define CALLVOTE_SPAM_WINDOW	2.0
@@ -38,11 +52,15 @@ ConVar g_hChangeAlltalk, g_hChangeChapter, g_hChangeDifficulty, g_hChangeMission
 float  g_fLastCallvote[MAXPLAYERS + 1];		//上次处理 callvote 的时刻, 0=没有
 bool   g_bForwarding[MAXPLAYERS + 1];		//正在把投票转交 votes_applemod, 期间不再接管(防递归)
 
+//诊断日志只在 sourcemod/logs 里各报一次, 免得玩家一投票就刷屏.
+bool   g_bLoggedMissingBackend;				//没找到投票后端
+bool   g_bLoggedNoVotesMap;					//后端在, 但没有 votesmap 直发命令(版本过旧)
+
 //定义插件信息.
 public Plugin myinfo =  
 {
 	name = "l4d2_callvote",
-	author = "豆瓣酱な",
+	author = "apples1949",
 	description = "接管游戏自带的投票功能,转交 votes_applemod 处理.",
 	version = PLUGIN_VERSION,
 	url = "N/A"
@@ -151,14 +169,35 @@ Action Listener_CallVote(int client, const char[] command, int args)
 		if (g_iChangeAlltalk == 0)
 			return BlockAsDisabled(client, "全体语音");
 
-		if (!IsVoteBackendReady(client))
+		if (!RequireVoteBackend(client))
 			return Plugin_Handled;
 
 		ConVar hAlltalk = FindConVar("sv_alltalk");
 		bool bAlltalkOn = (hAlltalk != null && hAlltalk.BoolValue);
 
-		ForwardVote(client, bAlltalkOn ? "votesalltalk2" : "votesalltalk");
-		PrintTag(client, " 已转交服务器投票插件: \x04%s全体语音\x05 投票.", bAlltalkOn ? "关闭" : "开启");
+		//老版 votes_applemod 也有这两个命令, 所以只按命令是否存在做保护.
+		if (bAlltalkOn)
+		{
+			if (!HasVoteCommand("votesalltalk2"))
+			{
+				PrintTag(client, " 服务器投票插件没有提供\x04关闭全体语音\x05的投票, 请用指令 \x04!votes\x05 查看.");
+				return Plugin_Handled;
+			}
+
+			ForwardVote(client, "votesalltalk2");
+			PrintTag(client, " 已转交服务器投票插件: \x04关闭全体语音\x05 投票.");
+		}
+		else
+		{
+			if (!HasVoteCommand("votesalltalk"))
+			{
+				PrintTag(client, " 服务器投票插件没有提供\x04开启全体语音\x05的投票, 请用指令 \x04!votes\x05 查看.");
+				return Plugin_Handled;
+			}
+
+			ForwardVote(client, "votesalltalk");
+			PrintTag(client, " 已转交服务器投票插件: \x04开启全体语音\x05 投票.");
+		}
 		return Plugin_Handled;
 	}
 
@@ -169,15 +208,21 @@ Action Listener_CallVote(int client, const char[] command, int args)
 		if (g_iChangePlayerKick == 0)
 			return BlockAsDisabled(client, "踢出玩家");
 
-		if (!IsVoteBackendReady(client))
+		if (!RequireVoteBackend(client))
 			return Plugin_Handled;
+
+		if (!HasVoteCommand("voteskick"))
+		{
+			PrintTag(client, " 服务器投票插件没有提供\x04踢出玩家\x05的投票, 请用指令 \x04!votes\x05 查看.");
+			return Plugin_Handled;
+		}
 
 		ForwardVote(client, "voteskick");
 		PrintTag(client, " 已转交服务器投票插件: 请在菜单里选择要\x04踢出\x05的玩家.");
 		return Plugin_Handled;
 	}
 
-	//二.地图: changemission(换战役) / changechapter(换章节) -> 直接发起对应地图的投票.
+	//二.地图: changemission(换战役) / changechapter(换章节) -> 发起对应地图的投票.
 	bool bIsMission = StrEqual(Msg, "changemission", false);
 	bool bIsChapter = StrEqual(Msg, "changechapter", false);
 	if (bIsMission || bIsChapter)
@@ -188,7 +233,7 @@ Action Listener_CallVote(int client, const char[] command, int args)
 		if (bIsChapter && g_iChangeChapter == 0)
 			return BlockAsDisabled(client, "更换章节");
 
-		if (!IsVoteBackendReady(client))
+		if (!RequireVoteBackend(client))
 			return Plugin_Handled;
 
 		char sArg[64];
@@ -202,19 +247,30 @@ Action Listener_CallVote(int client, const char[] command, int args)
 		//(哪张战役的第三章要按当前地图推), 直接退化成开菜单让玩家选, 免得落到别的战役.
 		bool bNumericArg = IsNumericString(sArg);
 
-		if (sArg[0] != '\0' && !(bIsChapter && bNumericArg))
+		//新版 votes_applemod 有 votesmap: 把内置投票带上来的参数(章节地图名 / L4D2C5 /
+		//#L4D360UI_CampaignName_C5 / 关键字)原样交给它解析+校验, 玩家不用再点一次菜单.
+		if (HasVoteCommand("votesmap") && sArg[0] != '\0' && !(bIsChapter && bNumericArg))
 		{
-			//参数可能是章节地图名(c2m3_coaster) / 战役序号(C5) / 关键字(hotel),
-			//由 votes_applemod 的 votesmap 负责解析+校验, 这里只做转发.
 			ForwardVote(client, "votesmap \"%s\"", sArg);
 			PrintTag(client, " 已转交服务器投票插件: 更换地图 \x04%s\x05.", sArg);
+			return Plugin_Handled;
 		}
-		else
+
+		//走不到直发时退回地图菜单. 注意: 老版 votes_applemod 的 votesmapsmenu /
+		//votesmaps2menu 都不接受参数, 所以这里只开菜单, 绝不带参数, 也不再把整类投票判成"不可用".
+		if (sArg[0] != '\0' && !HasVoteCommand("votesmap"))
+			LogNoDirectMapVoteOnce();
+
+		if (!OpenMapVoteMenu(client))
 		{
-			//内置投票没带地图名: 退回打开插件的地图菜单, 别把玩家堵死.
-			ForwardVote(client, "votesmapsmenu");
-			PrintTag(client, " 已转交服务器投票插件: 请在弹出的\x04地图菜单\x05里选择.");
+			PrintTag(client, " 服务器投票插件没有可用的\x04地图菜单\x05, 请用指令 \x04!votes\x05 查看可发起的投票.");
+			return Plugin_Handled;
 		}
+
+		if (HasVoteCommand("votesmap"))
+			PrintTag(client, " 请在弹出的\x04地图菜单\x05里选择要更换的地图.");
+		else
+			PrintTag(client, " 当前 votes_applemod 没有直发地图投票的命令(版本较旧), 请在弹出的\x04地图菜单\x05里选择.");
 		return Plugin_Handled;
 	}
 
@@ -255,17 +311,87 @@ Action BlockAsDisabled(int client, const char[] sName)
 	return Plugin_Handled;
 }
 
-//转交前确认服务器投票插件与 builtinvotes 都在, 否则退回"已禁用"提示.
-bool IsVoteBackendReady(int client)
+//这个命令是否已注册. votes_applemod 的命令都是用 RegConsoleCmd 注册的, 这里用来做能力探测,
+//不再依赖"必须是某个特定版本"的库名.
+bool HasVoteCommand(const char[] sCmd)
 {
-	if (LibraryExists("votes_applemod")
-		&& GetCommandFlags("votesmap") != INVALID_FCVAR_FLAGS
-		&& GetFeatureStatus(FeatureType_Native, "CreateBuiltinVote") == FeatureStatus_Available)
+	if (sCmd[0] == '\0')
+		return false;
+
+	return GetCommandFlags(sCmd) != INVALID_FCVAR_FLAGS;
+}
+
+//投票后端在不在. 新版 votes_applemod 会 RegPluginLibrary("votes_applemod"), 旧版没有注册库名,
+//所以命令存在也算就绪 —— 否则旧版后端会被误判成"不可用", 内置投票被全部拦掉.
+bool IsVoteBackendLoaded()
+{
+	return LibraryExists("votes_applemod")
+		|| HasVoteCommand("votesmap")
+		|| HasVoteCommand("votesmapsmenu")
+		|| HasVoteCommand("votesmaps2menu")
+		|| HasVoteCommand("voteskick");
+}
+
+//转交前确认后端在, 不在就退回"已禁用"提示(并把原因写进日志, 只写一次).
+bool RequireVoteBackend(int client)
+{
+	if (IsVoteBackendLoaded())
+		return true;
+
+	LogMissingBackendOnce();
+	PrintTag(client, " 服务器投票插件当前不可用(votes_applemod 未加载), 游戏自带的投票\x04已禁用\x05, 请稍后再试或联系管理员.");
+	return false;
+}
+
+//后端完全不在时记录一次日志. 管理员的排查顺序:
+//1) sm plugins list 里有没有 votes_applemod.smx, 有没有报加载失败(native/扩展缺失);
+//2) sm exts list 里 builtinvotes 是否 loaded;
+//3) 加载顺序: votes_applemod 必须先于 l4d2_callvote.
+void LogMissingBackendOnce()
+{
+	if (g_bLoggedMissingBackend)
+		return;
+
+	g_bLoggedMissingBackend = true;
+	LogError("[l4d2_callvote] 找不到投票后端, 游戏自带投票会退回“已禁用”提示. "
+		... "LibraryExists(\"votes_applemod\")=%d, votesmap=%d, votesmapsmenu=%d, votesmaps2menu=%d, voteskick=%d, builtinvotes(CreateBuiltinVote)=%d. "
+		... "请确认 votes_applemod.smx 已加载(依赖 builtinvotes 扩展), 并且加载顺序在 l4d2_callvote 之前.",
+		LibraryExists("votes_applemod") ? 1 : 0,
+		HasVoteCommand("votesmap") ? 1 : 0,
+		HasVoteCommand("votesmapsmenu") ? 1 : 0,
+		HasVoteCommand("votesmaps2menu") ? 1 : 0,
+		HasVoteCommand("voteskick") ? 1 : 0,
+		(GetFeatureStatus(FeatureType_Native, "CreateBuiltinVote") == FeatureStatus_Available) ? 1 : 0);
+}
+
+//后端在但没有 votesmap(旧版 votes_applemod): 内置换图只能退回菜单, 记录一次原因.
+void LogNoDirectMapVoteOnce()
+{
+	if (g_bLoggedNoVotesMap)
+		return;
+
+	g_bLoggedNoVotesMap = true;
+	LogError("[l4d2_callvote] 已加载的 votes_applemod 没有 votesmap 命令(版本过旧), "
+		... "内置“更换地图”投票只能退回地图菜单让玩家手选. 建议把 votes_applemod 更新到 v1.2.0+ "
+		... "(带 votesmap / RegPluginLibrary)后重启服务器.");
+}
+
+//打开投票后端的地图菜单. 新旧版 votes_applemod 都只有 votesmapsmenu(官图) / votesmaps2menu(三方图),
+//且这两个命令都不接受参数, 所以这里永远不带参数调用.
+bool OpenMapVoteMenu(int client)
+{
+	if (HasVoteCommand("votesmapsmenu"))
 	{
+		ForwardVote(client, "votesmapsmenu");
 		return true;
 	}
 
-	PrintTag(client, " 服务器投票插件当前不可用, 游戏自带的投票\x04已禁用\x05, 请稍后再试或联系管理员.");
+	if (HasVoteCommand("votesmaps2menu"))
+	{
+		ForwardVote(client, "votesmaps2menu");
+		return true;
+	}
+
 	return false;
 }
 

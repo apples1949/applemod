@@ -165,7 +165,7 @@ public Plugin myinfo =
 	name		= "Votes AppleMod",
 	author		= "apples1949",
 	description = "Votes Commands (builtinvotes)",
-	version		= "1.2.0",
+	version		= "1.2.1",	//1.2.1: votesmap 兼容引擎 mission 代号 L4D2C5 / #L4D360UI_CampaignName_C5
 	url			= "https://github.com/apples1949/l4dplugins"
 };
 
@@ -1784,14 +1784,39 @@ bool ResolveMapArgument(const char[] sRaw, char[] sOutMap, int iMapLen, char[] s
 		return true;
 	}
 
-	//2)剥掉内置投票的本地化前缀: #L4D360UI_CampaignName_C5 -> C5
+	//2)剥掉内置投票的本地化前缀和分隔符, 并归一化引擎任务代号:
+	//   #L4D360UI_CampaignName_C5 -> C5 ; L4D2C5(引擎 ChangeMission 传的 mission 代号) -> 5
 	char sTail[MAX_NAME_LENGTH];
 	strcopy(sTail, sizeof(sTail), sArg);
 	int iPos = StrContains(sTail, "CampaignName", false);
 	if (iPos >= 0)
 	{
+		//CampaignName 这一段的长度是 12, 后面可能还跟着 '_' / '#' / '-' 等分隔符
 		char sRest[MAX_NAME_LENGTH];
 		strcopy(sRest, sizeof(sRest), sTail[iPos + 12]);
+		strcopy(sTail, sizeof(sTail), sRest);
+	}
+
+	//去掉 token 前面的分隔符: "_C5" -> "C5", "#5" -> "5"
+	int iSkip = 0;
+	while (sTail[iSkip] == '_' || sTail[iSkip] == '#' || sTail[iSkip] == '-' || sTail[iSkip] == ' ' || sTail[iSkip] == '\t')
+	{
+		iSkip++;
+	}
+	if (iSkip > 0)
+	{
+		char sRest[MAX_NAME_LENGTH];
+		strcopy(sRest, sizeof(sRest), sTail[iSkip]);
+		strcopy(sTail, sizeof(sTail), sRest);
+	}
+
+	TrimString(sTail);
+
+	//内置 ChangeMission 投票带上来的是引擎 mission 代号 L4D2C5(大小写不定), 去掉前缀当战役序号用
+	if (StrContains(sTail, "L4D2C", false) == 0)
+	{
+		char sRest[MAX_NAME_LENGTH];
+		strcopy(sRest, sizeof(sRest), sTail[5]);
 		strcopy(sTail, sizeof(sTail), sRest);
 		TrimString(sTail);
 	}

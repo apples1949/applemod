@@ -31,6 +31,15 @@
 ========================================================================================
 	Change Log:
 
+12v12 (2026-12-05) 修改 (需求: 指定地图整张图完全不限制跑图):
+	- 新增 l4d_anti_rush_skip_maps: 逗号分隔的地图名单, 命中的地图从进图到换图完全不判定
+	  跑图、不限速、不传送、不发任何跑图/传送提示(其余插件功能不受影响).
+	- 名单支持完整地图名(c1m4_atrium)或只写前缀(c1m4, 只按 "_" 边界匹配, 不会误配 c1m40).
+	  默认名单: c1m4,c2m5,c4m4,c6m3,c7m3,c8m3,c11m5,c14m2.
+	- 名单在 OnMapStart / round_start / cvar 变更时重算(g_bSkipMap), 不在每秒的 TimerTest 里解析字符串.
+	- 命中名单时走与 l4d_anti_rush_allow=0 完全相同的禁用路径(撤限速、删 timer、解事件钩子),
+	  所以整张图不会有任何限制残留.
+
 12v12 1.23.4 修改 (需求: c1m2 开启无限尸潮事件时, 暂时取消跑图限制; 没有无限尸潮时正常限制):
 	- 新增「无限尸潮期间暂停跑图判定」: TimerTest 里多一个暂停条件 HordePauseActive().
 	  尸潮期间: 已有限速全部解除(ResetSlowdown), 不挂 PreThinkPost, 不再计算 lead/behind,
@@ -264,6 +273,7 @@ float g_iBenchTicks;
 #define HORDE_FREE_COUNTDOWN	10		// 尸潮计时器剩余秒数阈值(<= 该值视为尸潮进行中)
 #define HORDE_FREE_HOLD			3.0		// 判据短暂为假时仍继续暂停的宽限(秒), 防止每波之间的空档把限速闪回来
 #define HORDE_MAPS_LEN			256		// l4d_anti_rush_horde_maps 缓存长度
+#define SKIP_MAPS_LEN			256		// l4d_anti_rush_skip_maps 缓存长度
 
 ConVar g_hCvarAllow, g_hCvarMPGameMode, g_hCvarModes, g_hCvarModesOff, g_hCvarModesTog, g_hCvarFinale, g_hCvarFlags, g_hCvarIgnore, g_hCvarPlayers, g_hCvarRangeLast, g_hCvarRangeLead, g_hCvarSlow, g_hCvarTank, g_hCvarType, g_hCvarWarnLast, g_hCvarWarnLead, g_hCvarWarnTime, g_hCvarLimpSpeed;
 ConVar g_hCvarHint, g_hCvarSound, g_hCvarNotifyTime, g_hCvarTeamNotify, g_hCvarTeamNotifyTime;
@@ -273,6 +283,8 @@ ConVar g_hCvarBotTeleport, g_hCvarBotRange, g_hCvarBotInterval, g_hCvarBotCooldo
 ConVar g_hCvarRetreatFree;
 // 12v12 1.23.4 新增: 无限尸潮期间暂停跑图判定.
 ConVar g_hCvarHordeFree, g_hCvarHordeMaps;
+// 12v12 (2026-12-05) 新增: 整张图完全不限制跑图的地图名单.
+ConVar g_hCvarSkipMaps;
 float g_fCvarRangeLast, g_fCvarRangeLead, g_fCvarSlow, g_fCvarWarnLast, g_fCvarWarnLead, g_fCvarWarnTime;
 float g_fCvarNotifyTime, g_fCvarTeamNotifyTime;
 int g_iCvarFinale, g_iCvarFlags, g_iCvarIgnore, g_iCvarPlayers, g_iCvarTank, g_iCvarType;
@@ -287,6 +299,9 @@ int g_iCvarRetreatFree;					// 1=被限速期间回退就撤限速(默认), 0=�
 int g_iCvarHordeFree;					// 1=无限尸潮期间暂时取消跑图限制(默认), 0=旧行为(照常判定)
 char g_sHordeMaps[HORDE_MAPS_LEN];		// l4d_anti_rush_horde_maps 的原值(仅用于日志/诊断)
 bool g_bHordeMap;						// 当前地图在 horde_maps 白名单里(空名单 = 全部地图都算)
+// 12v12 (2026-12-05): 整张图完全不限制跑图的名单与当前地图命中状态.
+char g_sSkipMaps[SKIP_MAPS_LEN];		// l4d_anti_rush_skip_maps 的原值
+bool g_bSkipMap;						// 当前地图在 skip_maps 名单里(整张图停用跑图判定/限速/传送)
 bool g_bNtvHorde;						// L4D2Direct_GetMobSpawnTimer / CTimer_* 是否都可用(OnAllPluginsLoaded 复核)
 float g_fHordeHoldUntil;				// 尸潮判据的宽限截止时刻: 判据刚变假之后的 HORDE_FREE_HOLD 秒内仍算暂停
 bool g_bNtvCheckpoint, g_bNtvWarp;
@@ -384,6 +399,11 @@ public void OnPluginStart()
 	g_hCvarWarnLead =	CreateConVar("l4d_anti_rush_warn_lead",		"0.0",							"跑图预提示距离: 领先超过该值但未达 range_lead 时先发聊天提示. 0.0=关闭(默认); 若 range_lead 用默认 1500, 预提示区间不存在, 无提示.", CVAR_FLAGS);
 	g_hCvarWarnTime =	CreateConVar("l4d_anti_rush_warn_time",		"10.0",							"聊天提示的最小间隔(秒). 0.0=完全不发提示(同时关闭新增的屏幕/音效/全队提示). 默认 10.0. 注意: 不影响限速/传送是否生效, 检测到即处罚.", CVAR_FLAGS);
 
+	// 12v12 (2026-12-05): 整张图完全不限制跑图的地图名单. 支持完整地图名或前缀(c1m4).
+	g_hCvarSkipMaps = CreateConVar("l4d_anti_rush_skip_maps", "c1m4,c2m5,c4m4,c6m3,c7m3,c8m3,c11m5,c14m2",
+		"整张地图完全不限制跑图的地图名单(逗号分隔, 支持只写前缀如 c1m4): 命中的地图从进图到换图不判定跑图/不限速/不传送/不发跑图提示. 空=不跳过任何地图.",
+		CVAR_FLAGS);
+
 	// 12v12 新增: 拦截时的其他提示输出(不替换原聊天提示).
 	g_hCvarHint =		CreateConVar("l4d_anti_rush_hint",			"1",							"拦截时是否显示屏幕中央提示文本(含领先米数/需后退米数/已持续秒数). 0=关闭, 1=开启. 默认 1.", CVAR_FLAGS);
 	g_hCvarSound =		CreateConVar("l4d_anti_rush_sound",			"1",							"拦截时是否播放提示音效(ui/beep_error01.wav). 0=关闭, 1=开启. 默认 1.", CVAR_FLAGS);
@@ -435,6 +455,9 @@ public void OnPluginStart()
 	g_hCvarHordeFree.AddChangeHook(ConVarChanged_Cvars);
 	g_hCvarHordeMaps.AddChangeHook(ConVarChanged_HordeMaps);
 
+	// 12v12 (2026-12-05): 跳过地图名单变更后立刻重算并切换禁用状态.
+	g_hCvarSkipMaps.AddChangeHook(ConVarChanged_SkipMaps);
+
 	g_hElevators = new ArrayList();
 
 	// 12v12: 黄血(瘸腿)移动速度, 引擎 cvar, 运行时读取, 避免 cfg 改了 survivor_limp_walk_speed 后限速值不同步.
@@ -470,6 +493,14 @@ void ConVarChanged_HordeMaps(Handle convar, const char[] oldValue, const char[] 
 {
 	g_hCvarHordeMaps.GetString(g_sHordeMaps, sizeof(g_sHordeMaps));
 	UpdateHordeMap();
+}
+
+// 12v12 (2026-12-05): 跳过地图名单变更后立刻重算并切换启用状态.
+void ConVarChanged_SkipMaps(Handle convar, const char[] oldValue, const char[] newValue)
+{
+	g_hCvarSkipMaps.GetString(g_sSkipMaps, sizeof(g_sSkipMaps));
+	UpdateSkipMap();
+	IsAllowed();
 }
 
 void GetCvars()
@@ -516,6 +547,10 @@ void GetCvars()
 	g_hCvarHordeMaps.GetString(g_sHordeMaps, sizeof(g_sHordeMaps));
 	UpdateHordeMap();
 
+	// 12v12 (2026-12-05): 整张图完全不限制跑图的名单.
+	g_hCvarSkipMaps.GetString(g_sSkipMaps, sizeof(g_sSkipMaps));
+	UpdateSkipMap();
+
 	// 12v12: 限速上限 = 黄血(瘸腿)速度 survivor_limp_walk_speed (引擎默认 85), 运行时同步, 防止 cfg 改过该值后不同步.
 	if (g_hCvarLimpSpeed == null)
 		g_hCvarLimpSpeed = FindConVar("survivor_limp_walk_speed");
@@ -543,6 +578,10 @@ void IsAllowed()
 	bCvarAllow = g_hCvarAllow.BoolValue;
 	bool bAllowMode = IsAllowedGameMode();
 	GetCvars();
+
+	// 12v12 (2026-12-05): 命中断图名单时, 与 l4d_anti_rush_allow=0 走同一条禁用路径.
+	if (g_bSkipMap)
+		bCvarAllow = false;
 
 	if (g_bCvarAllow == false && bCvarAllow == true && bAllowMode == true)
 	{
@@ -667,6 +706,7 @@ public void OnAllPluginsLoaded()
 
 	// native 复核完之后再算一次名单(GetCvars() 早于这里执行, 那时 g_bNtvHorde 还是 false).
 	UpdateHordeMap();
+	UpdateSkipMap();
 }
 
 // native 是否真的绑定: include 里 MarkNativeAsOptional 的符号必须这样在运行期复核, 不能指望编译期.
@@ -766,6 +806,40 @@ void UpdateHordeMap()
 			|| (iLen < iMapLen && strncmp(aMaps[i], g_sMap, iLen, false) == 0 && g_sMap[iLen] == '_'))
 		{
 			g_bHordeMap = true;
+			return;
+		}
+	}
+}
+
+// 12v12 (2026-12-05): 按当前地图重算 g_bSkipMap(整张图完全不限制跑图的名单).
+// 名单为空 = 不跳过任何地图. 匹配规则与 UpdateHordeMap 一致: 完整地图名, 或前缀 + "_" 边界.
+void UpdateSkipMap()
+{
+	g_bSkipMap = false;
+
+	char sList[SKIP_MAPS_LEN];
+	strcopy(sList, sizeof(sList), g_sSkipMaps);
+	TrimString(sList);
+
+	if (sList[0] == '\0' || g_sMap[0] == '\0')
+		return;
+
+	char aMaps[16][64];
+	int iCount = ExplodeString(sList, ",", aMaps, sizeof(aMaps), sizeof(aMaps[]));
+
+	for (int i = 0; i < iCount; i++)
+	{
+		TrimString(aMaps[i]);
+		if (aMaps[i][0] == '\0')
+			continue;
+
+		int iLen = strlen(aMaps[i]);
+		int iMapLen = strlen(g_sMap);
+
+		if (strcmp(aMaps[i], g_sMap, false) == 0
+			|| (iLen < iMapLen && strncmp(aMaps[i], g_sMap, iLen, false) == 0 && g_sMap[iLen] == '_'))
+		{
+			g_bSkipMap = true;
 			return;
 		}
 	}
@@ -918,6 +992,8 @@ void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 	GetCurrentMap(g_sMap, sizeof(g_sMap));
 	// 12v12 1.23.4: 回合开始时再算一次(OnMapStart 之后 cfg 可能又改过 l4d_anti_rush_horde_maps).
 	UpdateHordeMap();
+	// 12v12 (2026-12-05): 回合开始时再算一次跳过名单(换图后 cfg 可能又改过 l4d_anti_rush_skip_maps).
+	UpdateSkipMap();
 
 	// Finales allowed, or not finale
 	if (g_iCvarFinale || (g_iCvarFinale == 0 && L4D_IsMissionFinalMap() == false))
@@ -980,6 +1056,8 @@ public void OnMapStart()
 
 	// 12v12 1.23.4: 换图后立刻按新地图重算「无限尸潮白名单」, 免得沿用上一张图的 g_bHordeMap.
 	UpdateHordeMap();
+	// 12v12 (2026-12-05): 换图后重算「整张图不限制跑图」名单.
+	UpdateSkipMap();
 
 	// 12v12: 拦截提示音需要换图后重新预缓存, 否则 EmitSoundToClient 无声.
 	PrecacheSound(SOUND_INTERCEPT, true);
@@ -1108,6 +1186,15 @@ bool CanPunishSurvivor(int client)
 
 Action TimerTest(Handle timer)
 {
+	// 12v12 (2026-12-05): 名单内地图整张图完全不限制跑图 —— 撤掉所有限制后直接返回
+	// (正常情况下 IsAllowed 已经把 timer 删掉, 这里只是 cvar 热重载等边角情况下的兜底).
+	if (g_bSkipMap)
+	{
+		ResetSlowdown();
+		ResetNotifyStates();
+		return Plugin_Continue;
+	}
+
 	// 12v12 1.23.4: 第二条暂停理由 —— 无限尸潮期间(判据见 HordePauseActive 的注释).
 	// 这里只停「跑图判定/限速/传送」这一路: 先把已有的限速全部撤掉, 再让采样与 AI 传送照常跑.
 	// (AI 生还者离队自动传送不是"限制", 尸潮里更需要它把落后的 bot 拉回队伍, 所以不跟着停.)

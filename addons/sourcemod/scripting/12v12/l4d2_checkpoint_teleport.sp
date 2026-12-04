@@ -1,13 +1,21 @@
 /**
  * ============================================================================
- *  l4d2_checkpoint_teleport.sp  -  安全屋 / 救援点 自动传送（静默版）
+ *  l4d2_checkpoint_teleport.sp  -  安全屋 / 救援点 自动传送
  * ============================================================================
  *  applemod12v12 (12v12 versus) 定制插件
  *
  *  服主要求（2026-12-03）：
  *    1) 只保留「关底安全屋传送」和「救援点传送」；
  *    2) 其余地图中途传送（机关按钮 / 固定点表集合点 / 团队触发体积）代码全部删除；
- *    3) 插件不再有任何输出（聊天、HUD、音效、服务端日志一律不发）。
+ *    3) 被删掉的中途传送不要有任何输出。
+ *
+ *  1.4.1（2026-12-04，服主反馈"救援点和安全屋的音效和提示没了"）：
+ *    1.4.0 把聊天 / HUD / 音效一起删掉了，属于误删 —— 要静默的是**已删除的中途传送**，
+ *    安全屋 / 救援点的倒计时音效与提示必须保留。本版按 1.3.2 的话题与文案恢复：
+ *      · l4d2_cptele_sound        倒计时期间每秒播放 buttons/blip1.wav
+ *      · l4d2_cptele_chat         倒计时开始 / 结束 / 取消的聊天框提示（HUD 不受它影响）
+ *      · l4d2_cptele_enter_notice 有生还者进入安全屋 / 救援点区域时的提示
+ *    服务端日志（verbose / LogError）仍然不发。
  *
  *  保留的行为
  *  ----------
@@ -44,16 +52,16 @@
  *      AREA_TEAMTRIGGER（非终局 entireteam 触发体积）的侦测、倒计时、传送、
  *      开机关、解锁门等全部代码；
  *    · configs/l4d2_cptele_presets.cfg / l4d2_cptele_legacy.cfg 的读取与解析；
- *    · 进入区域提示、聊天 / HUD 播报、倒计时提示音、全部 LogError / 日志；
+ *    · 全部 LogError / 服务端日志（玩家可见的聊天 / HUD 提示与倒计时音效保留）；
  *    · sm_cptele / sm_cptele_force / sm_cptele_reload 三条只用于回显的命令；
  *    · 对应 cvar：checkpoint_* / mechanism* / mech_* / preset* / legacy* /
- *      sound / chat / enter_notice / verbose / skip_seen（cfg 已同步清理）。
+ *      verbose / skip_seen（cfg 已同步清理）。
  *
  *  仍保留的 cvar
  *  -------------
  *    l4d2_cptele_enable, _percent, _time, _reset_on_leave, _saferoom, _rescue,
  *    _saferoom_opendoor, _saferoom_forcedoor, _revive, _release_si,
- *    _remove_infected, _rescue_force, _maps, _version。
+ *    _remove_infected, _rescue_force, _maps, _sound, _chat, _enter_notice, _version。
  *
  *  API 运行期依赖
  *  --------------
@@ -71,16 +79,19 @@
 #include <sdktools>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION          "1.4.0"
+#define PLUGIN_VERSION          "1.4.1"
 
 #define TEAM_SURVIVOR           2
 #define TEAM_INFECTED           3
+
+#define SOUND_COUNTDOWN         "buttons/blip1.wav"
 
 #define MAX_AREAS               32          // 一张图最多同时监控的区域数（安全屋 1 / 救援点若干）
 #define MONITOR_INTERVAL        1.0         // 区域监控间隔（秒）
 #define INIT_DELAY              3.0         // round_start 后延迟多久侦测实体
 #define CANCEL_COOLDOWN         10.0        // 倒计时被取消后，该区域的冷静期
 #define INFECTED_CLEAR_RADIUS   300.0       // 清理传送点周围特感的半径
+#define ENTER_NOTICE_REPEAT     3.0         // 同一玩家重复「进入」同一区域的播报抑制窗口（秒）
 
 // ---- 安全屋「结算」状态机 ------------------------------------------------
 // 过关判定在引擎的 info_changelevel 里，由安全门的「开→关」两次状态变化驱动。
@@ -124,6 +135,9 @@ ConVar g_cvReleaseSi;
 ConVar g_cvRemoveInfected;
 ConVar g_cvRescueForce;
 ConVar g_cvMaps;
+ConVar g_cvSound;
+ConVar g_cvChat;
+ConVar g_cvEnterNotice;
 
 // ---------------------------------------------------------------------------
 // 区域数据（用 EntRef 保存，跨帧/跨回调安全）
@@ -133,6 +147,14 @@ int   g_iAreaType[MAX_AREAS];
 bool  g_bAreaFired[MAX_AREAS];
 float g_fAreaCooldown[MAX_AREAS];
 int   g_iAreaCount;
+
+// ---- 生还者「进入集合区域」提示 ----
+// g_bAreaPresence[i][c]   上一 tick 该生还者是否在区域 i 内（只抓「不在 -> 在」的跳变）
+// g_fAreaEnterAt[i][c]    该玩家上次被播报「进入区域 i」的时刻（抑制边界抖动刷屏）
+// g_bAreaNoticePrimed[i]  区域 i 是否已经做过第一次静默登记
+bool  g_bAreaPresence[MAX_AREAS][MAXPLAYERS+1];
+float g_fAreaEnterAt[MAX_AREAS][MAXPLAYERS+1];
+bool  g_bAreaNoticePrimed[MAX_AREAS];
 
 // ---------------------------------------------------------------------------
 // 倒计时 / 监控状态
@@ -226,6 +248,21 @@ public void OnPluginStart()
 		"0=倒计时开始后即使到达人数掉回比例以下也继续倒计时（默认）。1=掉回比例以下时取消本次倒计时，等人数再次达标后重新开始",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
+	g_cvSound = CreateConVar("l4d2_cptele_sound", "1",
+		"1=倒计时期间每秒给全队播放提示音 buttons/blip1.wav。0=静音",
+		FCVAR_NOTIFY, true, 0.0, true, 1.0);
+
+	g_cvChat = CreateConVar("l4d2_cptele_chat", "1",
+		"1=倒计时开始与结束时在聊天框输出一行提示（HUD 提示不受此开关影响）。0=只留 HUD 提示",
+		FCVAR_NOTIFY, true, 0.0, true, 1.0);
+
+	/* 有生还者「进入」安全屋 / 救援点区域时向所有玩家提示。
+	 * 只在「不在 -> 在」那一刻播一次，不会每 tick 刷屏；
+	 * 插件自己的传送不算「进入」；倒计时进行期间静音，结束/取消后恢复。 */
+	g_cvEnterNotice = CreateConVar("l4d2_cptele_enter_notice", "1",
+		"1=有生还者进入安全屋/救援点区域时，向所有玩家在聊天框和屏幕下方提示可触发传送（只在进入那一刻播报；该区域已触发过传送后仍继续提示；插件自己的传送不算进入；倒计时进行期间自动静音，结束后恢复）。0=不播报",
+		FCVAR_NOTIFY, true, 0.0, true, 1.0);
+
 	g_cvSaferoom = CreateConVar("l4d2_cptele_saferoom", "1",
 		"1=启用关底安全屋（info_changelevel / trigger_changelevel）的集合传送。0=不处理安全屋。注意：本插件永远不会改动安全门本身",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
@@ -313,6 +350,8 @@ public void OnMapStart()
 
 	// 地图过滤必须在任何侦测 / 登记之前算出来（l4d2_cptele_maps）
 	ApplyMapFilter();
+
+	PrecacheSound(SOUND_COUNTDOWN, true);
 
 	ResetRound();
 
@@ -528,6 +567,14 @@ public Action Timer_Monitor(Handle timer)
 		return Plugin_Continue;
 	}
 
+	// 逃离阶段的判定只算一次，提示与倒计时共用
+	bool bEscape = g_bNtvEscape && L4D_IsFinaleEscapeInProgress();
+
+	/* 进入提示必须在倒计时期间也每秒跑（那时静默不播报，但仍要更新
+	 * 「谁在区域内」的状态）—— 否则倒计时一结束就会把整段期间的进入
+	 * 当成一次集体跳变、一次性刷屏。 */
+	UpdateEnterNotices(bEscape);
+
 	// 倒计时期间由倒计时 timer 负责起倒计时，这里不重复判
 	if (g_bCountingDown)
 	{
@@ -537,8 +584,6 @@ public Action Timer_Monitor(Handle timer)
 	// 已经在逃离阶段：安全屋没必要再集合。
 	// 但救援点正是「逃离阶段车辆到位后」才需要把掉队的传过去，
 	// 所以这一条只对非救援区域生效（在下面的循环里逐区域判断）。
-	bool bEscape = g_bNtvEscape && L4D_IsFinaleEscapeInProgress();
-
 	int total = CountAliveSurvivors();
 
 	if (total <= 0)
@@ -582,7 +627,7 @@ public Action Timer_Monitor(Handle timer)
 		int reached = CountArrivedSurvivors(i);
 		int need = RequiredCount(total);
 
-		if (reached >= need && StartCountdown(i))
+		if (reached >= need && StartCountdown(i, reached, total, need))
 		{
 			break;
 		}
@@ -591,7 +636,7 @@ public Action Timer_Monitor(Handle timer)
 	return Plugin_Continue;
 }
 
-bool StartCountdown(int index)
+bool StartCountdown(int index, int reached, int total, int need)
 {
 	if (g_bCountingDown)
 	{
@@ -608,6 +653,26 @@ bool StartCountdown(int index)
 	g_bCountingDown = true;
 	g_iActiveArea = index;
 	g_iSecondsLeft = seconds;
+
+	// ---- 首播：聊天 + HUD + 提示音 ----
+	char sTypeName[32];
+	GetAreaTypeName(g_iAreaType[index], sTypeName, sizeof(sTypeName));
+
+	if (g_cvChat.BoolValue)
+	{
+		PrintToChatAll("\x05[集合点]\x01 %d/%d 名生还者已进入%s（需要 %d 名触发传送）",
+			reached, total, sTypeName, need);
+		PrintToChatAll("\x05[集合点]\x01 %d 秒后把未进入%s的生还者传送进来。", seconds, sTypeName);
+	}
+
+	char sHint[192];
+	Format(sHint, sizeof(sHint), "%d 秒后把未进入%s的生还者传送进来", seconds, sTypeName);
+	PrintHintTextToAll("%s", sHint);
+
+	if (g_cvSound.BoolValue)
+	{
+		EmitCountdownSound();
+	}
 
 	delete g_hCountdown;
 	g_hCountdown = CreateTimer(1.0, Timer_Countdown, 0,
@@ -650,6 +715,14 @@ public Action Timer_Countdown(Handle timer)
 
 		if (total <= 0 || reached < need)
 		{
+			if (g_cvChat.BoolValue)
+			{
+				PrintToChatAll("\x05[集合点]\x01 到场人数降到 %d/%d（需要 %d 名），倒计时取消。",
+					reached, total, need);
+			}
+
+			PrintHintTextToAll("到场人数不足，倒计时取消");
+
 			CancelCountdown(index);
 			g_hCountdown = null;
 			return Plugin_Stop;
@@ -666,6 +739,19 @@ public Action Timer_Countdown(Handle timer)
 		return Plugin_Stop;
 	}
 
+	// ---- 每秒 HUD 倒计时 + 提示音 ----
+	char sTypeName[32];
+	GetAreaTypeName(g_iAreaType[index], sTypeName, sizeof(sTypeName));
+
+	char sHint[192];
+	Format(sHint, sizeof(sHint), "%d 秒后把未进入%s的生还者传送进来", g_iSecondsLeft, sTypeName);
+	PrintHintTextToAll("%s", sHint);
+
+	if (g_cvSound.BoolValue)
+	{
+		EmitCountdownSound();
+	}
+
 	return Plugin_Continue;
 }
 
@@ -678,6 +764,10 @@ void CancelCountdown(int index)
 	if (index >= 0 && index < g_iAreaCount)
 	{
 		g_fAreaCooldown[index] = GetGameTime() + CANCEL_COOLDOWN;
+
+		// 倒计时期间提示是静默的，这里按此刻真实情况对齐一次，
+		// 免得恢复播报后的第一条 tick 把整段期间的进入当成集体跳变补播。
+		SyncEnterNoticePresence(index);
 	}
 }
 
@@ -687,6 +777,11 @@ void FinishCountdown(int index)
 	g_iSecondsLeft = 0;
 	g_iActiveArea = -1;
 	g_bAreaFired[index] = true;
+
+	/* 倒计时期间进入提示是静默的。这里**先**按此刻真实情况对齐一次，
+	 * 再开始传送 —— 传送进区域的那些人随后由 SuppressEnterNoticeForTeleport 逐个登记。
+	 * 两边配合的结果：倒计时结束这一刻不会冒出"集体进入"的假提示。 */
+	SyncEnterNoticePresence(index);
 
 	int type = g_iAreaType[index];
 
@@ -721,6 +816,33 @@ void FinishCountdown(int index)
 	{
 		RemoveInfectedAround(vDest);
 	}
+
+	// ---- 收尾播报 ----
+	char sTypeName[32];
+	GetAreaTypeName(type, sTypeName, sizeof(sTypeName));
+
+	char sMsg[192];
+
+	if (moved > 0)
+	{
+		if (g_cvChat.BoolValue)
+		{
+			PrintToChatAll("\x05[集合点]\x01 倒计时结束，已把 %d 名生还者传送到%s。", moved, sTypeName);
+		}
+
+		Format(sMsg, sizeof(sMsg), "已把 %d 名生还者传送到%s", moved, sTypeName);
+	}
+	else
+	{
+		if (g_cvChat.BoolValue)
+		{
+			PrintToChatAll("\x05[集合点]\x01 倒计时结束，全员已进入%s，无需传送。", sTypeName);
+		}
+
+		Format(sMsg, sizeof(sMsg), "全员已进入%s，无需传送", sTypeName);
+	}
+
+	PrintHintTextToAll("%s", sMsg);
 }
 
 // ===========================================================================
@@ -796,6 +918,230 @@ bool IsClientInArea(int client, int index)
 	}
 
 	return L4D_IsTouchingTrigger(entity, client);
+}
+
+// ===========================================================================
+//  进入区域提示 / 倒计时提示音
+// ===========================================================================
+
+/** 区域类型的中文名（提示文案用）。 */
+stock void GetAreaTypeName(int type, char[] sName, int iLen)
+{
+	switch (type)
+	{
+		case AREA_SAFEROOM: strcopy(sName, iLen, "安全屋");
+		case AREA_RESCUE:   strcopy(sName, iLen, "救援点");
+		default:            strcopy(sName, iLen, "集合点");
+	}
+}
+
+/**
+ * 播放倒计时提示音。
+ *
+ * 逐个客户端调用 EmitSoundToClient，而不是 EmitSoundToAll(…, SOUND_FROM_PLAYER …)：
+ * SOUND_FROM_PLAYER(-2) 语义是「以接收者自身为发声实体」，只有单客户端调用时
+ * 才能被正确解析。
+ */
+stock void EmitCountdownSound()
+{
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i))
+		{
+			continue;
+		}
+
+		EmitSoundToClient(i, SOUND_COUNTDOWN, SOUND_FROM_PLAYER, SNDCHAN_STATIC,
+			SNDLEVEL_NORMAL, SND_NOFLAGS, SNDVOL_NORMAL, SNDPITCH_NORMAL);
+	}
+}
+
+/** 播报「有生还者进入集合区域」：聊天框 + 屏幕下方居中提示。 */
+void AnnounceAreaEnter(int index, int reached, int total)
+{
+	int type = g_iAreaType[index];
+	int need = RequiredCount(total);
+
+	char sName[32];
+	char sMsg[192];
+
+	GetAreaTypeName(type, sName, sizeof(sName));
+
+	bool bFired = g_bAreaFired[index];
+
+	if (bFired)
+	{
+		if (g_cvChat.BoolValue)
+		{
+			PrintToChatAll("\x05[集合点]\x01 %d/%d 名生还者已进入%s（本回合已触发过传送）",
+				reached, total, sName);
+		}
+
+		Format(sMsg, sizeof(sMsg), "[集合点] %d/%d 名生还者已进入%s（本回合已触发过传送）",
+			reached, total, sName);
+	}
+	else
+	{
+		if (g_cvChat.BoolValue)
+		{
+			PrintToChatAll("\x05[集合点]\x01 %d/%d 名生还者已进入%s（需要 %d 名触发传送）",
+				reached, total, sName, need);
+		}
+
+		Format(sMsg, sizeof(sMsg), "[集合点] %d/%d 名生还者已进入%s（需要 %d 名触发传送）",
+			reached, total, sName, need);
+	}
+
+	PrintHintTextToAll("%s", sMsg);
+}
+
+/**
+ * 每秒检查各区域的「进入」跳变并播报。规则：
+ *   1) 只在「上一 tick 不在 -> 这一 tick 在」那一刻播一次；
+ *   2) 倒计时期间完全静音，但仍每秒更新在场状态（否则结束后会补播一整段）；
+ *   3) 区域第一次参与判定时只静默登记；
+ *   4) 逃离阶段不提示安全屋；救援车没到位前不提示救援点；
+ *   5) 同一玩家 ENTER_NOTICE_REPEAT 秒内重复进入同一区域不重复播报。
+ */
+void UpdateEnterNotices(bool bEscape)
+{
+	if (!g_cvEnterNotice.BoolValue || g_iAreaCount == 0)
+	{
+		return;
+	}
+
+	int total = CountAliveSurvivors();
+
+	if (total <= 0)
+	{
+		return;
+	}
+
+	float fNow = GetGameTime();
+
+	for (int i = 0; i < g_iAreaCount; i++)
+	{
+		// 只有「区域实体已经消失」才静默；已触发过传送的区域照常播报。
+		bool bQuiet = g_bCountingDown || GetAreaEntity(i) == -1;
+
+		if (!bQuiet)
+		{
+			if (g_iAreaType[i] == AREA_RESCUE)
+			{
+				bQuiet = (!g_bRescueReady && !bEscape);
+			}
+			else
+			{
+				bQuiet = bEscape;
+			}
+		}
+
+		// 区域第一次参与判定：此刻已在区域内的人属于「侦测前就在场」，只静默登记
+		if (!g_bAreaNoticePrimed[i])
+		{
+			g_bAreaNoticePrimed[i] = true;
+			bQuiet = true;
+		}
+
+		int reached = 0;
+		int announced = 0;
+
+		for (int c = 1; c <= MaxClients; c++)
+		{
+			bool bIn = IsAliveSurvivor(c) && IsClientInArea(c, i);
+
+			if (bIn)
+			{
+				reached++;
+			}
+
+			if (!bIn)
+			{
+				g_bAreaPresence[i][c] = false;
+				continue;
+			}
+
+			if (g_bAreaPresence[i][c])
+			{
+				continue;
+			}
+
+			g_bAreaPresence[i][c] = true;
+
+			if (bQuiet)
+			{
+				continue;
+			}
+
+			// 边界抖动抑制：同一玩家短时间内重复「进入」同一区域不重复播报
+			if (fNow - g_fAreaEnterAt[i][c] < ENTER_NOTICE_REPEAT)
+			{
+				continue;
+			}
+
+			g_fAreaEnterAt[i][c] = fNow;
+			announced++;
+		}
+
+		if (announced > 0)
+		{
+			AnnounceAreaEnter(i, reached, total);
+		}
+	}
+}
+
+/**
+ * 插件自己把人传送进区域时，预先登记成「已经在里面」，
+ * 这样下一秒的侦测不会把它当成「走进来」再补一条提示。
+ * 万一落点其实在判定体积外，下一秒的侦测会把 presence 自动修正回 false，
+ * 玩家之后自己走进来仍然照常播报 —— 这里只是「这一次不算走进来」。
+ */
+void SuppressEnterNoticeForTeleport(int index, int client)
+{
+	if (index < 0 || index >= MAX_AREAS)
+	{
+		return;
+	}
+
+	if (client <= 0 || client > MaxClients)
+	{
+		return;
+	}
+
+	g_bAreaPresence[index][client] = true;
+	g_fAreaEnterAt[index][client] = GetGameTime();
+}
+
+/**
+ * 把某个区域的「进入提示」在场状态按此刻真实情况同步一次。
+ * 用于倒计时结束 / 取消的那一刻，避免结束后第一条 tick 补播整段期间的进入。
+ */
+void SyncEnterNoticePresence(int index)
+{
+	if (index < 0 || index >= MAX_AREAS)
+	{
+		return;
+	}
+
+	float fNow = GetGameTime();
+
+	for (int c = 1; c <= MaxClients; c++)
+	{
+		if (!IsAliveSurvivor(c))
+		{
+			continue;
+		}
+
+		if (IsClientInArea(c, index))
+		{
+			g_bAreaPresence[index][c] = true;
+			g_fAreaEnterAt[index][c] = fNow;
+		}
+		else
+		{
+			g_bAreaPresence[index][c] = false;
+		}
+	}
 }
 
 // ===========================================================================
@@ -894,6 +1240,9 @@ int TeleportStragglersToArea(int index, const float vDest[3])
 		vClientDest[1] += GetRandomFloat(-24.0, 24.0);
 
 		TeleportSurvivor(i, vClientDest);
+
+		// 插件自己传进来的人不算「走进来」，避免紧跟倒计时结束提示再刷一条
+		SuppressEnterNoticeForTeleport(index, i);
 
 		moved++;
 	}
@@ -1644,6 +1993,9 @@ int SettleGatherSurvivors(int index)
 
 		TeleportSurvivor(i, vClientDest);
 
+		// 插件自己传进来的人不算「走进来」，避免紧跟倒计时结束提示再刷一条
+		SuppressEnterNoticeForTeleport(index, i);
+
 		moved++;
 	}
 
@@ -2002,6 +2354,15 @@ void ResetRound()
 		g_iAreaType[i] = AREA_SAFEROOM;
 		g_bAreaFired[i] = false;
 		g_fAreaCooldown[i] = 0.0;
+
+		// 进入提示的在场状态与播报时刻逐回合清空
+		g_bAreaNoticePrimed[i] = false;
+
+		for (int c = 0; c <= MAXPLAYERS; c++)
+		{
+			g_bAreaPresence[i][c] = false;
+			g_fAreaEnterAt[i][c] = 0.0;
+		}
 	}
 
 	g_iAreaCount = 0;

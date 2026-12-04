@@ -165,7 +165,7 @@ public Plugin myinfo =
 	name		= "Votes AppleMod",
 	author		= "apples1949",
 	description = "Votes Commands (builtinvotes)",
-	version		= "1.2.1",	//1.2.1: votesmap 兼容引擎 mission 代号 L4D2C5 / #L4D360UI_CampaignName_C5
+	version		= "1.2.2",	//1.2.2: 设置谁玩坦克的候选列表加入发起者自己；1.2.1: votesmap 兼容引擎 mission 代号 L4D2C5 / #L4D360UI_CampaignName_C5
 	url			= "https://github.com/apples1949/l4dplugins"
 };
 
@@ -839,7 +839,7 @@ public Action Command_Votesforcestartgame(int client, int args)
 }
 
 // ====================================================
-// 设置谁玩坦克 (仅感染者可发起, 候选也只能是其他感染者)
+// 设置谁玩坦克 (仅感染者可发起, 候选为感染者阵营玩家, 包含发起者自己)
 // ====================================================
 public Action Command_VotesSetTank(int client, int args)
 {
@@ -874,7 +874,7 @@ public Action Command_VotesSetTank(int client, int args)
 	return Plugin_Handled;
 }
 
-// 候选: 除自己以外的其他感染者玩家
+// 候选: 感染者阵营玩家（包含发起者自己，服主要求投票者也能投给自己）
 void CreateVoteSetTankTargetMenu(int client)
 {
 	Menu menu = new Menu(Menu_VoteSetTankTarget);
@@ -884,7 +884,6 @@ void CreateVoteSetTankTargetMenu(int client)
 	char sName[MAX_NAME_LENGTH];
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		if (i == client) continue;
 		if (!IsClientInGame(i) || IsFakeClient(i)) continue;
 		if (GetClientTeam(i) != L4D_TEAM_INFECTED) continue;
 
@@ -893,11 +892,11 @@ void CreateVoteSetTankTargetMenu(int client)
 			menu.AddItem(sUserId, sName);
 	}
 
-	// 没有其他感染者可选时给提示, 不显示空菜单
+	// 没有可选目标时给提示, 不显示空菜单
 	if (menu.ItemCount == 0)
 	{
 		delete menu;
-		CPrintToChat(client, "[{olive}VOTE{default}]没有其他感染者玩家可以选择");
+		CPrintToChat(client, "[{olive}VOTE{default}]没有可选择的感染者玩家");
 		return;
 	}
 
@@ -923,7 +922,8 @@ public int Menu_VoteSetTankTarget(Menu menu, MenuAction action, int client, int 
 			return 0;
 		}
 
-		if (player == client || GetClientTeam(player) != L4D_TEAM_INFECTED)
+		// 发起者自己也是合法目标（可投票让自己玩坦克）
+		if (GetClientTeam(player) != L4D_TEAM_INFECTED)
 		{
 			CPrintToChat(client, "[{olive}VOTE{default}]该玩家已不是感染者, 请重新选择!");
 			CreateVoteSetTankTargetMenu(client);

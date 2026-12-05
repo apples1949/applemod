@@ -973,7 +973,7 @@ void StartSetTankVote(int client, int target)
 	Format(sArgument, sizeof(sArgument), "是否让 %s 玩坦克?", sNameEsc);
 
 	char sPassText[128];
-	Format(sPassText, sizeof(sPassText), "换人玩坦克: %s", sNameEsc);
+	Format(sPassText, sizeof(sPassText), "设置下一辆坦克: %s", sNameEsc);
 
 	LogMessage("%N(%s) 发起投票: 设置 %s 玩坦克", client, sSteamId, sTargetName);
 	CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}发起投票: {blue}设置 %s 玩坦克{default}, 只有感染者可以参与投票", client, sTargetName);
@@ -981,41 +981,15 @@ void StartSetTankVote(int client, int target)
 	StartVote(client, settank, sArgument, sPassText, VoteBroadcast_Team, BuiltinVoteType_Custom_YesNo, GetClientUserId(target), sTargetName);
 }
 
-// 投票通过后: 把场上坦克交给目标感染者
+// 投票通过后: 通过 sm_givetank 设置"接下来由谁玩坦克"
+// (不再直接 L4D_ReplaceTank 抢走当前坦克 —— 直接换人会打乱坦克控制插件的排队/传递次数记录)
 void ApplySetTankVote()
 {
-	// 两个 native 在 left4dhooks 里是 optional, 先做运行期可用性校验
-	if (GetFeatureStatus(FeatureType_Native, "L4D2_GetTankCount") != FeatureStatus_Available
-		|| GetFeatureStatus(FeatureType_Native, "L4D_ReplaceTank") != FeatureStatus_Available)
+	// sm_givetank 由坦克控制插件(l4d_tank_control_eq)提供; 未加载时命令不存在, 先做运行期判断
+	if (GetFeatureStatus(FeatureType_Native, "GetTankSelection") != FeatureStatus_Available)
 	{
-		CPrintToChatAll("[{olive}VOTE{default}]服务器缺少更换坦克的功能, 设置坦克已取消");
-		LogMessage("设置坦克投票失败: L4D2_GetTankCount / L4D_ReplaceTank 不可用");
-		return;
-	}
-
-	// 场上没有坦克(已死/已结束) -> 只提示, 不执行
-	if (L4D2_GetTankCount() <= 0)
-	{
-		CPrintToChatAll("[{olive}VOTE{default}]当前场上没有坦克(坦克已结束), 设置坦克已取消");
-		LogMessage("设置坦克投票失败: 场上没有坦克");
-		return;
-	}
-
-	// 找出当前正在控制坦克的玩家
-	int tank = 0;
-	for (int i = 1; i <= MaxClients; i++)
-	{
-		if (!IsClientInGame(i) || !IsPlayerAlive(i)) continue;
-		if (GetClientTeam(i) != L4D_TEAM_INFECTED) continue;
-		if (GetEntProp(i, Prop_Send, "m_zombieClass") != 8) continue;
-		tank = i;
-		break;
-	}
-
-	if (tank <= 0)
-	{
-		CPrintToChatAll("[{olive}VOTE{default}]找不到当前的坦克, 设置坦克已取消");
-		LogMessage("设置坦克投票失败: 找不到坦克实体");
+		CPrintToChatAll("[{olive}VOTE{default}]服务器未加载坦克控制插件, 设置坦克已取消");
+		LogMessage("设置坦克投票失败: 坦克控制插件(l4d_tank_control_eq)未加载");
 		return;
 	}
 
@@ -1028,15 +1002,12 @@ void ApplySetTankVote()
 		return;
 	}
 
-	if (tank == target)
-	{
-		CPrintToChatAll("[{olive}VOTE{default}]%s 已经是坦克了, 无需更换", g_ActiveVote.targetName);
-		return;
-	}
+	// 交给坦克控制插件排队: 服务器控制台执行 sm_givetank, 由它设置"将要玩的坦克"并广播.
+	// 传 #userid 而不是昵称: 昵称含空格/特殊字符时 FindTarget 也不会认错人.
+	ServerCommand("sm_givetank #%d", GetClientUserId(target));
 
-	L4D_ReplaceTank(tank, target);
-	CPrintToChatAll("[{olive}VOTE{default}]坦克已从 {olive}%N {default}交给 {olive}%N{default}", tank, target);
-	LogMessage("设置坦克投票通过: %N -> %N", tank, target);
+	CPrintToChatAll("[{olive}VOTE{default}]已将 {olive}%N{default} 设置为下一辆坦克的操控者(由坦克控制插件安排)", target);
+	LogMessage("设置坦克投票通过: 下一辆坦克 -> %N", target);
 }
 
 public Action Command_VoteHud(int client, int args)

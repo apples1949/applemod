@@ -79,6 +79,8 @@ bool   b_LimitHandled[MAXPLAYERS + 1];
 // 本连接是否已经向全服播报过"正在获取时长"/"获取失败"提示: 防止每次重试都刷屏
 bool   b_RequestNotified[MAXPLAYERS + 1];
 bool   b_FailureNotified[MAXPLAYERS + 1];
+// 本连接被本插件写进 AFK 免踢名单的 SteamID（断线时从 cvar 里移除，避免名单无限增长）
+char   g_sAfkImmuneSteamId[MAXPLAYERS + 1][32];
 int	   i_LastSourceState = 0;
 int	   i_ShowGametimeMode;
 int	   i_CheckPlayerGameCount;
@@ -158,6 +160,7 @@ public void OnClientDisconnect(int client)
 		i_StatsUserID[client]	= 0;
 		i_ProfileUserID[client] = 0;
 		b_Announced[client]		= false;
+		RemoveAfkImmune(client);
 	}
 }
 
@@ -856,7 +859,85 @@ void ApplyPlayerLimit(int client, int iUsedTime, int iUsedSource)
 	else
 	{
 		ChangeClientToSpec(client);
+		MarkAfkImmune(client);
 		CPrintToChatAll("%t", "forcespecplayerUnqualified", client);
+	}
+}
+
+// 因时长限制被强制旁观的玩家，如果又落进 L4DVSAutoSpectateOnAFK 的旁观踢人范围，会被二次踢出。
+// 这里把该玩家追加到 AFK 插件的免踢名单 cvar（l4d_specafk_immune_steamids，多个用逗号分隔），
+// 该 cvar 在 AFK 插件里有 AddChangeHook，写入后立即生效。未加载 AFK 插件(cvar 不存在)时直接跳过。
+void MarkAfkImmune(int client)
+{
+	if (!IsValidClient(client)) return;
+	ConVar cv = FindConVar("l4d_specafk_immune_steamids");
+	if (cv == null) return;
+
+	char steamid[32];
+	if (!GetClientAuthId(client, AuthId_SteamID64, steamid, sizeof(steamid), false)) return;
+
+	char list[512];
+	cv.GetString(list, sizeof(list));
+	if (strlen(list) == 0)
+	{
+		cv.SetString(steamid);
+		strcopy(g_sAfkImmuneSteamId[client], sizeof(g_sAfkImmuneSteamId[]), steamid);
+		DebugMsg("已把时长受限玩家 %N 写入 AFK 免踢名单: %s", client, steamid);
+		return;
+	}
+	if (StrContains(list, steamid, false) != -1) return;	// 已经在名单里
+
+	if (strlen(list) + strlen(steamid) + 2 > sizeof(list))
+	{
+		DebugMsg("AFK 免踢名单已满(%d 字节)，跳过时长受限玩家 %N", sizeof(list), client);
+		return;
+	}
+	StrCat(list, sizeof(list), ",");
+	StrCat(list, sizeof(list), steamid);
+	cv.SetString(list);
+	strcopy(g_sAfkImmuneSteamId[client], sizeof(g_sAfkImmuneSteamId[]), steamid);
+	DebugMsg("已把时长受限玩家 %N 追加到 AFK 免踢名单: %s", client, steamid);
+}
+
+// 断线时把本插件追加进 AFK 免踢名单的 SteamID 删掉。
+// 名单是 cvar 字符串（上限 512 字节）且本插件只追加不清理，不删的话会一直增长到写不进去。
+void RemoveAfkImmune(int client)
+{
+	if (g_sAfkImmuneSteamId[client][0] == '\0') return;
+
+	char sId[32];
+	strcopy(sId, sizeof(sId), g_sAfkImmuneSteamId[client]);
+	g_sAfkImmuneSteamId[client][0] = '\0';
+
+	ConVar cv = FindConVar("l4d_specafk_immune_steamids");
+	if (cv == null) return;
+
+	char list[512];
+	cv.GetString(list, sizeof(list));
+	if (strlen(list) == 0) return;
+
+	char pattern[40];
+	// 中间/末尾的条目：",<steamid>"
+	Format(pattern, sizeof(pattern), ",%s", sId);
+	if (ReplaceString(list, sizeof(list), pattern, "") > 0)
+	{
+		cv.SetString(list);
+		DebugMsg("已把 %N(%s) 从 AFK 免踢名单移除", client, sId);
+		return;
+	}
+	// 第一条：<steamid>,
+	Format(pattern, sizeof(pattern), "%s,", sId);
+	if (ReplaceString(list, sizeof(list), pattern, "") > 0)
+	{
+		cv.SetString(list);
+		DebugMsg("已把 %N(%s) 从 AFK 免踢名单移除", client, sId);
+		return;
+	}
+	// 名单里只剩这一条
+	if (StrEqual(list, sId, false))
+	{
+		cv.SetString("");
+		DebugMsg("已把 %N(%s) 从 AFK 免踢名单移除", client, sId);
 	}
 }
 
@@ -957,6 +1038,7 @@ void LimitPlayerInner(int client)
 		else
 		{
 			ChangeClientToSpec(client);
+			MarkAfkImmune(client);
 			CPrintToChatAll("%t", "forcespecplayerFailureGet", client);
 		}
 		return;

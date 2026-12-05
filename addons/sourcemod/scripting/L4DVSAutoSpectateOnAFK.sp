@@ -61,6 +61,7 @@ int afkPlayerTimeLeftWarn[MAXPLAYERS + 1];
 int afkPlayerTimeLeftAction[MAXPLAYERS + 1];
 float afkPlayerLastPos[MAXPLAYERS + 1][3];
 float afkPlayerLastEyes[MAXPLAYERS + 1][3];
+int afkPlayerLastButtons[MAXPLAYERS + 1];	// 上次检测时按下的按键位图：有任何按键或按键变化都算“有操作”
 bool afkPlayerPendingSafeRoomExit[MAXPLAYERS + 1];	// 已判定闲置、正在等"离开安全区域 + 延迟秒数"走完的玩家（原意：在安全屋內就走完倒计时、等待他人离开安全区域的闲置玩家）
 int afkPlayerSafeRoomExitGrace[MAXPLAYERS + 1];		// 离开安全区域后的最后行动宽限：-1 = 未在宽限中，>=0 = 当前提示给玩家的剩余秒数
 bool g_bLeftSafeRoom;
@@ -634,6 +635,7 @@ public void OnClientPutInServer(int client)
 {
 	g_bSurvivorDied[client] = false;
 	g_bSpectatorPunish[client] = false;
+	afkPlayerLastButtons[client] = 0;
 	// 新连线玩家：聊天框同步节流从零开始（否则会继承上一个占用这个槽位的玩家的时间戳）
 	g_fLastChatWarn[client] = 0.0;
 	g_fLastChatJoinHint[client] = 0.0;
@@ -1461,6 +1463,11 @@ Action afkCheckThread(Handle timer)
 				afkResetTimers(i);
 				continue;
 			}
+			// 当前按下的按键（m_nButtons）：按住任意键、或与上次采样相比有变化，都算“有操作”
+			int iButtons = GetClientButtons(i);
+			bool bButtonActive = (iButtons != 0 || iButtons != afkPlayerLastButtons[i]);
+			afkPlayerLastButtons[i] = iButtons;
+
 			// If player is not on spectators team ...
 			if (GetClientTeam(i) > 1)
 			{
@@ -1486,6 +1493,12 @@ Action afkCheckThread(Handle timer)
 						{
 							isAFK = false;
 						}
+					}
+
+					// 有按键操作（按住任意键，或采样到按键变化）就不算闲置
+					if (isAFK && bButtonActive)
+					{
+						isAFK = false;
 					}
 
 					// if he hasn't moved ..

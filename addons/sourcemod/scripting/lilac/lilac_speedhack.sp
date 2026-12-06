@@ -66,6 +66,16 @@ static int   player_cmdnum_rate[MAXPLAYERS + 1];
 static int   player_cmdnum_dups[MAXPLAYERS + 1];
 static float player_ignored_note[MAXPLAYERS + 1];
 
+// Command-stream continuity, for the network catch-up guard. Engine time of
+// the last command this client ran, 0.0 = none yet.
+static float player_cmd_time[MAXPLAYERS + 1];
+
+// Engine time until which flagged seconds are dropped as a replayed backlog.
+static float player_catchup_until[MAXPLAYERS + 1];
+
+// Engine time of the last command-stream gap, for the "ignored" log line.
+static float player_stall_time[MAXPLAYERS + 1];
+
 // Telemetry only (lilac_telemetry 2).
 static float player_pos_prev[MAXPLAYERS + 1][3];
 static float player_pos_time[MAXPLAYERS + 1];
@@ -83,6 +93,9 @@ void lilac_speedhack_reset_client(int client)
     player_cmdnum_rate[client] = -1;
     player_cmdnum_dups[client] = 0;
     player_ignored_note[client] = 0.0;
+    player_cmd_time[client] = 0.0;
+    player_catchup_until[client] = 0.0;
+    player_stall_time[client] = 0.0;
     player_pos_time[client] = 0.0;
     player_moved[client] = 0.0;
 
@@ -218,6 +231,23 @@ static void lilac_speedhack_sample_moved(int client)
 /* Called for every command the player runs. */
 void lilac_speedhack_cmd(int client, int cmdnum)
 {
+    float now = GetEngineTime();
+
+    /* A gap in the command stream is the half of a network stall that a
+     * speedhack never has: the client went quiet, so on recovery the whole
+     * backlog is replayed at more than one command per tick and the per-second
+     * count spikes without the client's clock running fast. Remember it so the
+     * check can drop the flags that follow. The first command of a session has
+     * no previous stamp and is never treated as a gap. */
+    if (player_cmd_time[client] > 0.0
+        && now - player_cmd_time[client] >= SPEEDHACK_STALL_GAP)
+    {
+        player_stall_time[client] = now;
+        player_catchup_until[client] = now + SPEEDHACK_CATCHUP_GRACE;
+    }
+
+    player_cmd_time[client] = now;
+
     if (cmdnum == player_cmdnum_last[client])
         player_cmdnum_repeats[client]++;
 
@@ -355,10 +385,16 @@ public Action timer_check_speedhack(Handle timer)
 
         bool flagged = (float(count) > float(baseline) * SPEEDHACK_CMD_RATIO);
 
+        /* A flagged second inside the tail of a command-stream gap is the
+         * backlog of a network stall being replayed, not a fast clock. Drop it
+         * before it can add to the detection counter. */
+        if (flagged && GetEngineTime() < player_catchup_until[client])
+            lilac_speedhack_log_catchup(client, count, baseline);
+
         /* The count can be inflated without the client sending more commands
          * (a paused clock piles every stamp on one value). The command
          * numbers it sent per real second are not, so they must agree. */
-        if (flagged && lilac_speedhack_cmdnum_disagrees(client, baseline))
+        else if (flagged && lilac_speedhack_cmdnum_disagrees(client, baseline))
             lilac_speedhack_log_ignored(client, count, baseline);
         else if (flagged)
             lilac_detected_speedhack(client, count, baseline);
@@ -393,6 +429,28 @@ static void lilac_speedhack_log_ignored(int client, int count, int baseline)
         "%s 变速计数已忽略：指令编号正常（每秒指令: %d | 编号速率: %d | 重复: %d | 预期上限: ~%d）。",
         line_buffer, count, player_cmdnum_rate[client], player_cmdnum_dups[client],
         RoundToFloor(float(baseline) * SPEEDHACK_CMD_RATIO));
+
+    lilac_log(true);
+}
+
+/* Same cooldown as the other "not punished" line: one per player per half
+ * minute is enough to show the guard is working. */
+static void lilac_speedhack_log_catchup(int client, int count, int baseline)
+{
+    float now = GetEngineTime();
+
+    if (!icvar[CVAR_LOG] || now - player_ignored_note[client] < SPEEDHACK_IGNORED_COOLDOWN)
+        return;
+
+    player_ignored_note[client] = now;
+
+    float since = (player_stall_time[client] > 0.0)
+        ? now - player_stall_time[client] : 0.0;
+
+    lilac_log_setup_client(client);
+    Format(line_buffer, sizeof(line_buffer),
+        "%s 变速计数已忽略：网络卡顿补帧（指令流中断于 %.1f 秒前，积压指令回放）| 每秒指令: %d | 预期上限: ~%d。",
+        line_buffer, since, count, RoundToFloor(float(baseline) * SPEEDHACK_CMD_RATIO));
 
     lilac_log(true);
 }

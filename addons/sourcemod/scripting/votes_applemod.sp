@@ -985,11 +985,13 @@ void StartSetTankVote(int client, int target)
 // (不再直接 L4D_ReplaceTank 抢走当前坦克 —— 直接换人会打乱坦克控制插件的排队/传递次数记录)
 void ApplySetTankVote()
 {
-	// sm_givetank 由坦克控制插件(l4d_tank_control_eq)提供; 未加载时命令不存在, 先做运行期判断
-	if (GetFeatureStatus(FeatureType_Native, "GetTankSelection") != FeatureStatus_Available)
+	// sm_givetank 由坦克控制插件(l4d_tank_control_eq)提供.
+	// 注意: 本插件在 cfg/sharedplugins.cfg 里先于坦克控制插件加载(它在各模式的 startup 链里),
+	// 所以不能在本插件加载时判断 native 可用性, 必须在投票执行时按"命令是否存在"判断.
+	if (!CommandExists("sm_givetank"))
 	{
-		CPrintToChatAll("[{olive}VOTE{default}]服务器未加载坦克控制插件, 设置坦克已取消");
-		LogMessage("设置坦克投票失败: 坦克控制插件(l4d_tank_control_eq)未加载");
+		CPrintToChatAll("[{olive}VOTE{default}]坦克控制插件未加载或启动顺序不对(找不到 sm_givetank), 设置坦克已取消");
+		LogMessage("设置坦克投票失败: sm_givetank 不存在(坦克控制插件未加载/加载失败)");
 		return;
 	}
 

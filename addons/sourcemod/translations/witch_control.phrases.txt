@@ -16,9 +16,9 @@
 	// ===== 接管后的按键提示（gameinstructor）=====
 	"WitchAttack"
 	{
-		"en"	"Attack: enrage and pounce"
-		"chi"	"左键：激怒扑击"
-		"zho"	"左鍵：激怒撲擊"
+		"en"	"Attack: claw survivors / doors"
+		"chi"	"左键：爪击（幸存者 / 门 / 道具）"
+		"zho"	"左鍵：爪擊（倖存者 / 門 / 道具）"
 	}
 	"WitchSkill"
 	{

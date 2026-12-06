@@ -1,0 +1,88 @@
+"Games"
+{
+	"left4dead2"
+	{
+		"Functions"
+		{
+			/**
+			 * NextBotManager::OnSound(CBaseEntity *source, const Vector &pos, KeyValues *keys)
+			 *
+			 * game/server/nextbot/nextbotmanager.cpp:927
+			 * 由 game/shared/soundemittersystem.cpp 在带 GameData 的声音发出后调用，
+			 * 对每个 NextBot 派发 OnSound。后来者：
+			 *   土雷 CPipeBombProjectile::BeepThink() -> EmitSound("PipeBomb.TimerBeep")
+			 *   胆汁地面 CInfoGoalInfectedChase::AttractInfectedThink() -> EmitSound("InfectedChaseGoal.Attract")
+			 * 本插件只在「胆汁地面离土雷足够近」时丢弃土雷这一次的 AI 通知。
+			 */
+			"NextBotManager::OnSound"
+			{
+				"signature"		"NextBotManager::OnSound"
+				"callconv"		"thiscall"
+				"return"		"void"
+				"this"			"ignore"
+				"arguments"
+				{
+					"source"
+					{
+						"type"	"cbaseentity"
+					}
+					"pos"
+					{
+						"type"	"vectorptr"
+					}
+					"keys"
+					{
+						"type"	"int"
+					}
+				}
+			}
+
+			/**
+			 * CDirectorTacticalServices::GetClosestCharacterWhoIsIT(const CBaseCombatCharacter *actor)
+			 *
+			 * game/server/terror/director_tactical.cpp:228
+			 * 返回最近的「IT」目标（被胆汁的玩家 / 被胆汁的 NextBot：
+			 * 普通感染者、女巫、特感、坦克）。ChaseVictim::Update 每 tick 调它，
+			 * 且会无条件覆盖当前 victim（除非当前 victim 是 pipe_bomb*）。
+			 */
+			"CDirectorTacticalServices::GetClosestCharacterWhoIsIT"
+			{
+				"signature"		"CDirectorTacticalServices::GetClosestCharacterWhoIsIT"
+				"callconv"		"thiscall"
+				"return"		"cbaseentity"
+				"this"			"ignore"
+				"arguments"
+				{
+					"actor"
+					{
+						"type"	"cbaseentity"
+					}
+				}
+			}
+		}
+
+		"Signatures"
+		{
+			/**
+			 * Linux 服务器二进制：left4dead2/bin/server_srv.so
+			 * 版本：Version 2.2.4.3, Exe build 18:39:58 Jun 30 2026 (10097)
+			 * sha256：309867314bb22acbe23e37ec675fc4005e43cf02bce0b50e7fc0979ca02d27e4
+			 *
+			 * 符号取自该二进制的 .symtab（55,475 个符号），SourceMod 的 @symbol
+			 * 解析会直接读 .symtab 并加上模块加载基址，不受 ASLR/重定位影响。
+			 * 游戏更新后若符号缺失，用 re_bile/syms 工具重新核对地址再换签名。
+			 */
+			"NextBotManager::OnSound"
+			{
+				"library"		"server"
+				"linux"			"@_ZN14NextBotManager7OnSoundEP11CBaseEntityRK6VectorP9KeyValues"
+			}
+
+			"CDirectorTacticalServices::GetClosestCharacterWhoIsIT"
+			{
+				"library"		"server"
+				"linux"			"@_ZNK25CDirectorTacticalServices26GetClosestCharacterWhoIsITEPK20CBaseCombatCharacter"
+			}
+		}
+	}
+}

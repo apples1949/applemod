@@ -95,6 +95,7 @@
 
 #define PLUGIN_VERSION	"2.8.1"	//插件的版本.
 #define MAX_LENGTH		128		//字符串最大值.
+#define BAN_CONTACT_LINE	"有问题请加群563667216"	//封禁提示里额外显示的一行（放在第二行，避免封禁原因过长时被 255 字节上限截掉）.
 #define STEAM64_BASE "76561197960265728"	//普通账号 SteamID64 基址(0x01100001_00000000)，换算老 STEAM_X:Y:Z 用
 #define AUTH_IN_MAX 2048					//SQL IN 候选列表缓冲(5 个候选 × 128 字符 × 转义翻倍，留余量)
 
@@ -986,7 +987,7 @@ public void OnClientAuthorized(int client, const char[] auth)
 	/* 离线暂存里可能还有老格式(STEAM_X:Y:Z)的键，两种都查一遍再决定放不放行。 */
 	if (IsPendingBanned(sAuth) || (sSteam2[0] != '\0' && IsPendingBanned(sSteam2)))
 	{
-		KickClient(client, "你已被封禁.\n踢出原因:封禁记录正在同步.");
+		KickClient(client, "你已被封禁.\n%s\n踢出原因:封禁记录正在同步.", BAN_CONTACT_LINE);
 		return;
 	}
 
@@ -1207,7 +1208,7 @@ stock void HandleBanHit(const char[] auth, const char[] sHitAuth, int time, bool
 		if (write)
 			NotifyBanAction(iNotify, true, "该玩家已有永久封禁，本次未改动库记录: %s", sHitAuth);
 
-		KickEntity(auth, "你已被封禁.\n封禁时长:永久封禁.\n封禁时间:%s.\n封禁原因:%s", GetDateTime(iTimeStamp), sBanReason);
+		KickEntity(auth, "你已被封禁.\n%s\n封禁时长:永久封禁.\n封禁时间:%s.\n封禁原因:%s", BAN_CONTACT_LINE, GetDateTime(iTimeStamp), sBanReason);
 		return;
 	}
 
@@ -1221,8 +1222,8 @@ stock void HandleBanHit(const char[] auth, const char[] sHitAuth, int time, bool
 			return;
 		}
 
-		KickEntity(auth, "你已被封禁.\n剩余时长:%s.\n封禁时长:%s.\n封禁时间:%s.\n解封时间:%s.\n封禁原因:%s", 
-			StandardizeTime(iSurplus), StandardizeTime(iBanTime * 60), 
+		KickEntity(auth, "你已被封禁.\n%s\n剩余时长:%s.\n封禁时长:%s.\n封禁时间:%s.\n解封时间:%s.\n封禁原因:%s", 
+			BAN_CONTACT_LINE, StandardizeTime(iSurplus), StandardizeTime(iBanTime * 60), 
 			GetDateTime(iTimeStamp), GetDateTime(iTimeStamp + iBanTime * 60), sBanReason);
 		return;
 	}

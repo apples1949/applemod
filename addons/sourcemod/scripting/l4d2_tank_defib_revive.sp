@@ -7,12 +7,20 @@
  *
  * 接管除颤器复活效果（所有除颤器）：
  *   - 复活的生还者初始血量由 cvar 控制，默认 20（虚血模式）。
- *   - 复活后为黑白状态，倒地次数 = survivor_max_incapacitated_count。
+ *   - 复活后为黑白状态；实际倒地次数默认钳制为 max-1（l4d2_tank_defib_bw_safe=1），
+ *     致命伤先倒地，而不是"第三次"直接死亡。
  *   - 之后按间隔给血，默认每 3 秒 5 点，共 8 次；期间虚血不自然流失。
  *   - 回满后去掉黑白；中途打包/倒地默认停止后续回血。
  *   - 可在指定回血次数后把倒地次数改为目标值。
  *   - 复活后起身(到完全站立)期间豁免 Spitter 酸液伤害；
  *     若起身中被特殊感染者直接控住(扑倒/骑乘/拖拽/冲撞)，立即取消豁免。
+ *
+ * 1.8.2（修复：黑白期间被特感控住 / 伤害到倒地线时直接死亡）：
+ *   - 黑白只做视觉：l4d2_tank_defib_bw_safe=1（默认）时实际倒地次数钳制为
+ *     survivor_max_incapacitated_count-1，致命伤先倒地，而不是"第三次"直接死亡；
+ *   - 电击器复活的黑白期间被特感控住：取消黑白（视觉），并把倒地次数拉回安全值；
+ *   - 回满去黑白时同步清零倒地次数（此前只清视觉，实际仍是第三次 ->
+ *     黑白没了、下一次倒地却直接死亡）。
  *
  * 1.7/1.8（多人模式；多人判定 = survivor_limit >= l4d2_tank_defib_multi_min_survivors，默认 5）：
  *   - 坦克死亡时只要有生还者"已阵亡"：不再给存活生还者/地面发除颤器，
@@ -40,7 +48,7 @@
 #include <sdkhooks>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION		"1.8.1"
+#define PLUGIN_VERSION		"1.8.2"
 
 #define TEAM_SURVIVOR		2
 #define TEAM_INFECTED		3
@@ -85,6 +93,7 @@ ConVar g_cvTakeover;
 ConVar g_cvInitialHealth;
 ConVar g_cvInitialHealthType;
 ConVar g_cvInitialReviveCount;
+ConVar g_cvBwSafe;
 ConVar g_cvHealAmount;
 ConVar g_cvHealInterval;
 ConVar g_cvContinueOnInterrupt;
@@ -201,6 +210,7 @@ public void OnPluginStart()
 	g_cvInitialHealth			= CreateConVar("l4d2_tank_defib_initial_health", "20", "复活后的初始血量.", FCVAR_NOTIFY, true, 1.0, true, 100.0);
 	g_cvInitialHealthType		= CreateConVar("l4d2_tank_defib_initial_health_type", "0", "初始血量类型: 0=虚血(实血固定1,虚血=初始血量-1,总血量=初始血量), 1=实血.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvInitialReviveCount		= CreateConVar("l4d2_tank_defib_initial_revive_count", "2", "复活后的初始倒地次数: 0=未倒地状态,设置值不能超过survivor_max_incapacitated_count(运行时自动钳制),默认自动取最大倒地次数.", FCVAR_NOTIFY, true, 0.0, true, 100.0);
+	g_cvBwSafe					= CreateConVar("l4d2_tank_defib_bw_safe", "1", "黑白期间是否把实际倒地次数钳制为最大倒地次数-1: 1=致命伤先倒地(推荐, 避免第三次直接死亡), 0=旧行为(黑白=第三次, 致命伤直接死亡).", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_cvHealAmount				= CreateConVar("l4d2_tank_defib_heal_amount", "5", "复活后每次回血的血量,血量类型跟随初始血量类型.", FCVAR_NOTIFY, true, 0.0, true, 100.0);
 	g_cvHealInterval			= CreateConVar("l4d2_tank_defib_heal_interval", "3.0", "复活后每次回血的间隔(秒).", FCVAR_NOTIFY, true, 0.1, true, 60.0);
 	g_cvContinueOnInterrupt		= CreateConVar("l4d2_tank_defib_continue_on_interrupt", "0", "中途打包/倒地后是否继续回血并继续执行后续倒地次数设置: 0=停止, 1=继续.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
@@ -649,6 +659,37 @@ public void Event_SIControl(Event event, const char[] name, bool dontBroadcast)
 {
 	int victim = GetClientOfUserId(event.GetInt("victim"));
 	ClearSpitImmunity(victim);
+
+	// 1.8.2：电击器复活的黑白期间被特感控住 -> 取消黑白（视觉），并把倒地次数拉回安全值。
+	// 只清 m_bIsOnThirdStrike 而不动 m_currentReviveCount 会造成"黑白没了、实际还是第三次"，
+	// 被特感持续伤害到倒地线时会直接死亡（L4D2 源码：reviveCount >= max 时走死亡分支）。
+	if (victim > 0 && victim <= MaxClients && IsClientInGame(victim) && g_bHealing[victim]
+		&& GetEntProp(victim, Prop_Send, "m_bIsOnThirdStrike") != 0)
+	{
+		SetEntProp(victim, Prop_Send, "m_bIsOnThirdStrike", 0);
+		SetBlackWhiteOutline(victim, false);
+
+		int maxIncap = GetGameMaxIncap();
+		int reviveCount = GetEntProp(victim, Prop_Send, "m_currentReviveCount");
+		if (maxIncap > 0 && reviveCount >= maxIncap)
+		{
+			SetEntProp(victim, Prop_Send, "m_currentReviveCount", DefibNetReviveCount(reviveCount, maxIncap, true));
+		}
+	}
+}
+
+// 黑白视觉与实际倒地次数解耦：需要显示黑白时，实际倒地次数不超过 maxIncap-1，
+// 这样致命伤走"倒地"分支而不是"第三次直接死亡"分支。
+// 仅当 l4d2_tank_defib_bw_safe=1 时生效；=0 保持旧行为（黑白即第三次，倒地直接死亡）。
+int DefibNetReviveCount(int reviveCount, int maxIncap, bool bThirdStrike)
+{
+	if (bThirdStrike && g_cvBwSafe.BoolValue && maxIncap > 0)
+	{
+		int safe = maxIncap - 1;
+		if (safe < 0) safe = 0;
+		return (reviveCount > safe) ? safe : reviveCount;
+	}
+	return reviveCount;
 }
 
 public Action Timer_ApplyDefibState(Handle timer, int userid)
@@ -710,9 +751,10 @@ public Action Timer_HealTick(Handle timer, int userid)
 		{
 			reviveCountSet = maxIncap;
 		}
-		SetEntProp(client, Prop_Send, "m_currentReviveCount", reviveCountSet);
-		SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", maxIncap > 0 && reviveCountSet >= maxIncap ? 1 : 0);
-		SetBlackWhiteOutline(client, maxIncap > 0 && reviveCountSet >= maxIncap);
+		bool bThirdStrike = (maxIncap > 0 && reviveCountSet >= maxIncap);
+		SetEntProp(client, Prop_Send, "m_currentReviveCount", DefibNetReviveCount(reviveCountSet, maxIncap, bThirdStrike));
+		SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", bThirdStrike ? 1 : 0);
+		SetBlackWhiteOutline(client, bThirdStrike);
 		g_bReviveCountApplied[client] = true;
 	}
 
@@ -1472,9 +1514,11 @@ void StartHealing(int client)
 	}
 
 	// 倒地次数 + 黑白状态（倒地次数达到最大倒地次数时为黑白）
-	SetEntProp(client, Prop_Send, "m_currentReviveCount", initialReviveCount);
-	SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", maxIncap > 0 && initialReviveCount >= maxIncap ? 1 : 0);
-	SetBlackWhiteOutline(client, maxIncap > 0 && initialReviveCount >= maxIncap);
+	// 1.8.2：黑白只做视觉；实际倒地次数在 bw_safe=1 时钳制为 maxIncap-1，避免被伤害到倒地线直接死亡
+	bool bThirdStrike = (maxIncap > 0 && initialReviveCount >= maxIncap);
+	SetEntProp(client, Prop_Send, "m_currentReviveCount", DefibNetReviveCount(initialReviveCount, maxIncap, bThirdStrike));
+	SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", bThirdStrike ? 1 : 0);
+	SetBlackWhiteOutline(client, bThirdStrike);
 
 	if (!g_bHealing[client])
 	{
@@ -1493,9 +1537,10 @@ void StartHealing(int client)
 	if (g_bReviveCountApplied[client])
 	{
 		// 0 次回血后立即设置
-		SetEntProp(client, Prop_Send, "m_currentReviveCount", reviveCountSet);
-		SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", maxIncap > 0 && reviveCountSet >= maxIncap ? 1 : 0);
-		SetBlackWhiteOutline(client, maxIncap > 0 && reviveCountSet >= maxIncap);
+		bool bSetThirdStrike = (maxIncap > 0 && reviveCountSet >= maxIncap);
+		SetEntProp(client, Prop_Send, "m_currentReviveCount", DefibNetReviveCount(reviveCountSet, maxIncap, bSetThirdStrike));
+		SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", bSetThirdStrike ? 1 : 0);
+		SetBlackWhiteOutline(client, bSetThirdStrike);
 	}
 
 	if (g_iHealTotal[client] <= 0)
@@ -1546,6 +1591,21 @@ void FinishHealing(int client)
 	// 回满：去掉黑白，不再回血，虚血恢复自然流失
 	SetEntProp(client, Prop_Send, "m_bIsOnThirdStrike", 0);
 	SetBlackWhiteOutline(client, false);
+
+	// 1.8.2：移除黑白时必须同步处理倒地次数。
+	// 只清 m_bIsOnThirdStrike 会让玩家"看起来恢复了、实际仍是第三次"——下一次倒地直接死亡。
+	// 没有用 cvar 指定过倒地次数时，回满视为一次真正治疗，和游戏 TakeHealth 一样清零。
+	int maxIncap = GetGameMaxIncap();
+	int reviveCount = GetEntProp(client, Prop_Send, "m_currentReviveCount");
+	if (!g_bReviveCountApplied[client])
+	{
+		SetEntProp(client, Prop_Send, "m_currentReviveCount", 0);
+	}
+	else if (maxIncap > 0 && reviveCount >= maxIncap)
+	{
+		SetEntProp(client, Prop_Send, "m_currentReviveCount", DefibNetReviveCount(reviveCount, maxIncap, true));
+	}
+
 	SetEntPropFloat(client, Prop_Send, "m_healthBufferTime", GetGameTime());
 	ClearHealingState(client);
 }

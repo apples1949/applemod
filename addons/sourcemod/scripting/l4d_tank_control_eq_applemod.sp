@@ -2,7 +2,10 @@
 #pragma newdecls required
 
 #include <colors>
-#include <readyup>
+/* 不要 include <readyup>: 本插件一个 readyup API 都没用, 而 spcomp 1.12 默认定义 REQUIRE_PLUGIN,
+   任何 <插件.inc> 会被编成"必须存在"的库依赖。applemod/12v12/8v8 的插件清单里 readyup-applemod
+   比本插件晚加载, 结果本插件加载失败(Could not find required plugin "readyup") —— 坦克控制权
+   插件一缺席, 二控就退回引擎原版(交给他人/掉控变 AI)。 */
 #include <sourcemod>
 #include <left4dhooks>
 

@@ -10,7 +10,7 @@
 #include <sdktools>
 #include <left4dhooks>
 #include <multicolors>
-#define PLUGIN_VERSION "2.16-merged"
+#define PLUGIN_VERSION "2.17-merged"
 #define AUTOSPEC_IDS_MAX 512
 #define AFK_BLIP_SOUND "buttons/blip1.wav"
 // 聊天框同步节流间隔（秒）：中央 Hint 每秒刷新无所谓，聊天框每秒都刷就是刷屏
@@ -1453,6 +1453,15 @@ Action afkCheckThread(Handle timer)
 		{
 			// 还原期间不强制旁观、不踢人；解锁后给予完整倒计时。
 			if (!g_bRoundActive || !L4D_IsVersusMode() || g_bFixTeamShuffleRunning || GetClientTeam(i) == 0)
+			{
+				afkResetTimers(i);
+				continue;
+			}
+			// 免疫名单（l4d_specafk_immune_steamids / _ips / _names）里的玩家：
+			// 既不强制旁观，也不警告/踢出。原来免疫判断只在"已经是旁观"的踢人分支里，
+			// 在游戏中的免疫账号仍会被 AFK 逻辑压去旁观；这里补上"不旁观"。
+			// 放在 autospec 之前：同一账号同时出现在两个名单时，免疫优先（不旁观）。
+			if (IsImmuneSteamId(i) || IsImmuneIp(i) || IsImmuneName(i))
 			{
 				afkResetTimers(i);
 				continue;

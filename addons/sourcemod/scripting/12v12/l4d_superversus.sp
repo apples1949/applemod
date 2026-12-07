@@ -19,13 +19,22 @@ native bool IsInReady();
    （与上面 IsInReady 同一套处理，见 AskPluginLoad2 的 MarkNativeAsOptional）。 */
 native void SpecHud_TankHudDisable(int client);
 
+/* 可选依赖 builtinvotes 扩展（votes_applemod 就是用它发起投票的）。
+   原生投票界面和 SourceMod 的 Panel 抢同一块屏幕：投票期间 sihud 让位，
+   否则每秒一发的面板会把投票界面盖掉，玩家看不到/点不了投票。
+   优先只让"正在投票池里的玩家"让位（IsClientInBuiltinVotePool，较新的扩展才有）；
+   扩展里没有这个 native 时退化为"只要有投票就所有玩家都让位"。
+   该扩展不在时 native 保持未绑定，调用前一律用 SiHud_NativeAvailable 探一次。 */
+native bool IsBuiltinVoteInProgress();
+native bool IsClientInBuiltinVotePool(int client);
+
 #pragma semicolon 1; // Force strict semicolon mode.
 #pragma newdecls required; 
 
 // *********************************************************************************
 // CONSTANTS
 // *********************************************************************************
-#define PLUGIN_VERSION "2.6.2-12v12"
+#define PLUGIN_VERSION "2.6.3-12v12"
 #define CVAR_FLAGS			FCVAR_NOTIFY
 #define TEAM_SPECTATOR	               1
 #define TEAM_SURVIVOR	               2
@@ -233,6 +242,8 @@ bool g_bSiHudBossFlowNative = false;		// 坦克/女巫出生百分比位置（L4
 // left4dhooks.inc:321 把它标成 optional，必须先探再用。
 bool g_bSiHudTankPassNative = false;		// L4D2Direct_GetTankPassedCount
 bool g_bSiHudSpecHudNative = false;			// spechud_appledmod 的 SpecHud_TankHudDisable（关 tankhud）
+bool g_bSiHudBuiltinVoteNative = false;		// builtinvotes 的 IsBuiltinVoteInProgress（投票界面在场时让位）
+bool g_bSiHudBuiltinVotePoolNative = false;	// builtinvotes 的 IsClientInBuiltinVotePool（只让投票者让位）
 
 // ---------------------------------------------------------------------------
 // 生还者 bot 创建失败统计（见 SpawnSurvivorBotNextBot / NextBotNoteFailure）
@@ -613,6 +624,9 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	// spechud_appledmod 的坦克HUD 关闭接口：该插件未加载时该 native 保持未绑定
 	// （tankhud 关不掉而已，面板其它功能不受影响，调用处用 GetFeatureStatus 探过再调）
 	MarkNativeAsOptional("SpecHud_TankHudDisable");
+	// builtinvotes 扩展：投票界面在场时面板让位（扩展未装时这条分支自动跳过）
+	MarkNativeAsOptional("IsBuiltinVoteInProgress");
+	MarkNativeAsOptional("IsClientInBuiltinVotePool");
 	return APLRes_Success;
 }
 
@@ -2400,8 +2414,10 @@ bool AnySurvivorLeftSafeArea()
 //       所以玩家开着面板时画面是连续的；
 //     · 强制显示窗口里改成 0.25 秒重画一次（SIHUD_FORCE_REDRAW），这 2 秒里就算被别的面板
 //       顶掉也会在 0.25 秒内顶回来 —— 这是"离开安全区后只闪一下就再也不显示"的修法；
-//     · 发送前跳过"客户端正在看别的菜单"的人（GetClientMenu 非 None），
-//       绝不抢 readyup / 门锁 / 内置投票 / 其它插件的面板；
+//     · 发送前跳过"屏幕上已经有别的菜单/面板"的人：SourceMod 菜单用 GetClientMenu 探；
+//       引擎投票面板（builtinvotes）用 IsBuiltinVoteInProgress / IsClientInBuiltinVotePool 探。
+//       只有确认"这块是上一拍我们自己发的"才允许覆盖重发（2.6.3 起由面板回调维护，见
+//       SiHud_DummyHandler），绝不抢 readyup / 门锁 / 投票菜单 / 其它插件的面板；
 //     · 文本总预算 511 字节（Panel.TextRemaining），逐行裁剪且不切坏中文
 //       （SiHud_CopyPanelText 按 UTF-8 字符边界走，与 RU_CopyPanelText 同一套算法）。
 //   工具函数（SiHud_CopyPanelText / SiHud_GetFixedName / SiHud_DummyHandler）在本文件内
@@ -3433,6 +3449,8 @@ void SiHud_DrawFrame(bool bForce)
 
 	int clients[MAXPLAYERS + 1], count = 0;
 	float now = GetGameTime();
+	// builtinvotes 投票界面在场（一次查询即可，循环里复用）
+	bool bBuiltinVote = SiHud_BuiltinVoteActive();
 	for (int client = 1; client <= MaxClients; client++)
 	{
 		bool bForced = SiHud_IsForced(client, now);
@@ -3459,6 +3477,9 @@ void SiHud_DrawFrame(bool bForce)
 			g_fSiHudForceUntil[client] = 0.0;
 			continue;
 		}
+		// builtinvotes 投票界面正在这名玩家屏幕上（votes_applemod 的 !votes 投票）：
+		// 面板让位。引擎投票面板不是 SourceMod 菜单，GetClientMenu 探不到，只能问扩展。
+		if (bBuiltinVote && SiHud_ClientInBuiltinVote(client)) continue;
 		// D：坦克玩家的让位窗口内不显示（那 2 秒强制显示不受这里限制）
 		if (!bForced && SiHud_IsTankLocked(client)) continue;
 		clients[count++] = client;
@@ -3473,26 +3494,25 @@ void SiHud_DrawFrame(bool bForce)
 	for (int i = 0; i < count; i++)
 	{
 		int client = clients[i];
-		bool bForced = SiHud_IsForced(client, now);
 		MenuSource source = GetClientMenu(client);
 
 		// 外部菜单（SourceTV 等），连强制显示也不抢
 		if (source == MenuSource_External) continue;
 
-		if (!bForced)
-		{
-			// 显示时长（3 秒）比刷新间隔（1 秒）长，所以"屏幕上的面板是我们自己上一块"是常态：
-			// 这种情况允许覆盖重发，否则永远收不到刷新；别的菜单在显示时一律不抢。
-			bool ours = g_bSiHudSent[client] && (now - g_fSiHudLastSendAt[client]) < float(SIHUD_PANEL_SECONDS);
-			if ((source == MenuSource_Normal || source == MenuSource_RawPanel) && !ours)
-				continue;					// 别的插件的面板 / 内置投票还在显示，别抢
+		// 屏幕上已经有面板/菜单时，只有"确认这块是上一拍我们自己发的"才允许覆盖重发，
+		// 否则让位（强制显示路径也一样：投票菜单/管理员菜单的优先级高于本面板）。
+		// "是不是我们自己的"由 SiHud_DummyHandler 维护：我们的面板一旦被别的菜单顶掉，
+		// SourceMod 会回调 MenuAction_Cancel，回调里把 g_bSiHudSent 清成 false，
+		// 于是这里走 continue，不会再用每秒一发的面板把玩家刚打开的投票菜单盖掉。
+		bool ours = g_bSiHudSent[client] && (now - g_fSiHudLastSendAt[client]) < float(SIHUD_PANEL_SECONDS);
+		if ((source == MenuSource_Normal || source == MenuSource_RawPanel) && !ours)
+			continue;						// 别的插件的面板 / 投票界面还在显示，别抢
 
-			/* 2.5.22：这里**不再**用"面板提前消失 ⇒ 玩家自己关的"来反推 ESC。
-			   SourceMod 的 Panel 收到任何按键（按数字键切武器也算）都会被引擎关掉，
-			   按时间差判定必然误判 —— 玩家一按数字键就被当成"玩家自己关了面板"，
-			   开关被置关、本回合的自动显示也跟着一起废掉（玩家反馈的问题 3 / 问题 4）。
-			   现在按键只让这块窗口提前消失，下一秒刷新会原样重发；要关面板请用 !sihud。 */
-		}
+		/* 2.5.22：这里**不再**用"面板提前消失 ⇒ 玩家自己关的"来反推 ESC。
+		   SourceMod 的 Panel 收到任何按键（按数字键切武器也算）都会被引擎关掉，
+		   按时间差判定必然误判 —— 玩家一按数字键就被当成"玩家自己关了面板"，
+		   开关被置关、本回合的自动显示也跟着一起废掉（玩家反馈的问题 3 / 问题 4）。
+		   现在按键只让这块窗口提前消失，下一秒刷新会原样重发；要关面板请用 !sihud。 */
 
 		g_bSiHudSent[client] = panel.Send(client, SiHud_DummyHandler, SIHUD_PANEL_SECONDS);
 		if (g_bSiHudSent[client]) g_fSiHudLastSendAt[client] = now;
@@ -3501,16 +3521,24 @@ void SiHud_DrawFrame(bool bForce)
 }
 
 // ------------------------------------------------------------------------
-// 面板回调：故意什么都不做（与 readyup / spechud 的 Dummy 回调同一套语义）
-//   2.5.22 起不再从回调里判断"玩家把面板关了"：
+// 面板回调：2.5.22 起不再从回调里判断"玩家把面板关了"：
 //     · MenuCancel_Exit / ExitBack —— 按 ESC 与按数字键都落到这里，两者分不开，
 //       而玩家按数字键（切武器）是常规操作，不能因此把面板开关置关（问题 3）；
 //     · Interrupted / Timeout / Disconnected —— 被别的面板顶掉 / 3 秒显示时长到期，
 //       本来就是我们每秒重发的一部分。
 //   开关完全交给 !sihud（Cmd_SiHud）；按键只让这块窗口提前消失，下一秒刷新重发。
+//
+//   2.6.3：MenuAction_Cancel 现在唯一的作用是把 g_bSiHudSent 清成 false ——
+//   面板被别的菜单顶掉（MenuCancel_Interrupted）或被按键/超时关掉后，下一拍刷新
+//   会按 GetClientMenu 判定"别的菜单在场"而让位，不再靠"上一拍刚发过"的时间窗去覆盖。
+//   这是"开着 !sihud 时打不开投票菜单/投票界面"的根因修复。
 // ------------------------------------------------------------------------
 int SiHud_DummyHandler(Handle menu, MenuAction action, int param1, int param2)
 {
+	if (action == MenuAction_Cancel && param1 > 0 && param1 <= MaxClients)
+	{
+		g_bSiHudSent[param1] = false;
+	}
 	return 0;
 }
 
@@ -4172,6 +4200,9 @@ void SiHud_CheckNatives()
 		&& SiHud_NativeAvailable("L4D2Direct_GetVSWitchToSpawnThisRound");
 	// spechud_appledmod 的坦克HUD 关闭接口（不在场就关不掉 tankhud，面板其它功能不受影响）
 	g_bSiHudSpecHudNative = SiHud_NativeAvailable("SpecHud_TankHudDisable");
+	// builtinvotes 扩展：投票界面在场时让位（不在场时这条分支恒为 false）
+	g_bSiHudBuiltinVoteNative = SiHud_NativeAvailable("IsBuiltinVoteInProgress");
+	g_bSiHudBuiltinVotePoolNative = g_bSiHudBuiltinVoteNative && SiHud_NativeAvailable("IsClientInBuiltinVotePool");
 	// 2.6.1：一控/二控首选读引擎的传克次数（与 spechud 的 tankhud 同源）；不可用时退回自己的段数跟踪
 	g_bSiHudTankPassNative = SiHud_NativeAvailable("L4D2Direct_GetTankPassedCount");
 
@@ -4188,6 +4219,22 @@ bool SiHud_ReadyUpActive()
 {
 	if (!g_bSiHudReadyUpNative) return false;
 	return IsInReady();
+}
+
+// 原生投票界面（builtinvotes）是否正在显示。
+// 引擎的投票面板不是 SourceMod 菜单，GetClientMenu() 探不到它，只能问 builtinvotes 扩展。
+bool SiHud_BuiltinVoteActive()
+{
+	if (!g_bSiHudBuiltinVoteNative) return false;
+	return IsBuiltinVoteInProgress();
+}
+
+// 这名玩家是不是当前投票的投票人（屏幕上正显示投票界面）。
+// 扩展较旧、没有 IsClientInBuiltinVotePool 时退回 true = 有投票就所有玩家都让位。
+bool SiHud_ClientInBuiltinVote(int client)
+{
+	if (!g_bSiHudBuiltinVotePoolNative) return true;
+	return IsClientInBuiltinVotePool(client);
 }
 
 bool SiHud_NativeAvailable(const char[] name)

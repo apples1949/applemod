@@ -35,6 +35,15 @@ enum VoteBroadcast
 	VoteBroadcast_Team,		// 仅投票发起者所在阵营
 }
 
+// 投票资格范围: 决定谁可以投票、用哪套门槛.
+// 处罚投票按"发起者与目标的队伍关系"分圈, 与选择什么理由无关.
+enum VoteScope
+{
+	VoteScope_Public,		// 公共事务: 沿用旧规则(全体有资格者, 未投票=反对, 51%)
+	VoteScope_TeamOnly,		// 同队处罚: 目标所在队伍(排除目标), 60%/60% + 本队过半
+	VoteScope_VictimTeam,	// 跨队处罚: 发起者所在队伍(排除目标), 50%/66.7%
+}
+
 enum voteType
 {
 	None,
@@ -62,6 +71,11 @@ enum struct VoteContext
     int targetUserId;
     int penaltySeconds;
     float requiredPercent;
+    VoteScope scope;
+    int eligibleTeam;
+    int eligibleCount;
+    float requiredQuorum;
+    float requiredApproval;
     char targetName[MAX_NAME_LENGTH];
     char targetSteamId[32];
     char mapName[PLATFORM_MAX_PATH];
@@ -113,6 +127,9 @@ ConVar g_hCvarPlayerLimit;
 ConVar g_hKickImmueAccess;
 ConVar hforcespectate_penalty;
 ConVar hvotedelay_time;
+// 处罚投票门槛(同队/跨队分开)
+ConVar g_hQuorumTeam, g_hApprovalTeam, g_hQuorumCross, g_hApprovalCross;
+ConVar g_hPunishMinYes, g_hMinEligibleTeam, g_hMinEligibleCross;
 
 int	 g_iCvarPlayerLimit;
 float g_fLimit;
@@ -121,6 +138,11 @@ bool g_bEnable, g_bVotensKickED, g_bVotensForceSpectateED, g_bVotenForceDelLobby
 char g_sKickImmueAccesslvl[16];
 int	 iforcespectate_penalty;
 int	 ivotedelay_time;
+float g_fQuorumTeam = 0.60, g_fApprovalTeam = 0.60;
+float g_fQuorumCross = 0.50, g_fApprovalCross = 0.6667;
+int   g_iPunishMinYes = 3;
+int   g_iMinEligibleTeam = 5;
+int   g_iMinEligibleCross = 6;
 
 int	 g_iCount;
 char g_sMapinfo[MAX_CAMPAIGN_LIMIT][MAX_NAME_LENGTH];
@@ -165,7 +187,7 @@ public Plugin myinfo =
 	name		= "Votes AppleMod",
 	author		= "apples1949",
 	description = "Votes Commands (builtinvotes)",
-	version		= "1.2.2",	//1.2.2: 设置谁玩坦克的候选列表加入发起者自己；1.2.1: votesmap 兼容引擎 mission 代号 L4D2C5 / #L4D360UI_CampaignName_C5
+	version		= "1.3.0",	//1.3.0: 处罚投票分圈(同队60%/60%+本队过半, 跨队50%/66.7%), 未投票=弃权, 小模式人数不足关闭, 门槛ConVar化; 1.2.3: 踢人/强制旁观时被投票者没有投票权；新增 sm_votepass 管理员强制通过；开局提示改为"请通过!votes投票进行游戏投票"；1.2.2: 设置谁玩坦克的候选列表加入发起者自己；1.2.1: votesmap 兼容引擎 mission 代号 L4D2C5 / #L4D360UI_CampaignName_C5
 	url			= "https://github.com/apples1949/l4dplugins"
 };
 
@@ -189,6 +211,8 @@ public void OnPluginStart()
 	RegConsoleCmd("votesmap", Command_VotesMap, "votesmap <地图名|战役序号|关键字> - 直接发起更换到指定地图的投票");
 	RegAdminCmd("sm_restartmap", CommandRestartMap, ADMFLAG_CHANGEMAP, "sm_restartmap - changelevels to the current map");
 	RegAdminCmd("sm_rs", CommandRestartMap, ADMFLAG_CHANGEMAP, "sm_restartmap - changelevels to the current map");
+	// 管理员强制通过当前投票(generic 权限, 可用 admin_overrides.cfg 单独覆盖)
+	RegAdminCmd("sm_votepass", Command_ForceVotePass, ADMFLAG_GENERIC, "sm_votepass - 强制通过当前正在进行的投票");
 
 	//l4d2_callvote 用 LibraryExists("votes_applemod") 判断投票后端在不在, 不在就退回"已禁用"提示.
 	RegPluginLibrary("votes_applemod");
@@ -211,6 +235,14 @@ public void OnPluginStart()
 	g_hKickImmueAccess	   = CreateConVar("l4d_VotesKick_immue_access_flag", "z", "有这些标识的玩家不会被投票踢出以及强制旁观(无内容=所有人, -1:没有人)", FCVAR_NOTIFY);
 	hforcespectate_penalty = CreateConVar("l4d_forcespectate_penalty", "10", "强制旁观多久才能重新加入队伍", FCVAR_NOTIFY);
 	hvotedelay_time		   = CreateConVar("l4d_votedelay_time", "30", "多长时间才能发起新投票", FCVAR_NOTIFY);
+	// 处罚投票门槛: 参与率=实际投票人数/有资格人数; 同意率=同意/实际投票
+	g_hQuorumTeam		   = CreateConVar("sm_votes_team_quorum", "0.60", "同队处罚投票最低参与率", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hApprovalTeam		   = CreateConVar("sm_votes_team_approval", "0.60", "同队处罚投票最低同意率", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hQuorumCross		   = CreateConVar("sm_votes_cross_quorum", "0.50", "跨队处罚投票最低参与率", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hApprovalCross	   = CreateConVar("sm_votes_cross_approval", "0.6667", "跨队处罚投票最低同意率", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hPunishMinYes		   = CreateConVar("sm_votes_punish_min_yes", "3", "处罚投票最少同意票数(防止1~2人踢人)", FCVAR_NOTIFY, true, 1.0, true, 64.0);
+	g_hMinEligibleTeam	   = CreateConVar("sm_votes_punish_min_eligible_team", "5", "同队处罚投票最少可投票人数, 低于则关闭(1v1~4v4默认关闭)", FCVAR_NOTIFY, true, 0.0, true, 64.0);
+	g_hMinEligibleCross	   = CreateConVar("sm_votes_punish_min_eligible_cross", "6", "跨队处罚投票最少可投票人数, 低于则关闭(1v1~4v4默认关闭)", FCVAR_NOTIFY, true, 0.0, true, 64.0);
 
 	HookEvent("round_start", event_Round_Start);
 	HookEvent("map_transition", event_Map_Transition, EventHookMode_PostNoCopy);	   // 战役过关: 服务器即将切换下一关
@@ -234,6 +266,13 @@ public void OnPluginStart()
 	g_hKickImmueAccess.AddChangeHook(ConVarChanged_Cvars);
 	hforcespectate_penalty.AddChangeHook(ConVarChanged_Cvars);
 	hvotedelay_time.AddChangeHook(ConVarChanged_Cvars);
+	g_hQuorumTeam.AddChangeHook(ConVarChanged_Cvars);
+	g_hApprovalTeam.AddChangeHook(ConVarChanged_Cvars);
+	g_hQuorumCross.AddChangeHook(ConVarChanged_Cvars);
+	g_hApprovalCross.AddChangeHook(ConVarChanged_Cvars);
+	g_hPunishMinYes.AddChangeHook(ConVarChanged_Cvars);
+	g_hMinEligibleTeam.AddChangeHook(ConVarChanged_Cvars);
+	g_hMinEligibleCross.AddChangeHook(ConVarChanged_Cvars);
 
 	//AutoExecConfig(true, "votes_applemod");
 }
@@ -262,6 +301,13 @@ void GetCvars()
 	g_hKickImmueAccess.GetString(g_sKickImmueAccesslvl, sizeof(g_sKickImmueAccesslvl));
 	iforcespectate_penalty = hforcespectate_penalty.IntValue;
 	ivotedelay_time		   = hvotedelay_time.IntValue;
+	g_fQuorumTeam		   = g_hQuorumTeam.FloatValue;
+	g_fApprovalTeam		   = g_hApprovalTeam.FloatValue;
+	g_fQuorumCross		   = g_hQuorumCross.FloatValue;
+	g_fApprovalCross	   = g_hApprovalCross.FloatValue;
+	g_iPunishMinYes		   = g_hPunishMinYes.IntValue;
+	g_iMinEligibleTeam	   = g_hMinEligibleTeam.IntValue;
+	g_iMinEligibleCross	   = g_hMinEligibleCross.IntValue;
 }
 
 // 判断对局是否已开始(替代原插件中的 readyup g_enb 判断)
@@ -360,8 +406,7 @@ public Action g_hTimerAnnounce(Handle timer, any client)
 {
 	if ((client = GetClientOfUserId(client)) && IsClientInGame(client))
 	{
-		CPrintToChat(client, "[{olive}VOTE{default}]{green}游戏自带投票已禁用! 你可以使用指令!votes进行以下投票:开关全体语音 重置地图 开始新图 强制踢出玩家或强制玩家旁观");	//聊天窗提示.
-		CPrintToChat(client, "[{olive}VOTE{default}]{green}对了,如果有新手不会F1开始游戏,你也可以投票强制开始游戏哦!");
+		CPrintToChat(client, "[{olive}VOTE{default}]{green}请通过!votes投票进行游戏投票");
 	}
 	return Plugin_Continue;
 }
@@ -650,7 +695,7 @@ void EscapeAndFormat(char[] buffer, int maxlength, const char[] format, const ch
 	Format(buffer, maxlength, format, sEscaped);
 }
 
-bool StartVote(int client, voteType type, const char[] argument, const char[] passText, VoteBroadcast broadcast, BuiltinVoteType builtinType = BuiltinVoteType_Custom_YesNo, int targetUserId = 0, const char[] targetName = "", const char[] targetSteamId = "", const char[] mapName = "")
+bool StartVote(int client, voteType type, const char[] argument, const char[] passText, VoteBroadcast broadcast, BuiltinVoteType builtinType = BuiltinVoteType_Custom_YesNo, int targetUserId = 0, const char[] targetName = "", const char[] targetSteamId = "", const char[] mapName = "", VoteScope scope = VoteScope_Public, int eligibleTeam = 0, float requiredQuorum = 0.0, float requiredApproval = 0.0)
 {
     if (!TestVoteDelay(client) || !CanStartVotes(client)) return false;
 
@@ -664,9 +709,27 @@ bool StartVote(int client, voteType type, const char[] argument, const char[] pa
 	int[] iPlayers = new int[MaxClients];
 	int  iNumPlayers;
 
+	// 被投票处罚的玩家(踢出 / 强制旁观)不参与投票:
+	// builtinvotes 只会把投票界面发给这里列出的玩家, 不放进 iPlayers 就等于没有投票权
+	// (即使用控制台手敲 Vote Yes/No 也不在投票池里).
+	// 只对"针对某名玩家"的处罚投票生效; setTank 的目标是受益人, 仍保留投票权.
+	int  iTarget	   = (targetUserId > 0) ? GetClientOfUserId(targetUserId) : 0;
+	bool bTargetNoVote = (type == kick || type == forcespectate);
+
 	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (!IsClientInGame(i) || IsFakeClient(i)) continue;
+		if (bTargetNoVote && i == iTarget) continue;
+
+		// 处罚投票按资格范围筛选: 同队=目标所在队, 跨队=发起者所在队;
+		// 对方队伍与旁观不进入投票池, 也不显示投票界面.
+		if (scope != VoteScope_Public)
+		{
+			if (GetClientTeam(i) != eligibleTeam) continue;
+			if (i == iTarget) continue;
+			iPlayers[iNumPlayers++] = i;
+			continue;
+		}
 
 		switch (broadcast)
 		{
@@ -692,6 +755,17 @@ bool StartVote(int client, voteType type, const char[] argument, const char[] pa
 		return false;
 	}
 
+	// 小模式保护: 可投票人数不足时关闭处罚投票(1v1~4v4 默认关闭)
+	if (scope != VoteScope_Public)
+	{
+		int iMinEligible = (scope == VoteScope_TeamOnly) ? g_iMinEligibleTeam : g_iMinEligibleCross;
+		if (iMinEligible > 0 && iNumPlayers < iMinEligible)
+		{
+			CPrintToChat(client, "[{olive}VOTE{default}]当前模式可参与投票的真人玩家不足{green}%d{default}人，处罚投票已关闭（请联系管理员处理）", iMinEligible);
+			return false;
+		}
+	}
+
 
 
 	g_hVote = CreateBuiltinVote(VoteActionHandler, builtinType, BuiltinVoteAction_Cancel | BuiltinVoteAction_End);
@@ -706,6 +780,28 @@ bool StartVote(int client, voteType type, const char[] argument, const char[] pa
     g_ActiveVote.targetUserId = targetUserId;
     g_ActiveVote.penaltySeconds = (iforcespectate_penalty > 0) ? iforcespectate_penalty : 0;
     g_ActiveVote.requiredPercent = g_fLimit;
+    g_ActiveVote.scope = scope;
+    g_ActiveVote.eligibleTeam = eligibleTeam;
+    g_ActiveVote.eligibleCount = iNumPlayers;
+    g_ActiveVote.requiredQuorum = requiredQuorum;
+    g_ActiveVote.requiredApproval = (requiredApproval > 0.0) ? requiredApproval : g_fLimit;
+
+	// 处罚投票: 把"谁投票、要多少票"直接写进聊天, 避免玩家看不懂结果
+	if (scope != VoteScope_Public)
+	{
+		int iNeedCast = RoundToCeil(float(iNumPlayers) * requiredQuorum);
+		if (iNeedCast < 1) iNeedCast = 1;
+		int iNeedYes = RoundToCeil(float(iNeedCast) * g_ActiveVote.requiredApproval);
+		if (iNeedYes < g_iPunishMinYes) iNeedYes = g_iPunishMinYes;
+		if (scope == VoteScope_TeamOnly)
+		{
+			int iMajority = (iNumPlayers / 2) + 1;
+			if (iNeedYes < iMajority) iNeedYes = iMajority;
+		}
+		CPrintToChatAll("[{olive}VOTE{default}]本投票仅由{green}%s队{default}裁决：至少{green}%d/%d{default}人参与、至少{green}%d{default}票同意(同意率需{green}%d%%{default})",
+			(eligibleTeam == L4D_TEAM_INFECTED) ? "感染者" : "生还者",
+			iNeedCast, iNumPlayers, iNeedYes, RoundToNearest(100.0 * g_ActiveVote.requiredApproval));
+	}
     strcopy(g_ActiveVote.targetName, sizeof(g_ActiveVote.targetName), targetName);
     strcopy(g_ActiveVote.targetSteamId, sizeof(g_ActiveVote.targetSteamId), targetSteamId);
     strcopy(g_ActiveVote.mapName, sizeof(g_ActiveVote.mapName), mapName);
@@ -759,32 +855,141 @@ public void VoteActionHandler(Handle vote, BuiltinVoteAction action, int param1,
 public void VoteResultHandler(Handle vote, int num_votes, int num_clients, const int[][] client_info, int num_items, const int[][] item_info)
 {
 	if (vote != g_hVote || !g_bVoteBusy || g_bMapEnding) return;
-	int iYesVotes;
-	for (int i = 0; i < num_items; i++)
+
+	// 逐客户端统计同意/反对: client_info 里 item == -1 表示未投票(弃权)
+	int iYes = 0;
+	int iNo  = 0;
+	for (int i = 0; i < num_clients; i++)
 	{
-		if (item_info[i][BUILTINVOTEINFO_ITEM_INDEX] == BUILTINVOTES_VOTE_YES)
-		{
-			iYesVotes = item_info[i][BUILTINVOTEINFO_ITEM_VOTES];
-		}
+		int iItem = client_info[i][BUILTINVOTEINFO_CLIENT_ITEM];
+		if (iItem == BUILTINVOTES_VOTE_YES) iYes++;
+		else if (iItem == BUILTINVOTES_VOTE_NO) iNo++;
 	}
 
 	BeginVoteCooldown(ivotedelay_time);
 
-	// 未投票的玩家视作反对, 分母为全部可投票人数(num_clients), 而非实际投票人数(num_votes)
-	float percent = (num_clients > 0) ? (float(iYesVotes) / float(num_clients)) : 0.0;
+	bool bPass = false;
 
-	if (num_clients > 0 && FloatCompare(percent, g_ActiveVote.requiredPercent) >= 0)
+	if (g_ActiveVote.scope == VoteScope_Public)
 	{
-		CPrintToChatAll("[{olive}VOTE{default}]{lightgreen}投票通过 {default}(同意：{green}%d%%{default}, 同意票：{green}%i/%i{default})", RoundToNearest(100.0 * percent), iYesVotes, num_clients);
+		// 公共事务保持原规则: 未投票=反对, 分母为全部可投票人数
+		float percent = (num_clients > 0) ? (float(iYes) / float(num_clients)) : 0.0;
+		bPass = (num_clients > 0 && FloatCompare(percent, g_ActiveVote.requiredPercent) >= 0);
+
+		if (bPass)
+		{
+			CPrintToChatAll("[{olive}VOTE{default}]{lightgreen}投票通过 {default}(同意：{green}%d%%{default}, 同意票：{green}%i/%i{default})",
+				RoundToNearest(100.0 * percent), iYes, num_clients);
+		}
+		else
+		{
+			CPrintToChatAll("[{olive}VOTE{default}]{lightgreen}投票未通过 {default}至少需要{green}%d%%{default}的玩家同意。(同意： {green}%d%%{default}, 同意票： {green}%i/%i {default})",
+				RoundToNearest(100.0 * g_ActiveVote.requiredPercent), RoundToNearest(100.0 * percent), iYes, num_clients);
+		}
+	}
+	else
+	{
+		// 处罚投票: 分母=实际投票人数(未投票=弃权); 参与率 + 同意率 + 最少同意票 + 同队过半
+		int iCast = iYes + iNo;
+		int iEligible = g_ActiveVote.eligibleCount;
+		float turnout  = (iEligible > 0) ? float(iCast) / float(iEligible) : 0.0;
+		float approval = (iCast > 0) ? float(iYes) / float(iCast) : 0.0;
+
+		bool bQuorumOk   = (turnout + 0.0001 >= g_ActiveVote.requiredQuorum);
+		bool bApprovalOk = (approval + 0.0001 >= g_ActiveVote.requiredApproval);
+		bool bMinYesOk   = (iYes >= g_iPunishMinYes);
+		bool bMajorityOk = true;
+		int  iMajority   = 0;
+		if (g_ActiveVote.scope == VoteScope_TeamOnly)
+		{
+			iMajority   = (iEligible / 2) + 1;
+			bMajorityOk = (iYes >= iMajority);
+		}
+
+		bPass = (bQuorumOk && bApprovalOk && bMinYesOk && bMajorityOk);
+
+		if (bPass)
+		{
+			CPrintToChatAll("[{olive}VOTE{default}]{lightgreen}投票通过 {default}(参与 {green}%d/%d=%d%%{default}, 同意 {green}%d/%d=%d%%{default})",
+				iCast, iEligible, RoundToNearest(100.0 * turnout), iYes, iCast, RoundToNearest(100.0 * approval));
+		}
+		else
+		{
+			char sReason[96];
+			if (!bQuorumOk)
+			{
+				Format(sReason, sizeof(sReason), "参与不足 %d/%d (%d%% < %d%%)",
+					iCast, iEligible, RoundToNearest(100.0 * turnout), RoundToNearest(100.0 * g_ActiveVote.requiredQuorum));
+			}
+			else if (!bMinYesOk || !bMajorityOk)
+			{
+				Format(sReason, sizeof(sReason), "同意票不足 %d 票%s",
+					iYes, (g_ActiveVote.scope == VoteScope_TeamOnly) ? "（需本队过半）" : "");
+			}
+			else
+			{
+				Format(sReason, sizeof(sReason), "同意率不足 %d%% < %d%%",
+					RoundToNearest(100.0 * approval), RoundToNearest(100.0 * g_ActiveVote.requiredApproval));
+			}
+
+			CPrintToChatAll("[{olive}VOTE{default}]{lightgreen}投票未通过 {default}%s{default} (参与 {green}%d/%d{default}, 同意 {green}%d/%d{default})",
+				sReason, iCast, iEligible, iYes, iCast);
+		}
+	}
+
+	if (bPass)
+	{
 		DisplayBuiltinVotePass(vote, g_ActiveVote.passText);
 		g_hActionTimer = CreateTimer(3.0, COLD_DOWN, g_iVoteGeneration, TIMER_FLAG_NO_MAPCHANGE);
 	}
 	else
 	{
-		CPrintToChatAll("[{olive}VOTE{default}]{lightgreen}投票未通过 {default}至少需要{green}%d%%{default}的玩家同意。(同意： {green}%d%%{default}, 同意票： {green}%i/%i {default})", RoundToNearest(100.0 * g_ActiveVote.requiredPercent), RoundToNearest(100.0 * percent), iYesVotes, num_clients);
 		DisplayBuiltinVoteFail(vote, BuiltinVoteFail_Loses);
 		ClearVoteExecution();
 	}
+}
+
+// ====================================================
+// 管理员: 强制通过当前投票
+// ====================================================
+// 只对"本插件发起且正在进行中"的投票生效. 走的是和玩家投到通过阈值完全相同的
+// 执行链路: 先上投票冷却 -> 显示通过界面 -> 3 秒后由 COLD_DOWN 执行实际动作,
+// 因此踢人/旁观/换图等所有投票类型都不需要单独处理.
+public Action Command_ForceVotePass(int client, int args)
+{
+	if (!g_bVoteBusy || g_hVote == null || !IsBuiltinVoteInProgress())
+	{
+		ReplyToCommand(client, "[VOTE] 当前没有正在进行的投票");
+		return Plugin_Handled;
+	}
+
+	if (g_bMapEnding)
+	{
+		ReplyToCommand(client, "[VOTE] 地图正在过关, 本次投票已失效");
+		return Plugin_Handled;
+	}
+
+	if (client > 0)
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}以管理员身份强制通过了本次投票", client);
+		LogMessage("%N 强制通过投票: 类型=%d, 目标=%s, 内容=%s",
+			client, view_as<int>(g_ActiveVote.type), g_ActiveVote.targetName, g_ActiveVote.passText);
+	}
+	else
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]服务器控制台强制通过了本次投票");
+		LogMessage("服务器控制台强制通过投票: 类型=%d, 目标=%s, 内容=%s",
+			view_as<int>(g_ActiveVote.type), g_ActiveVote.targetName, g_ActiveVote.passText);
+	}
+
+	BeginVoteCooldown(ivotedelay_time);
+	DisplayBuiltinVotePass(g_hVote, g_ActiveVote.passText);
+
+	// 与 VoteResultHandler 的通过分支保持一致: 3 秒后执行; 期间换图/取消由 generation 拦掉.
+	delete g_hActionTimer;
+	g_hActionTimer = CreateTimer(3.0, COLD_DOWN, g_iVoteGeneration, TIMER_FLAG_NO_MAPCHANGE);
+
+	return Plugin_Handled;
 }
 
 // ====================================================
@@ -1515,6 +1720,31 @@ bool StartPunishVote(int client, const char[] sReason)
 	if (!TestVoteDelay(client)) return false;
 	if (!CanStartVotes(client)) return false;
 
+	// 处罚投票分圈: 同队=目标所在队, 跨队=发起者所在队; 与选择的理由无关.
+	bool bCross = (GetClientTeam(client) != GetClientTeam(player));
+	int iEligibleTeam = bCross ? GetClientTeam(client) : GetClientTeam(player);
+	int iMinEligible  = bCross ? g_iMinEligibleCross : g_iMinEligibleTeam;
+
+	// 人数下限提前拦: 避免玩家走完菜单才被告知人数不足
+	int iEligibleHumans = 0;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || IsFakeClient(i)) continue;
+		if (GetClientTeam(i) != iEligibleTeam) continue;
+		if (i == player) continue;
+		iEligibleHumans++;
+	}
+	if (iMinEligible > 0 && iEligibleHumans < iMinEligible)
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]当前模式可参与投票的真人玩家不足{green}%d{default}人，处罚投票已关闭（请联系管理员处理）", iMinEligible);
+		return false;
+	}
+
+	float fQuorum   = bCross ? g_fQuorumCross : g_fQuorumTeam;
+	float fApproval = bCross ? g_fApprovalCross : g_fApprovalTeam;
+	char sTeamName[16];
+	strcopy(sTeamName, sizeof(sTeamName), (iEligibleTeam == L4D_TEAM_INFECTED) ? "感染者" : "生还者");
+
 	char sTargetName[MAX_NAME_LENGTH];
 	GetClientName(player, sTargetName, sizeof(sTargetName));
 
@@ -1541,14 +1771,14 @@ bool StartPunishVote(int client, const char[] sReason)
 
 	if (iAction == PUNISH_KICK)
 	{
-		LogMessage("%N(%s) 发起投票: 踢出 %s(%s), 理由: %s", client, sSteamId, sTargetName, sTargetSteamId, sReason);	   //紀錄在log文件
-		CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}发起投票: {blue}踢出 %s {default}(理由:{olive}%s{default}), 所有玩家都可以参与投票", client, sTargetName, sReason);
-		return StartVote(client, kick, sArgument, sPassText, VoteBroadcast_All, BuiltinVoteType_Custom_YesNo, iTargetUid, sTargetName, sTargetSteamId);
+		LogMessage("%N(%s) 发起投票: 踢出 %s(%s), 理由: %s, 类型: %s, 资格队伍: %s", client, sSteamId, sTargetName, sTargetSteamId, sReason, bCross ? "跨队" : "同队", sTeamName);	   //紀錄在log文件
+		CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}发起投票: {blue}踢出 %s {default}(理由:{olive}%s{default}), 本次为%s处罚, 仅{green}%s队{default}可以参与投票", client, sTargetName, sReason, bCross ? "跨队" : "同队", sTeamName);
+		return StartVote(client, kick, sArgument, sPassText, VoteBroadcast_All, BuiltinVoteType_Custom_YesNo, iTargetUid, sTargetName, sTargetSteamId, "", bCross ? VoteScope_VictimTeam : VoteScope_TeamOnly, iEligibleTeam, fQuorum, fApproval);
 	}
 
-	LogMessage("%N(%s) 发起投票: 强制玩家 %s 旁观, 理由: %s", client, sSteamId, sTargetName, sReason);	   //紀錄在log文件
-	CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}发起投票: {blue}强制玩家 %s 旁观{default}(理由:{olive}%s{default}), 所有玩家都可以参与投票", client, sTargetName, sReason);
-	return StartVote(client, forcespectate, sArgument, sPassText, VoteBroadcast_All, BuiltinVoteType_Custom_YesNo, iTargetUid, sTargetName, sTargetSteamId);
+	LogMessage("%N(%s) 发起投票: 强制玩家 %s 旁观, 理由: %s, 类型: %s, 资格队伍: %s", client, sSteamId, sTargetName, sReason, bCross ? "跨队" : "同队", sTeamName);	   //紀錄在log文件
+	CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}发起投票: {blue}强制玩家 %s 旁观{default}(理由:{olive}%s{default}), 本次为%s处罚, 仅{green}%s队{default}可以参与投票", client, sTargetName, sReason, bCross ? "跨队" : "同队", sTeamName);
+	return StartVote(client, forcespectate, sArgument, sPassText, VoteBroadcast_All, BuiltinVoteType_Custom_YesNo, iTargetUid, sTargetName, sTargetSteamId, "", bCross ? VoteScope_VictimTeam : VoteScope_TeamOnly, iEligibleTeam, fQuorum, fApproval);
 }
 
 // 清掉该玩家的处罚菜单/聊天输入状态(断线、换图、放弃菜单、投票已发起时都要清)

@@ -115,6 +115,13 @@ int   g_iCamera[MAXSIZE] = { -1, ... };   // point_viewcontrol 实体引用
 int   g_iButtons[MAXSIZE];                // 上一帧原始按键（自己做边沿）
 int   g_iSeqWant[MAXSIZE] = { -1, ... };  // 上帧写入的运行时序列
 int   g_iStomp[MAXSIZE];                  // 序列被 AI 顶掉的次数（诊断）
+int   g_iSeqOverride[MAXSIZE] = { -1, ... }; // 测试用：强制 anim_witch 表索引
+float g_fOverrideUntil[MAXSIZE];          // 强制动画的到期时间
+
+Handle g_hScanTimer;
+int   g_iScanClient = -1;
+int   g_iScanTo;
+int   g_iScanStep;
 
 bool  g_bControl[MAXSIZE];
 bool  g_bPoseSit[MAXSIZE];
@@ -162,12 +169,14 @@ ConVar g_hTPHeight;
 ConVar g_hTPSitDrop;
 ConVar g_hHint;
 ConVar g_hDebug;
+ConVar g_hChat;
 ConVar g_hSeqBase;
 
 bool  g_bWanderBackup;
 bool  g_bLadder;
 bool  g_bThirdPerson = true;
 bool  g_bHintOn = true;
+bool  g_bChatOn = true;
 bool  g_bActions;
 
 float g_fSpeedScale   = 0.60;
@@ -259,6 +268,9 @@ public void OnPluginStart()
     g_hDebug = CreateConVar("witch_control_debug", "0",
         "调试日志：0=关 1=关键事件 2=每帧状态（logs/witch_control_debug.log）",
         FCVAR_NONE, true, 0.0, true, 2.0);
+    g_hChat = CreateConVar("witch_control_chat", "1",
+        "1 = 测试/关键信息同时发到相关玩家聊天；0 = 只写服务器控制台和日志（防刷屏）",
+        FCVAR_NONE, true, 0.0, true, 1.0);
     g_hSeqBase = CreateConVar("witch_control_seq_base", "1",
         "运行时序列 = anim_witch 表索引 + 本值（当前 L4D2 模型实测为 1）",
         FCVAR_NONE, true, 0.0, true, 8.0);
@@ -275,10 +287,13 @@ public void OnPluginStart()
     g_hTPSitDrop.AddChangeHook(OnCvarChanged);
     g_hHint.AddChangeHook(OnCvarChanged);
     g_hDebug.AddChangeHook(OnCvarChanged);
+    g_hChat.AddChangeHook(OnCvarChanged);
     g_hSeqBase.AddChangeHook(OnCvarChanged);
     OnCvarChanged(g_hSpeed, "", "");
 
-    RegAdminCmd("sm_witchseq", Cmd_WitchSeq, ADMFLAG_CHEATS, "打印当前受控女巫的序列/姿态/AI 状态");
+    RegAdminCmd("sm_witchseq", Cmd_WitchSeq, ADMFLAG_CHEATS, "女巫控制：打印受控女巫的完整状态");
+    RegAdminCmd("sm_witchtest", Cmd_WitchTest, ADMFLAG_CHEATS,
+        "女巫控制测试：dump|anim <n>|off|scan [from] [to]|ai|spawn|claw|sit|stand");
     RegConsoleCmd("sm_witchrelease", Cmd_WitchRelease, "解除自己当前的女巫控制");
 
     HookEvent("round_start", Event_RoundStart);
@@ -286,13 +301,16 @@ public void OnPluginStart()
     AddNormalSoundHook(SoundHook);
 
     OpenDebugLog();
-    LogDebug(0, 1, 0.0, "==== 加载完成 seq_base=%d 视角=%s ====",
-        g_iSeqBase, g_bThirdPerson ? "第三人称" : "第一人称");
+    ServerMessage("witch_control 已加载：seq_base=%d 视角=%s actions=%s 调试=%d 聊天=%d",
+        g_iSeqBase, g_bThirdPerson ? "第三人称" : "第一人称",
+        g_bActions ? "可用" : "不可用（AI 抑制关闭）",
+        g_hDebug.IntValue, g_hChat.IntValue);
     LogDebug(0, 1, 0.0, "anim_witch 表：0=Standing_Idle 1=Idle_Standing_Crying 2=Idle_Standing 3=Idle_Sitting 16=Melee_01 26=Agitated 51=Jump_01 53=Fall_05 69=Ladder_Ascend");
 }
 
 public void OnPluginEnd()
 {
+    int restored = 0;
     for (int client = 1; client <= MaxClients; client++)
     {
         if (!g_bControl[client])
@@ -302,11 +320,13 @@ public void OnPluginEnd()
         if (IsClientInGame(client))
             RestorePlayer(client);
         ClearState(client);
+        restored++;
     }
 
     if (g_hWitchWander != null)
         g_hWitchWander.SetBool(g_bWanderBackup);
 
+    ServerMessage("插件卸载：已还原 %d 个控制中的玩家，witch_force_wander 已恢复", restored);
     CloseDebugLog();
 }
 
@@ -339,6 +359,7 @@ public void OnCvarChanged(ConVar convar, const char[] oldValue, const char[] new
     g_iTPHeight    = g_hTPHeight.IntValue;
     g_iTPSitDrop   = g_hTPSitDrop.IntValue;
     g_bHintOn      = g_hHint.BoolValue;
+    g_bChatOn      = g_hChat.BoolValue;
     g_iSeqBase     = g_hSeqBase.IntValue;
 }
 
@@ -515,7 +536,9 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
     {
         g_bPoseSit[client] = !g_bPoseSit[client];
         g_bMoving[client] = false;
-        LogDebug(client, 1, 0.0, "切换姿势：%s", g_bPoseSit[client] ? "坐下" : "起身");
+        TestMessage(client, client, "姿态切换：%s（序列 anim_witch[%d]）",
+            g_bPoseSit[client] ? "坐下" : "起身",
+            g_bPoseSit[client] ? WITCH_ANIM_SIT : WITCH_ANIM_STAND);
     }
 
     g_bMoving[client] = !g_bPoseSit[client] &&
@@ -632,15 +655,15 @@ void TryTakeControl(int client)
 
     CreateAndEnableCamera(client);
     SDKHook(witch, SDKHook_ThinkPost, WitchThinkPost);
-    SuppressWitchActions(witch);
+    SuppressWitchActions(witch, client);
     ShowControlHints(client);
 
     char model[128];
     GetWitchModel(witch, model, sizeof(model));
-    LogDebug(client, 1, 0.0, "接管 witch#%d 模型=%s 序列=%d 姿态=%s 血量=%d seq_base=%d",
-        witch, model, GetEntProp(witch, Prop_Send, "m_nSequence"),
-        g_bPoseSit[client] ? "坐" : "站",
-        GetEntProp(witch, Prop_Data, "m_iHealth"), g_iSeqBase);
+    int seq = GetEntProp(witch, Prop_Send, "m_nSequence");
+    TestMessage(client, client, "接管 witch#%d：模型=%s 血量=%d 当前序列=%d(anim_witch[%d]) 姿态=%s seq_base=%d",
+        witch, model, GetEntProp(witch, Prop_Data, "m_iHealth"), seq, seq - g_iSeqBase,
+        g_bPoseSit[client] ? "坐" : "站", g_iSeqBase);
 }
 
 void ReleaseControl(int client, const char[] reason)
@@ -663,6 +686,8 @@ void ReleaseControl(int client, const char[] reason)
 
     LogDebug(client, 1, 0.0, "解除接管：%s（已接管 %.1f 秒）", reason,
         g_fControlStart[client] > 0.0 ? GetGameTime() - g_fControlStart[client] : 0.0);
+    TestMessage(client, client, "解除控制：%s（接管 %.1f 秒）", reason,
+        g_fControlStart[client] > 0.0 ? GetGameTime() - g_fControlStart[client] : 0.0);
 
     ClearState(client);
 }
@@ -683,6 +708,18 @@ void ClearState(int client)
     g_fNextClaw[client]        = 0.0;
     g_fWitchLostSince[client]  = 0.0;
     g_fDeadSince[client]       = 0.0;
+    g_iSeqOverride[client]     = -1;
+    g_fOverrideUntil[client]   = 0.0;
+
+    if (g_iScanClient == client)
+    {
+        if (g_hScanTimer != null)
+        {
+            delete g_hScanTimer;
+            g_hScanTimer = null;
+        }
+        g_iScanClient = -1;
+    }
 }
 
 /* ==================================================================
@@ -823,6 +860,11 @@ void CreateAndEnableCamera(int client)
     }
 
     DispatchSpawn(camera);
+    if (!IsValidEntity(camera))
+    {
+        TestMessage(client, client, "相机创建失败：point_viewcontrol DispatchSpawn 后被移除");
+        return;
+    }
     SetClientCamera(client, camera);
 
     // 显式给空的字符串参数：CTriggerCamera::InputEnable 会读 inputdata.value.String()
@@ -837,6 +879,8 @@ void CreateAndEnableCamera(int client)
     float angles[3];
     GetClientEyeAngles(client, angles);
     UpdateCamera(client, GetClientWitch(client), angles);
+
+    LogDebug(client, 1, 0.0, "相机 #%d 已 Enable（point_viewcontrol 已进入 USE_ON 并传输）", camera);
 }
 
 void DetachCamera(int client, bool restoreView)
@@ -1076,7 +1120,8 @@ void DoClaw(int client, int witch)
             SDKHooks_TakeDamage(victim, witch, witch, damage, dtype, -1, dir);
             EmitSoundToAll("WitchZombie.ShredVictim", victim);
         }
-        LogDebug(client, 1, 0.0, "爪击 幸存者#%d 伤害 %.0f 类型 0x%X", victim, damage, dtype);
+        ServerMessage("爪击 幸存者#%d：伤害=%.0f（来源=%s）类型=0x%X",
+            victim, damage, g_fClawDamage > 0.0 ? "插件 cvar 覆盖" : "服务器 z_witch_damage", dtype);
         return;
     }
 
@@ -1097,10 +1142,11 @@ void DoClaw(int client, int witch)
             SDKHooks_TakeDamage(prop, witch, witch, 1000.0, DMG_SLASH, -1, NULL_VECTOR);
         }
 
-        LogDebug(client, 1, 0.0, "爪击 %s#%d", cls, prop);
+        ServerMessage("爪击 %s#%d（门/道具固定 1000 伤害）", cls, prop);
         return;
     }
 
+    ServerMessage("爪击未命中（前方没有幸存者/门/道具）");
     EmitSoundToAll("Zombie.AttackMiss", witch);
 }
 
@@ -1370,23 +1416,36 @@ public Action WitchThinkPost(int witch)
     if (IsClimbingUpToLedge(witch))
         return Plugin_Continue;
 
-    int anim;
-    if (g_fAttackUntil[owner] > GetGameTime())
-        anim = WITCH_ANIM_MELEE;
-    else if (g_bOnLadder[owner])
-        anim = WITCH_ANIM_LADDER_UP;
-    else if (!(GetEntityFlags(witch) & FL_ONGROUND))
+    int anim = -1;
+
+    // 测试命令 sm_witchtest anim/scan 的强制动画优先（按 anim_witch 表索引）
+    if (g_iSeqOverride[owner] >= 0)
     {
-        float vel[3];
-        GetEntPropVector(witch, Prop_Data, "m_vecAbsVelocity", vel);
-        anim = (vel[2] > 0.0) ? WITCH_ANIM_JUMP : WITCH_ANIM_FALL;
+        if (GetGameTime() < g_fOverrideUntil[owner])
+            anim = g_iSeqOverride[owner];
+        else
+            g_iSeqOverride[owner] = -1;
     }
-    else if (g_bPoseSit[owner])
-        anim = WITCH_ANIM_SIT;
-    else if (g_bMoving[owner])
-        anim = WITCH_ANIM_WALK;
-    else
-        anim = WITCH_ANIM_STAND;
+
+    if (anim < 0)
+    {
+        if (g_fAttackUntil[owner] > GetGameTime())
+            anim = WITCH_ANIM_MELEE;
+        else if (g_bOnLadder[owner])
+            anim = WITCH_ANIM_LADDER_UP;
+        else if (!(GetEntityFlags(witch) & FL_ONGROUND))
+        {
+            float vel[3];
+            GetEntPropVector(witch, Prop_Data, "m_vecAbsVelocity", vel);
+            anim = (vel[2] > 0.0) ? WITCH_ANIM_JUMP : WITCH_ANIM_FALL;
+        }
+        else if (g_bPoseSit[owner])
+            anim = WITCH_ANIM_SIT;
+        else if (g_bMoving[owner])
+            anim = WITCH_ANIM_WALK;
+        else
+            anim = WITCH_ANIM_STAND;
+    }
 
     int seq = GetAnimSeq(anim);
     int cur = GetEntProp(witch, Prop_Send, "m_nSequence");
@@ -1430,10 +1489,13 @@ stock bool IsFreezeAction(const char[] name)
            StrEqual(name, "WitchWander");
 }
 
-void SuppressWitchActions(int witch)
+void SuppressWitchActions(int witch, int owner)
 {
     if (!g_bActions)
+    {
+        TestMessage(owner, owner, "actions 扩展不可用：AI 抑制已关闭（仅靠 rage 归零 + ThinkPost 写序列）");
         return;
+    }
 
     static const char names[][] =
     {
@@ -1441,6 +1503,9 @@ void SuppressWitchActions(int witch)
         "WitchAngry", "WitchIdle", "WitchKillIncapVictim",
         "InfectedShoved", "InfectedStandingActivity"
     };
+
+    int frozen = 0;
+    int terminated = 0;
 
     for (int i = 0; i < sizeof(names); i++)
     {
@@ -1454,12 +1519,18 @@ void SuppressWitchActions(int witch)
             // 服务器端仍会推进 m_flCycle 并派发动画事件；挡住 AI 的 AE_ATTACK_HIT，
             // 避免玩家爪击时触发一次女巫 AI 的 DoAttack(victim)
             action.OnAnimationEvent = OnWitchAnimationEventBlock;
+            terminated++;
+            LogDebug(owner, 1, 0.0, "AI 动作 %s → 结束(DONE)", names[i]);
         }
         else if (IsFreezeAction(names[i]))
         {
             action.OnUpdate = OnWitchFreezeUpdate;
+            frozen++;
+            LogDebug(owner, 1, 0.0, "AI 动作 %s → 冻结", names[i]);
         }
     }
+
+    TestMessage(owner, owner, "AI 抑制就绪：冻结 %d 个状态动作，结束 %d 个移动/攻击动作", frozen, terminated);
 }
 
 public void OnActionCreated(BehaviorAction action, int actor, const char[] name)
@@ -1474,10 +1545,12 @@ public void OnActionCreated(BehaviorAction action, int actor, const char[] name)
     {
         action.OnUpdate = OnWitchTerminateUpdate;
         action.OnAnimationEvent = OnWitchAnimationEventBlock;
+        LogDebug(0, 2, 0.0, "AI 动作创建 %s（witch#%d）→ 结束监听", name, actor);
     }
     else if (IsFreezeAction(name))
     {
         action.OnUpdate = OnWitchFreezeUpdate;
+        LogDebug(0, 2, 0.0, "AI 动作创建 %s（witch#%d）→ 冻结监听", name, actor);
     }
 }
 
@@ -1488,6 +1561,7 @@ public Action OnWitchTerminateUpdate(BehaviorAction action, int actor, float int
 
     // DONE：结束当前动作，回到挂着它的父动作（父动作再被 freeze 住）
     result.type = DONE;
+    LogDebug(0, 2, 0.0, "结束 AI 动作（witch#%d）", actor);
     return Plugin_Handled;
 }
 
@@ -1700,47 +1774,400 @@ public Action SoundHook(int clients[MAXPLAYERS], int &numClients, char sample[PL
  * ================================================================== */
 public Action Cmd_WitchSeq(int client, int args)
 {
-    int who = -1;
+    int owner, witch;
+    witch = FindControlledWitch(owner);
+    if (witch == -1)
+    {
+        TestMessage(client, client, "当前没有人控制女巫（先对着 witch 按 E 接管）");
+        return Plugin_Handled;
+    }
+
+    DumpWitchState(client, owner, witch);
+    return Plugin_Handled;
+}
+
+stock int FindControlledWitch(int &owner)
+{
     for (int i = 1; i <= MaxClients; i++)
     {
-        if (g_bControl[i])
+        if (!g_bControl[i])
+            continue;
+
+        int witch = GetClientWitch(i);
+        if (IsValidEntity(witch))
         {
-            who = i;
-            break;
+            owner = i;
+            return witch;
         }
     }
 
-    if (who == -1)
+    owner = -1;
+    return -1;
+}
+
+public Action Cmd_WitchTest(int client, int args)
+{
+    if (args < 1)
     {
-        ReplyToCommand(client, "[女巫] 当前没有人控制女巫");
+        PrintTestHelp(client);
         return Plugin_Handled;
     }
 
-    int witch = GetClientWitch(who);
-    if (!IsValidEntity(witch))
+    char sub[16];
+    GetCmdArg(1, sub, sizeof(sub));
+
+    if (StrEqual(sub, "help", false))
     {
-        ReplyToCommand(client, "[女巫] 女巫实体已失效");
+        PrintTestHelp(client);
+        return Plugin_Handled;
+    }
+    if (StrEqual(sub, "spawn", false))
+    {
+        SpawnTestWitch(client);
+        return Plugin_Handled;
+    }
+    if (StrEqual(sub, "self", false))
+    {
+        if (!IsValidClient(client))
+        {
+            TestMessage(0, 0, "self 子命令需要在玩家客户端控制台执行");
+            return Plugin_Handled;
+        }
+        DumpPlayerState(client);
         return Plugin_Handled;
     }
 
-    char model[128];
-    GetWitchModel(witch, model, sizeof(model));
-    int seq = GetEntProp(witch, Prop_Send, "m_nSequence");
-
-    ReplyToCommand(client,
-        "[女巫] 控制者=%N witch#%d\n模型=%s\n序列=%d（anim_witch 表 %d） 我们写=%d 被顶=%d\n姿态=%s 移动=%d 爬梯=%d 血量=%d rage=%.2f",
-        who, witch, model, seq, seq - g_iSeqBase, g_iSeqWant[who], g_iStomp[who],
-        g_bPoseSit[who] ? "坐" : "站", g_bMoving[who] ? 1 : 0, g_bOnLadder[who] ? 1 : 0,
-        GetEntProp(witch, Prop_Data, "m_iHealth"),
-        GetEntPropFloat(witch, Prop_Send, "m_rage"));
-
-    if (g_bActions)
+    int owner, witch;
+    witch = FindControlledWitch(owner);
+    if (witch == -1)
     {
-        BehaviorAction attack = ActionsManager.GetAction(witch, "WitchAttack");
-        ReplyToCommand(client, "[女巫] AI WitchAttack=%s", attack != INVALID_ACTION ? "进行中" : "无");
+        TestMessage(client, client, "当前没有人控制女巫（先对着 witch 按 E 接管）");
+        return Plugin_Handled;
+    }
+
+    if (StrEqual(sub, "dump", false))
+    {
+        DumpWitchState(client, owner, witch);
+    }
+    else if (StrEqual(sub, "ai", false))
+    {
+        DumpWitchActions(client, owner, witch);
+    }
+    else if (StrEqual(sub, "claw", false))
+    {
+        DoClaw(owner, witch);
+        TestMessage(client, owner, "已强制触发一次爪击（目标/伤害见日志）");
+    }
+    else if (StrEqual(sub, "sit", false))
+    {
+        g_bPoseSit[owner] = true;
+        TestMessage(client, owner, "强制坐下：anim_witch[%d] Idle_Sitting（运行时 %d）",
+            WITCH_ANIM_SIT, GetAnimSeq(WITCH_ANIM_SIT));
+    }
+    else if (StrEqual(sub, "stand", false))
+    {
+        g_bPoseSit[owner] = false;
+        TestMessage(client, owner, "强制起身：anim_witch[%d] Idle_Standing（运行时 %d）",
+            WITCH_ANIM_STAND, GetAnimSeq(WITCH_ANIM_STAND));
+    }
+    else if (StrEqual(sub, "anim", false))
+    {
+        char arg[16];
+        if (args < 2)
+        {
+            TestMessage(client, client, "用法: sm_witchtest anim <0-81> | sm_witchtest anim off");
+            return Plugin_Handled;
+        }
+
+        GetCmdArg(2, arg, sizeof(arg));
+        if (StrEqual(arg, "off", false))
+        {
+            g_iSeqOverride[owner] = -1;
+            g_fOverrideUntil[owner] = 0.0;
+            TestMessage(client, owner, "已取消强制动画，恢复自动姿态/移动动画");
+        }
+        else
+        {
+            int anim = StringToInt(arg);
+            if (anim < 0 || anim > 81)
+            {
+                TestMessage(client, client, "anim 索引必须在 0..81（当前 anim_witch 表共 82 条）");
+                return Plugin_Handled;
+            }
+
+            char name[32];
+            GetAnimShortName(anim, name, sizeof(name));
+            g_iSeqOverride[owner] = anim;
+            g_fOverrideUntil[owner] = GetGameTime() + 8.0;
+            TestMessage(client, owner, "强制播放 anim_witch[%d] = %s（运行时序列 %d，8 秒）",
+                anim, name, GetAnimSeq(anim));
+        }
+    }
+    else if (StrEqual(sub, "scan", false))
+    {
+        if (g_hScanTimer != null)
+        {
+            delete g_hScanTimer;
+            g_hScanTimer = null;
+        }
+
+        int from = 0;
+        int to = 81;
+        char arg[16];
+        if (args >= 2)
+        {
+            GetCmdArg(2, arg, sizeof(arg));
+            from = StringToInt(arg);
+        }
+        if (args >= 3)
+        {
+            GetCmdArg(3, arg, sizeof(arg));
+            to = StringToInt(arg);
+        }
+
+        if (from < 0)
+            from = 0;
+        if (to > 81)
+            to = 81;
+        if (to < from)
+        {
+            TestMessage(client, client, "scan 区间无效：%d..%d", from, to);
+            return Plugin_Handled;
+        }
+
+        g_iScanClient = owner;
+        g_iScanTo = to;
+        g_iScanStep = from;
+        g_hScanTimer = CreateTimer(2.0, Timer_ScanAnim, _, TIMER_REPEAT);
+        TestMessage(client, owner,
+            "开始扫描 anim_witch[%d..%d]，每 2 秒一个；看到想要的姿势用 sm_witchtest anim <n> 固定",
+            from, to);
+    }
+    else
+    {
+        TestMessage(client, client, "未知子命令 %s（sm_witchtest help 查看）", sub);
     }
 
     return Plugin_Handled;
+}
+
+Action Timer_ScanAnim(Handle timer)
+{
+    if (g_iScanClient == -1 || !g_bControl[g_iScanClient])
+    {
+        g_hScanTimer = null;
+        g_iScanClient = -1;
+        return Plugin_Stop;
+    }
+
+    if (g_iScanStep > g_iScanTo)
+    {
+        g_iSeqOverride[g_iScanClient] = -1;
+        g_fOverrideUntil[g_iScanClient] = 0.0;
+        TestMessage(g_iScanClient, g_iScanClient, "扫描结束");
+        g_iScanClient = -1;
+        g_hScanTimer = null;
+        return Plugin_Stop;
+    }
+
+    int anim = g_iScanStep;
+    char name[32];
+    GetAnimShortName(anim, name, sizeof(name));
+    g_iSeqOverride[g_iScanClient] = anim;
+    g_fOverrideUntil[g_iScanClient] = GetGameTime() + 2.6;
+
+    TestMessage(g_iScanClient, g_iScanClient, "扫描 anim_witch[%d] = %s（运行时序列 %d）",
+        anim, name, GetAnimSeq(anim));
+
+    g_iScanStep++;
+    return Plugin_Continue;
+}
+
+stock void DumpPlayerState(int client)
+{
+    int colors[4];
+    GetEntityRenderColor(client, colors[0], colors[1], colors[2], colors[3]);
+
+    TestMessage(client, client, "===== 玩家本体状态 =====");
+    TestMessage(client, client, "#%d %N  movetype=%d  render=%d  color=(%d,%d,%d,%d)",
+        client, client,
+        view_as<int>(GetEntityMoveType(client)),
+        view_as<int>(GetEntityRenderMode(client)),
+        colors[0], colors[1], colors[2], colors[3]);
+    TestMessage(client, client,
+        "takedamage=%d  flags=0x%X  drawViewmodel=%d  health=%d/%d  viewEntity=#%d  相机=#%d(%s)",
+        GetEntProp(client, Prop_Data, "m_takedamage"),
+        GetEntityFlags(client),
+        GetEntProp(client, Prop_Send, "m_bDrawViewmodel"),
+        GetEntProp(client, Prop_Data, "m_iHealth"),
+        GetEntProp(client, Prop_Data, "m_iMaxHealth"),
+        GetEntPropEnt(client, Prop_Send, "m_hViewEntity"),
+        GetClientCamera(client),
+        IsValidEntity(GetClientCamera(client)) ? "有效" : "无效");
+}
+
+stock void DumpWitchState(int admin, int owner, int witch)
+{
+    char model[128];
+    char animName[32];
+    GetWitchModel(witch, model, sizeof(model));
+
+    int seq = GetEntProp(witch, Prop_Send, "m_nSequence");
+    int anim = seq - g_iSeqBase;
+    GetAnimShortName(anim, animName, sizeof(animName));
+
+    float startTime = GetEntPropFloat(witch, Prop_Send, "m_sequenceStartTime");
+    float vel[3];
+    GetEntPropVector(witch, Prop_Data, "m_vecAbsVelocity", vel);
+    int flags = GetEntityFlags(witch);
+
+    int camera = GetClientCamera(owner);
+    int viewEntity = GetEntPropEnt(owner, Prop_Send, "m_hViewEntity");
+    int moveType = view_as<int>(GetEntityMoveType(owner));
+    int renderMode = view_as<int>(GetEntityRenderMode(owner));
+    int takeDamage = GetEntProp(owner, Prop_Data, "m_takedamage");
+
+    TestMessage(admin, owner, "===== 女巫控制测试状态 =====");
+    TestMessage(admin, owner, "控制者=%N(#%d)  女巫=#%d  模型=%s  血量=%d",
+        owner, owner, witch, model, GetEntProp(witch, Prop_Data, "m_iHealth"));
+    TestMessage(admin, owner, "序列：运行时=%d  anim_witch[%d]=%s  本插件写入=%d  被 AI 顶掉=%d 次",
+        seq, anim, animName, g_iSeqWant[owner], g_iStomp[owner]);
+    TestMessage(admin, owner, "相位：m_sequenceStartTime=%.2f  当前=%.2f  已播 %.2f 秒",
+        startTime, GetGameTime(), GetGameTime() - startTime);
+    TestMessage(admin, owner, "姿态=%s  移动=%d  爬梯=%d  强制动画=%d（到期 %.1f）",
+        g_bPoseSit[owner] ? "坐" : "站", g_bMoving[owner] ? 1 : 0, g_bOnLadder[owner] ? 1 : 0,
+        g_iSeqOverride[owner], g_fOverrideUntil[owner]);
+    TestMessage(admin, owner, "速度=(%.0f, %.0f, %.0f)  flags=0x%X  ONGROUND=%d  地面实体=#%d",
+        vel[0], vel[1], vel[2], flags, (flags & FL_ONGROUND) ? 1 : 0,
+        GetEntPropEnt(witch, Prop_Data, "m_hGroundEntity"));
+    TestMessage(admin, owner, "rage=%.2f  wanderrage=%.2f",
+        GetEntPropFloat(witch, Prop_Send, "m_rage"),
+        GetEntPropFloat(witch, Prop_Send, "m_wanderrage"));
+    TestMessage(admin, owner,
+        "玩家：#%d movetype=%d render=%d takedamage=%d viewEntity=#%d 相机=#%d(%s)",
+        owner, moveType, renderMode, takeDamage, viewEntity, camera,
+        IsValidEntity(camera) ? "有效" : "无效");
+    TestMessage(admin, owner, "视角=%s  接管时长=%.1f 秒  seq_base=%d",
+        g_bThirdPerson ? "第三人称" : "第一人称",
+        g_fControlStart[owner] > 0.0 ? GetGameTime() - g_fControlStart[owner] : 0.0,
+        g_iSeqBase);
+
+    if (g_bActions)
+        DumpWitchActions(admin, owner, witch);
+    else
+        TestMessage(admin, owner, "actions 扩展不可用：无法查询/抑制 AI 动作");
+}
+
+stock void DumpWitchActions(int admin, int owner, int witch)
+{
+    if (!g_bActions)
+    {
+        TestMessage(admin, owner, "actions 扩展不可用");
+        return;
+    }
+
+    static const char names[][] =
+    {
+        "WitchAttack", "WitchRetreat", "WitchWander", "WitchBurn",
+        "WitchAngry", "WitchIdle", "WitchKillIncapVictim",
+        "InfectedShoved", "InfectedStandingActivity"
+    };
+
+    TestMessage(admin, owner, "witch#%d AI 动作：", witch);
+    for (int i = 0; i < sizeof(names); i++)
+    {
+        BehaviorAction action = ActionsManager.GetAction(witch, names[i]);
+        TestMessage(admin, owner, "  %s = %s", names[i],
+            action != INVALID_ACTION ? "存在" : "无");
+    }
+}
+
+stock void PrintTestHelp(int client)
+{
+    TestMessage(client, client, "===== 女巫控制测试指令（需要 ADMFLAG_CHEATS）=====");
+    TestMessage(client, client, "sm_witchtest dump             完整状态（序列/相位/速度/flag/相机/玩家属性/AI 动作）");
+    TestMessage(client, client, "sm_witchtest ai               只列 AI 动作是否存在");
+    TestMessage(client, client, "sm_witchtest anim <n|off>     强制 anim_witch 表索引（0-81），持续 8 秒");
+    TestMessage(client, client, "sm_witchtest scan [from] [to] 每 2 秒换一个 anim 索引，用来核对姿势");
+    TestMessage(client, client, "sm_witchtest sit|stand        强制坐 / 站");
+    TestMessage(client, client, "sm_witchtest claw             强制爪击一次（验证目标与伤害）");
+    TestMessage(client, client, "sm_witchtest spawn            在自己面前 150 单位生成一只测试女巫");
+    TestMessage(client, client, "sm_witchtest self             打印自己本体的 movetype/render/takedamage/viewEntity（验证还原）");
+    TestMessage(client, client, "sm_witchseq = dump；sm_witchrelease = 解除自己的控制");
+    TestMessage(client, client, "调试日志：sm_cvar witch_control_debug 1（关键）/ 2（每帧）");
+}
+
+stock void SpawnTestWitch(int client)
+{
+    // 允许从服务器控制台执行：退回第一个活着的真人玩家所在位置
+    if (!IsValidClient(client))
+    {
+        for (int i = 1; i <= MaxClients; i++)
+        {
+            if (IsValidClient(i) && IsPlayerAlive(i))
+            {
+                client = i;
+                break;
+            }
+        }
+    }
+
+    if (!IsValidClient(client))
+    {
+        TestMessage(0, 0, "spawn 需要一个活着的玩家作为参照点");
+        return;
+    }
+
+    float eye[3], viewAngles[3], fwd[3], pos[3];
+    GetClientEyePosition(client, eye);
+    GetClientEyeAngles(client, viewAngles);
+    GetAngleVectors(viewAngles, fwd, NULL_VECTOR, NULL_VECTOR);
+
+    pos[0] = eye[0] + fwd[0] * 150.0;
+    pos[1] = eye[1] + fwd[1] * 150.0;
+    pos[2] = eye[2] - 20.0;
+
+    int witch = CreateEntityByName("witch");
+    if (witch < 1)
+    {
+        TestMessage(client, client, "spawn 失败：CreateEntityByName(\"witch\") 返回 %d", witch);
+        return;
+    }
+
+    DispatchSpawn(witch);
+    TeleportEntity(witch, pos, NULL_VECTOR, NULL_VECTOR);
+
+    char model[128];
+    GetWitchModel(witch, model, sizeof(model));
+    TestMessage(client, client, "已生成测试女巫 #%d：模型=%s 血量=%d（对着它按 E 接管）",
+        witch, model, GetEntProp(witch, Prop_Data, "m_iHealth"));
+}
+
+stock void GetAnimShortName(int anim, char[] buffer, int maxlength)
+{
+    switch (anim)
+    {
+        case 0:  strcopy(buffer, maxlength, "Standing_Idle");
+        case 1:  strcopy(buffer, maxlength, "Idle_Standing_Crying");
+        case 2:  strcopy(buffer, maxlength, "Idle_Standing");
+        case 3:  strcopy(buffer, maxlength, "Idle_Sitting");
+        case 4:  strcopy(buffer, maxlength, "Idle_Pre_Retreat");
+        case 5:  strcopy(buffer, maxlength, "Run");
+        case 9:  strcopy(buffer, maxlength, "Walk_01");
+        case 10: strcopy(buffer, maxlength, "Walk_02");
+        case 16: strcopy(buffer, maxlength, "Melee_01");
+        case 18: strcopy(buffer, maxlength, "Melee_02");
+        case 26: strcopy(buffer, maxlength, "Agitated");
+        case 28: strcopy(buffer, maxlength, "Agitated_02");
+        case 30: strcopy(buffer, maxlength, "killing_blow_display");
+        case 37: strcopy(buffer, maxlength, "CrouchWalk_03");
+        case 51: strcopy(buffer, maxlength, "Jump_01");
+        case 53: strcopy(buffer, maxlength, "Fall_05");
+        case 54: strcopy(buffer, maxlength, "Landing03");
+        case 69: strcopy(buffer, maxlength, "Ladder_Ascend");
+        case 70: strcopy(buffer, maxlength, "Ladder_Descend");
+        default: Format(buffer, maxlength, "anim_%d", anim);
+    }
 }
 
 public Action Cmd_WitchRelease(int client, int args)
@@ -1756,8 +2183,35 @@ public Action Cmd_WitchRelease(int client, int args)
 }
 
 /* ==================================================================
- * 调试日志
+ * 日志 / 测试输出
+ * ------------------------------------------------------------------
+ * 两个输出通道：
+ *  - LogDebug：按 witch_control_debug 等级输出（0 也输出关键事件，1 详细，2 每帧）
+ *    目的地：服务器控制台 + 调试文件 + （debug>=2 时）相关玩家聊天
+ *  - TestMessage：测试命令/关键事件专用，无条件输出到
+ *    服务器控制台 + 指定玩家聊天 + 调试文件
  * ================================================================== */
+void WriteLogLine(const char[] msg)
+{
+    if (g_hDebugLog == null)
+        return;
+
+    char stamp[32];
+    FormatTime(stamp, sizeof(stamp), "%m/%d %H:%M:%S");
+    WriteFileLine(g_hDebugLog, "[%s] %s", stamp, msg);
+    FlushFile(g_hDebugLog);
+}
+
+// 只写服务器控制台 + 日志，不发聊天（用于爪击等高频事件）
+void ServerMessage(const char[] fmt, any ...)
+{
+    char msg[256];
+    VFormat(msg, sizeof(msg), fmt, 2);
+
+    WriteLogLine(msg);
+    PrintToServer("[witch] %s", msg);
+}
+
 void LogDebug(int client, int level, float throttle, const char[] fmt, any ...)
 {
     if (g_hDebug == null || g_hDebug.IntValue < level)
@@ -1774,15 +2228,29 @@ void LogDebug(int client, int level, float throttle, const char[] fmt, any ...)
     char msg[256];
     VFormat(msg, sizeof(msg), fmt, 5);
 
-    if (g_hDebugLog != null)
-    {
-        char stamp[32];
-        FormatTime(stamp, sizeof(stamp), "%m/%d %H:%M:%S");
-        WriteFileLine(g_hDebugLog, "[%s] %s", stamp, msg);
-        FlushFile(g_hDebugLog);
-    }
-
+    WriteLogLine(msg);
     PrintToServer("[witch] %s", msg);
+
+    if (g_bChatOn && g_hDebug.IntValue >= 1 && client > 0 && client <= MaxClients && IsClientInGame(client))
+        PrintToChat(client, "[女巫] %s", msg);
+}
+
+void TestMessage(int client1, int client2, const char[] fmt, any ...)
+{
+    char msg[256];
+    VFormat(msg, sizeof(msg), fmt, 4);
+
+    WriteLogLine(msg);
+    PrintToServer("[witch] %s", msg);
+
+    if (!g_bChatOn)
+        return;
+
+    if (client1 > 0 && client1 <= MaxClients && IsClientInGame(client1))
+        PrintToChat(client1, "[女巫] %s", msg);
+
+    if (client2 > 0 && client2 <= MaxClients && client2 != client1 && IsClientInGame(client2))
+        PrintToChat(client2, "[女巫] %s", msg);
 }
 
 void OpenDebugLog()

@@ -9,6 +9,27 @@
  *    2) 其余地图中途传送（机关按钮 / 固定点表集合点 / 团队触发体积）代码全部删除；
  *    3) 被删掉的中途传送不要有任何输出。
  *
+ *  1.4.2（2026-12-08，服主贴出 errors_20261208.log）：
+ *    现象：每条报错都是同三行，且只在倒计时传送真的送出过人之后出现 ——
+ *      [SM] Plugin "...l4d2_checkpoint_teleport.smx" encountered error 23: Native detected error
+ *      [SM] Invalid timer handle d9700e9e (error 1) during timer end, ...
+ *      [SM] Unable to call function "Timer_SaferoomDoorFix" due to above error(s).
+ *
+ *    根因：1.4.0/1.4.1 瘦身重写时把 Timer_SaferoomDoorFix 开头的那句
+ *      g_hDoorFix = null;  弄丢了（2026-11-27 版是有的，12-03 版起消失）。
+ *    一次性 timer 触发后 handle 已由引擎在 OnTimerEnd 回收，而 g_hDoorFix 仍留着
+ *    那个失效值；之后 ResetRound() / 下一次 Schedule 里的 delete 会拿失效值去关句柄，
+ *    槽号可能已被新 handle 复用 => 关错对象 => 那个 timer 到期时 serial 对不上，
+ *    引擎报 error 1（HandleError_Changed，即"已释放并重新分配"）。
+ *    按 SourceMod 源码核对：smn_timers.cpp 的 OnTimerEnd 里 FreeHandle 失败才会打这条
+ *    "during timer end"；HandleError 枚举里 1 就是 Changed。
+ *
+ *    修复（只改两处，不动任何行为逻辑）：
+ *      1) Timer_SaferoomDoorFix 入口恢复「仅当槽里就是本次 timer 时置空」
+ *         （用 == 比较而不是无条件置空，避免把后继 timer 的 handle 抹成孤儿）；
+ *      2) ScheduleSaferoomDoorFix 里把「世代号 +1」提到 delete 之前，
+ *         并给 delete 加上 null 判断（原来是 delete null 直删）。
+ *
  *  1.4.1（2026-12-04，服主反馈"救援点和安全屋的音效和提示没了"）：
  *    1.4.0 把聊天 / HUD / 音效一起删掉了，属于误删 —— 要静默的是**已删除的中途传送**，
  *    安全屋 / 救援点的倒计时音效与提示必须保留。本版按 1.3.2 的话题与文案恢复：
@@ -79,7 +100,7 @@
 #include <sdktools>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION          "1.4.1"
+#define PLUGIN_VERSION          "1.4.2"
 
 #define TEAM_SURVIVOR           2
 #define TEAM_INFECTED           3
@@ -1760,14 +1781,45 @@ void ScheduleSaferoomDoorFix(int index)
 	g_bSettleDoorClosed   = false;
 	g_bSettleEventFired   = false;
 
-	delete g_hDoorFix;
-
+	/* 顺序硬约束：**先**让世代号 +1，**再**删挂起的那一个。
+	 * 写反了的话，delete 之后引擎仍可能把已经排进本帧队列的旧 tick 投递进来，
+	 * 那个 tick 会看到「世代号还没变」而继续拿着一个已经关闭的 handle 往下跑。 */
 	g_iSettleGen++;
+
+	if (g_hDoorFix != null)
+	{
+		delete g_hDoorFix;
+		g_hDoorFix = null;
+	}
+
 	g_hDoorFix = CreateTimer(SAFEROOM_SETTLE_TICK, Timer_SaferoomDoorFix, g_iSettleGen);
 }
 
 public Action Timer_SaferoomDoorFix(Handle timer, any gen)
 {
+	/* 硬约束：一次性 timer 一旦触发，这个 handle 就归引擎回收，插件必须**立刻**放掉引用。
+	 *
+	 * 不放手的后果链（对应 errors_*.log 里那条
+	 *   "Invalid timer handle ... (error 1) during timer end"）：
+	 *   ① 本 tick 结束后引擎在 OnTimerEnd 里自动 FreeHandle，句柄槽被回收；
+	 *   ② 但 g_hDoorFix 仍存着那个已经失效的 handle 值（槽号 + 旧 serial）；
+	 *   ③ 之后任何一处 delete g_hDoorFix（ResetRound / 下一次 Schedule）都会拿这个
+	 *      失效值去关句柄；槽号可能已被**别的** handle（很可能是一个新 timer）复用，
+	 *      于是关掉的其实是别人的句柄；
+	 *   ④ 那个无辜的 timer 到期时，引擎在 OnTimerEnd 里 FreeHandle 自己的句柄，
+	 *      发现 serial 已对不上 => error 1（HandleError_Changed）。
+	 * error 1 正是 "期间被释放并重新分配"，与日志完全吻合。
+	 *
+	 * 置空之后，所有调用点 delete 到的都是 null，引擎自己的回收不会被打断。
+	 *
+	 * 只在「槽里存的确实就是本次执行的这个 timer」时才置空：
+	 * 早退出路径（世代号不符）可能在 SettleContinue 已经挂上后继 timer 之后才被投递，
+	 * 无条件置空会把后继的 handle 抹掉，让下一个 tick 变成没人管的孤儿 timer。 */
+	if (g_hDoorFix == timer)
+	{
+		g_hDoorFix = null;
+	}
+
 	if (gen != g_iSettleGen)
 	{
 		return Plugin_Stop;

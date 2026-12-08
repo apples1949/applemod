@@ -16,6 +16,16 @@
 
 /*
  * 变更记录
+ * 1.6.2 (2026-12-08)
+ *   修复: 暖服机器人(只站旁观暖服、不进队伍的那个账号)会被本插件自动踢出。
+ *         原因: 限制判定对所有"非 fake 客户端"一视同仁, 暖服号这类小号的成就统计时长
+ *         通常正好落在 (LimitPlayerMinGametime, LimitPlayerMaxGametime) 区间里,
+ *         LimitPlayerMode=1 时直接 KickClient, 于是它每次连进来都被踢一次。
+ *         现在新增免疫名单 GetPlayerGametimeExemptSteamIds(默认值就是暖服机器人账号,
+ *         与 kickloading.sp / L4DVSAutoSpectateOnAFK.sp 的默认值一致): 名单内账号
+ *         不查询时长、不播报、也不做任何时长限制, LimitPlayer 与 Event_PlayerTeam
+ *         两条入口都拦掉; 把该 cvar 设为空即可关闭免疫名单。
+ *   顺带: LimitPlayer 增加 IsFakeClient 守卫, 防 fake 客户端(游戏 bot)继承到时长状态后被限制。
  * 1.6.1 (2026-11-11)
  *   修复: 时长限制在"双数据源"下实际只按一路判定。
  *         旧实现把两路结果汇总进 i_PlayerTime(成就统计优先), 而 LimitPlayer/CheckPlayerGametime
@@ -34,7 +44,7 @@ public Plugin myinfo =
 	name		= "get player gametime",
 	author		= "apples1949 , 豆瓣酱な , deepseek",
 	description = "",
-	version		= "1.6.1",
+	version		= "1.6.2",
 	url			= "https://github.com/apples1949",
 };
 
@@ -117,9 +127,13 @@ ConVar c_CheckPlayerProfileCount;
 ConVar c_SteamCheck;
 ConVar c_APIKey;
 ConVar c_Debug;
+ConVar c_ExemptSteamIds;
 
 char   chatFile[128];
 char   s_APIKey[128];
+// 时长限制免疫名单(逗号分隔, 支持 SteamID64 / STEAM_X:Y:Z / [U:1:x] 三种写法)
+// 名单内账号(暖服机器人等)不查询时长、不播报、也不做任何时长限制
+char   g_sExemptSteamIds[256];
 
 ConVar
 	g_cvMinUpdateRate  = null,
@@ -254,6 +268,11 @@ public void OnPluginStart()
 	// 调试输出开关: 只写服务器控制台, 不进玩家聊天; 默认关闭(以前是 #if DEBUG 编译期硬编码刷全体聊天)
 	c_Debug					 = CreateConVar("GetPlayerGametimeDebug", "0", "调试模式: 是否在服务器控制台打印时长查询与限制判定的内部信息? 0:禁用 1:启用", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
+	// 时长限制免疫名单: 暖服机器人这类"只站旁观暖服"的账号写在这里, 插件既不查询它的时长,
+	// 也不会因时长把它踢出/转旁观。默认值 = 现在在用的暖服机器人账号(与 kickloading.sp /
+	// L4DVSAutoSpectateOnAFK.sp 的默认值一致); 留空 = 关闭免疫名单, 所有账号都按规则判定。
+	c_ExemptSteamIds		 = CreateConVar("GetPlayerGametimeExemptSteamIds", "76561198760610101", "这些 SteamID 的账号不查询游戏时长, 也不会因游戏时长被踢出/转旁观(暖服机器人等)。多个用逗号分隔; 支持 SteamID64 / STEAM_X:Y:Z / [U:1:x] 三种写法; 留空=关闭免疫名单", FCVAR_NOTIFY);
+
 	g_cvMinUpdateRate		 = FindConVar("sv_minupdaterate");
 	g_cvMaxUpdateRate		 = FindConVar("sv_maxupdaterate");
 	g_cvMinInterpRatio		 = FindConVar("sv_client_min_interp_ratio");
@@ -278,6 +297,7 @@ public void OnPluginStart()
 	c_SteamCheck.AddChangeHook(ConVarChanged);
 	c_APIKey.AddChangeHook(ConVarChanged);
 	c_Debug.AddChangeHook(ConVarChanged);
+	c_ExemptSteamIds.AddChangeHook(ConVarChanged);
 
 	HookEvent("player_team", Event_PlayerTeam);
 
@@ -338,6 +358,7 @@ bool IsLimitRelevantConVar(ConVar convar)
 	if (convar == c_APIKey) return true;
 	if (convar == c_SteamCheck) return true;
 	if (convar == c_Enable) return true;
+	if (convar == c_ExemptSteamIds) return true;
 	return false;
 }
 
@@ -360,6 +381,7 @@ void GetCvars()
 	i_CheckPlayerProfileCount = c_CheckPlayerProfileCount.IntValue;
 	b_SteamCheck			  = c_SteamCheck.BoolValue;
 	c_APIKey.GetString(s_APIKey, sizeof(s_APIKey));
+	c_ExemptSteamIds.GetString(g_sExemptSteamIds, sizeof(g_sExemptSteamIds));
 
 	// CheckPlayerGameCount=0 / CheckPlayerProfileCount=0 都表示"该数据源禁用", 两路对称处理
 	b_StatsSourceEnabled   = b_SteamWorksAvailable && ((i_QueryMode & QUERY_STATS) != 0) && (i_CheckPlayerGameCount > 0);
@@ -429,6 +451,44 @@ bool IsClientSteamVerified(int client)
 	return false;
 }
 
+// 玩家的 SteamID 是否命中逗号分隔的名单。
+// 名单项支持三种写法, 方便直接照抄 OnClientAuthorized / auth 日志里的 auth:
+//   SteamID64 "76561197960265728"、Steam2 "STEAM_1:0:123456"、Steam3 "[U:1:123456]"
+bool IsSteamIdInList(int client, const char[] sList)
+{
+	if (strlen(sList) == 0) return false;
+
+	// NoSteam 客户端在认证完成前可能取不到 auth, 此时按"不在名单里"处理
+	char sAuth64[32], sAuth2[32], sAuth3[32];
+	bool bHas64 = GetClientAuthId(client, AuthId_SteamID64, sAuth64, sizeof(sAuth64));
+	bool bHas2  = GetClientAuthId(client, AuthId_Steam2, sAuth2, sizeof(sAuth2));
+	bool bHas3  = GetClientAuthId(client, AuthId_Steam3, sAuth3, sizeof(sAuth3));
+	if (!bHas64 && !bHas2 && !bHas3) return false;
+
+	char sParts[16][48];
+	int  iCount = ExplodeString(sList, ",", sParts, sizeof(sParts), sizeof(sParts[]));
+	for (int i = 0; i < iCount; i++)
+	{
+		TrimString(sParts[i]);
+		if (sParts[i][0] == '\0') continue;
+
+		if ((bHas64 && StrEqual(sParts[i], sAuth64, false))
+			|| (bHas2 && StrEqual(sParts[i], sAuth2, false))
+			|| (bHas3 && StrEqual(sParts[i], sAuth3, false)))
+			return true;
+	}
+
+	return false;
+}
+
+// 本连接是否在"不查询时长、也不做任何时长限制"的免疫名单里(暖服机器人等)
+bool IsGametimeExempt(int client)
+{
+	if (client < 1 || client > MaxClients) return false;
+	if (strlen(g_sExemptSteamIds) == 0) return false;
+	return IsSteamIdInList(client, g_sExemptSteamIds);
+}
+
 public void OnClientAuthorized(int client, const char[] auth)
 {
 	if (client > 0 && client <= MaxClients && auth[0] != '\0' && !StrEqual(auth, "STEAM_ID_PENDING") && !IsFakeClient(client))
@@ -458,6 +518,15 @@ public void OnClientPostAdminCheck(int client)
 	b_Announced[client]		 = false;
 	// 注意: i_StatsUserID / i_ProfileUserID 不要在这里清, 它们用于防止"同一条连接重复发起请求"
 
+	// 免疫名单(暖服机器人等): 不查询、不播报、也不做任何限制, 本次连接的时长流程到此结束。
+	// 上面已把状态复位成默认值(i_PlayerTime=0), 所以后续 LimitPlayer 的 i_PlayerTime==0 守卫
+	// 不会再对它做任何事; Event_PlayerTeam 那条入口也由 LimitPlayer 里的免疫判断拦掉。
+	if (IsGametimeExempt(client))
+	{
+		DebugMsg("%N 在免疫名单(GetPlayerGametimeExemptSteamIds)里, 跳过时长查询与限制", client);
+		return;
+	}
+
 	// 两个数据源都是异步的: 成就统计需要等待 Steam 回调, 主页需要等待 HTTP 响应
 	if (b_StatsSourceEnabled) StartStatsQuery(client);
 	if (b_ProfileSourceEnabled) RequestProfileGametime(client);
@@ -472,6 +541,10 @@ public void OnClientPostAdminCheck(int client)
 void OnSourceUpdate(int client, bool bNewData = false)
 {
 	if (!IsValidClient(client)) return;
+
+	// 免疫名单(暖服机器人等): 正常在 OnClientPostAdminCheck 就不给它发起查询了, 这里兜住
+	// "在线时被加进/移出免疫名单"时还可能残留的定时器链, 保证不播报、不限制
+	if (IsGametimeExempt(client)) return;
 
 	UpdatePlayerTimeState(client);
 
@@ -946,7 +1019,11 @@ void LimitPlayer(int client)
 	// 防重入: ChangeClientToSpec 移动玩家时会触发 player_team 事件重入本函数,无限递归导致栈溢出
 	if (b_IsProcessingLimitPlayer[client]) return;
 	if (!IsValidClient(client)) return;
+	// fake 客户端(游戏 bot)不查询时长, 正常不会有 i_PlayerTime; 这里再兜一道, 防止任何状态残留把它踢掉
+	if (IsFakeClient(client)) return;
 	if (!b_Enable || !b_LimitPlayer) return;
+	// 免疫名单(暖服机器人等, GetPlayerGametimeExemptSteamIds)永不因游戏时长被限制
+	if (IsGametimeExempt(client)) return;
 	// i_PlayerTime 为 0 表示本连接还没初始化过判定状态(PostAdminCheck 之后恒为 -1/-2/时长), 此时不判定
 	if (i_PlayerTime[client] == 0) return;
 	// SteamID 未通过两个验证流程的玩家, 不返回时长也不做限制(不误判为获取失败)

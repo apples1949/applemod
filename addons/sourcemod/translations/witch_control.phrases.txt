@@ -8,9 +8,23 @@
 	// ===== 女巫旁的世界提示（witch_spawn 后显示 10 秒）=====
 	"WitchControl"
 	{
-		"en"	"Press E on the Witch to take control"
-		"chi"	"对着女巫按 E 接管控制"
-		"zho"	"對著女巫按 E 接管控制"
+		"en"	"Living (non-ghost, non-Tank) infected can press E to play as the Witch"
+		"chi"	"存活状态（非灵魂、非 Tank）的感染者可按 E 扮演女巫"
+		"zho"	"存活狀態（非靈魂、非 Tank）的感染者可按 E 扮演女巫"
+	}
+
+	"WitchNeedAlive"
+	{
+		"en"	"Living (non-ghost, non-Tank) infected can press E to play as the Witch"
+		"chi"	"存活状态（非灵魂、非 Tank）的感染者可按 E 扮演女巫"
+		"zho"	"存活狀態（非靈魂、非 Tank）的感染者可按 E 扮演女巫"
+	}
+
+	"WitchAttacked"
+	{
+		"en"	"This Witch has already been attacked by a survivor and can no longer be taken over"
+		"chi"	"这只女巫已经被生还者攻击过，不能再接管"
+		"zho"	"這隻女巫已經被生還者攻擊過，不能再接管"
 	}
 
 	// ===== 接管后的按键提示（gameinstructor）=====

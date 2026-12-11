@@ -10,6 +10,112 @@
 /* ===========================================================================
 	版本变更记录(只追加, 不覆盖历史)
 	---------------------------------------------------------------------------
+	1.7.9-applefix (2026-12-10)  【石头轨迹预测 !pred/!yc】按泄露源码 throw.cpp 对齐引擎真实判定
+	   * 用户要求"修复预测技能"。对照泄漏源码 game/shared/terror/abilities/throw.cpp 逐条核对后
+	     发现 1 个真 bug + 4 处与引擎不一致, 本次全部修掉(每项都有开关可回退):
+	   * **P0 真 bug: 姿势偏移学习被调试档位挡死。** 原来的 L4D_TankRock_OnRelease_Post 里有
+	     `if (Apex[16].IntValue < PRED_DEBUG_KEY) return;`, 而 tank_pred_debug 默认 0、12v12 也没配,
+	     所以"学姿势偏移"和"记录石头实飞"这两块**生产环境从来不执行** —— 每一发都退化成
+	     slot 0 的"起手瞬间快照"(手臂还在蓄力低位), 起点系统性偏低/偏后。
+	     现在两块无条件执行, 只有 PredLog 受档位控制。新增 tank_pred_off_learn(默认 1)控制学习。
+	   * **P1 生还者过滤补"倒地/死亡"。** 12v12 开着 collision_tankrock_incap=1(石头穿过倒地者),
+	     但预测射线仍被倒地者挡住 -> 线在倒地队友身上断掉而石头其实飞过去了。
+	     现在 Pred_SurvivorFilter 跟随该 cvar(懒查, 兼容插件后加载), 并且排除死亡玩家。
+	   * **P2 补近炸半径(z_tank_rock_radius, 默认 100)。** 这是引擎真正的**主力命中方式**
+	     (throw.cpp:548-618 ProximityCheck): 石头最近点距离生还者中心 < 半径且视线通畅就瞬移过去
+	     引爆 —— 完全不需要碰到命中盒。没算这一段, "瞄准腿边/头顶一点"的石头实战会中、线却飞过头。
+	     现在逐步与批量快通道都会判, 并照抄引擎的三个例外: 简单难度半径 ×0.75、跳过 checkpoint
+	     区内的生还者、跳过投掷者/同队。新增 tank_pred_near(默认 1)。
+	   * **P3 碰撞盒按飞行时间 4→16 长大。** CTankRock::ProximityThink(throw.cpp:626-641):
+	     MinSize=4 / FullSize=16 / GrowInterval=0.5 秒。原来固定 ±4, 中远距离会"穿过"实际
+	     会蹭到的墙角/箱角。新增 tank_pred_hull_grow(默认 1)。
+	   * **P5 出石点复刻引擎的防穿墙夹取。** throw.cpp:986-991 会用 ±4 hull 从坦克世界中心扫到
+	     debris 附着点, 被打断就把出石点改到 tr.endpos。插件原来没有这一夹, 贴墙/门框/楼梯下
+	     蓄力时起点比真实出石点更靠前 -> 落点偏。现在在 Pred_ComposeStart 之后、Pred_FixStart
+	     之前夹一次(夹取用 Pred_ClampFilter, 口径与引擎 CThrowTraceFilter 一致)。
+	   * **P6 修注释方向错误。** 原文写"弦在抛物线上方" —— 抛物线开口向下, 弦在**下方**。
+	     后果是可能漏掉"只被弧线擦到"的高处薄几何(挑檐/门楣); 已在注释里写清,
+	     并把 tank_pred_batch 的取舍(6 = 折中, 2/1 = 全程精查)写明。
+	   * **P7 出手偏移改用"车身 yaw 坐标系"**(Pred_WorldToBodyLocal / Pred_BodyLocalToWorld)。
+	     原来把偏移拆到瞄准角派生的 右/上/前 基上, 那个基随俯仰翻 —— 抬头 40° 时同一个姿势
+	     学到的手部偏移会投到错的世界方向(表现是"抬头扔时线突然偏一截")。手部附着点本来就跟
+	     身体朝向走, 与俯仰无关, 所以现在只用 yaw 建基(右=水平右向, 上=世界Z, 前=水平前向)。
+	   * **顺带修两个性能/正确性问题:**
+	     ① Pred_StepTrace 的重试循环原来对"没撞"也连做 4 次全量 trace(每发几十步 = 上百次浪费),
+	        现在 Pred_StepTraceOnce 返回 MISS/HIT/LEARNED 三态, 只有 LEARNED 才重扫;
+	     ② 近炸半径与 z_difficulty 字符串每发只读一次(g_fPredNearRadius), 不进内层循环。
+	   * 版本标记 PRED_BUILD 改为 2026-12-10-nearblast-hullgrow, tank_pred_debug>=1 时能在
+	     服务器日志里直接确认跑到的是哪个 build。
+	1.7.8-applefix (2026-12-10)  插件可视范围重新成为判定主体(1.7.7 过度纠正的回退)
+	   * 用户明确要求: **插件设置的可视范围必须参与判定**, 否则插件没有存在意义。
+	     1.7.7 把默认改成"引擎口径"(los_source=1)后, l4d2_tankvision_range 与
+	     t1/t2/t3 阶梯范围**完全不参与**判定, 等于把插件最核心的功能废掉了 —— 这是过度纠正。
+	   * 1.7.8 默认回到 los_source=0(**插件范围口径**), 它同时满足两个需求:
+	       ① 插件范围生效: 坦克眼睛 -> 生还者眼睛 <= 当前阶梯范围
+	          (基准 range=2000, 存活满 t1/t2/t3_time 后收到 1000/750/500)
+	       ② 转身不掉控: min_fov_dot 默认 -1.0 = **不限朝向**
+	          (旧版固定 0.7=±45°, 那是"转身就掉控"的根因)
+	       ③ 雾不参与: 插件射线是 MASK_VISIBLE, 只让世界几何体挡, 雾根本不在这条链上
+	       ④ 有宽限: 连续看不见超过 los_delay(默认跟随 z_frustration_los_delay=1.2 秒)
+	   * 两个口径的取舍(都在, 只是换了默认):
+	       los_source=0(默认): 插件范围说了算 -> 想要"活得越久看得越近"就用这个
+	       los_source=1(可选): 引擎计时器说了算 -> 完全照原版(10000, 基本不限朝向),
+	                           此时插件范围不参与; los_ignore_fog / los_fog_range 只在这条路上有意义
+	   * 结论对照(源码 + 二进制双确认):
+	       引擎坦克扫描 = TargetScan(this, team, 2.0f, 10000.0f)
+	       -> aimTolerance=2.0 使 m_closeDot = 1-2 = -1.0, 即 dot > -1 = 几乎不限朝向
+	       所以"转身不掉控"与"用插件范围"并不冲突: 引擎本来就不看朝向, 我们只是把
+	       引擎的 10000 换成插件自己的阶梯范围, 朝向仍然不限。
+	1.7.7-applefix (2026-12-10)  "看得见"改回引擎口径(源码核实) + 修怒气闸门偏移错位
+	   * 用户报的两个现象: ①坦克只要视角里没有生还者(转身)就掉控; ②c5m2 / c4m4 这类
+	     远距离地图, 明明远处还看得见也会掉控。
+	   * 源码核实(泄露源码 terrorplayerthinks.cpp / terrorplayer.h / util_shared.h):
+	     引擎判断"看得见"只有一条 ——
+	         GetTimeSinceThreatInLOS() > z_frustration_los_delay   才涨怒气
+	     这个计时器 m_threatInLOSTimer 由 CTerrorPlayer::CheckEnemySightings() 的
+	     **坦克专用兜底分支**刷新:
+	         TargetScan<CTerrorPlayer> scan(this, enemyTeam, 2.0f, 10000.0f);
+	     因为 aimTolerance=2.0 -> m_closeDot = 1.0-2.0 = -1.0, 也就是 "dot > -1" ——
+	     朝向锥实际上**等于不存在**(只有正后方点积恰为 -1 的那一个角度除外),
+	     范围 10000, 只要求 IsAbleToSee(DISREGARD_FOV) 的视线通畅(再叠雾/暗区过滤)。
+	     结论: 引擎眼里的"看得见"= 坦克到任一存活生还者视线通畅(<=10000, 几乎不限方向),
+	     并且有 z_frustration_los_delay 秒的宽限(本服 1.2 秒, 默认 2 秒)。
+	   * 插件原来把"看得见"实现成 更严的几何锥(+/-45° dot>=0.7) + 阶梯范围(2000/1000/750/500)
+	     + 瞬时判定(无宽限), 于是出现了"引擎认为看得见、不该涨"的局面被插件判成
+	     "看不见、必须扣" —— 这就是用户报的两个现象的直接原因:
+	       ① 转身 -> 生还者在锥外 -> 插件判看不见 -> 扣控(引擎此时仍然看得见)
+	       ② c5m2/c4m4 大视野地图, 生还者在 2000+ 之外 -> 插件判看不见 -> 扣控
+	     ⚠ 还有第三条(原版机制, 查图才看出来的): 引擎的 IsAbleToSee 里叠了 IsHiddenByFog,
+	     fogend 在 c4m4 只有 1200、c5m2 只有 2500 —— 比插件自己的 2000 基准范围还近。
+	     这就是这两张图特别容易掉控的原因(社区一直用 stripper 改 fogend 来治, 见
+	     cfg/stripper/applemod12v12/maps/c8m3_sewers.cfg 的同名修复)。
+	     本版用 l4d2_tankvision_los_ignore_fog(默认 1) 在引擎说看不见时补一次不含雾的
+	     纯几何判定来兜底, 不再需要动地图实体。
+	1.7.7 的做法(新增 l4d2_tankvision_los_source, 默认 1 = 引擎口径):
+	     * 1 = **以引擎自己的判定为准**: 直接读引擎记录的「最后看见生还者时刻」,
+	       即 gamedata 的 TankLastSeenOffset —— 它正是 m_threatInLOSTimer.m_timestamp。
+	       看得见(距今 <= los_delay) -> 冻结怒气; 看不见 -> 才允许扣控。
+	       **不再看朝向锥、不再看阶梯范围**: 任何仍然生效的收窄都会重新制造
+	       "引擎看得见、插件硬扣" 这个 bug 本身。
+	     * 0 = 旧口径(插件几何判定), 保留给需要"活得越久看得越近"的旧配置,
+	       但会把 los_delay 宽限和 min_fov_dot 一起补上(见下面两个新 cvar)。
+	   * 新增 l4d2_tankvision_los_delay(默认 -1 = 自动跟随引擎 z_frustration_los_delay):
+	     插件判定"看不见"要持续这么久才算真看不见(引擎口径下默认就等于引擎的值)。
+	   * 新增 l4d2_tankvision_min_fov_dot(默认 -1.0 = 不限制朝向, 与引擎的 -1.0 一致):
+	     只有 los_source=0 的旧口径才会用到; 原来固定的 l4d2_tankvision_dot 保留兼容。
+	   * **修一个潜在崩溃**: gamedata 的 TankGateOffset 两个平台都写错了 ——
+	     win 写的 14984(+0x3A88) 实际是**一个布尔 byte 标志**(bin/linux 现场反汇编确认
+	     `mov byte ptr [esi+0x3A88], 0` / `cmp byte ptr [esi+0x3A88], 0`);
+	     linux 写的 14992(+0x3A90) 是**另一个 IntervalTimer 对象**(+0x28 处成对出现
+	     `lea [ebx+0x3A90]` + `call IntervalTimer::Now`)。插件在 linux 上往 +0x3A90 写
+	     1.0 会踩坏那个 timer 的 **vptr**, 是崩溃/未定义行为; win 上是把 4 字节 1.0 写进
+	     一个本来只有 1 字节有意义的标志区。
+	     真正的"怒气闸门"是 m_frustrationTimer.m_timestamp = m_frustration + 0xC:
+	         win  m_frustration +0x3A8C -> gate +0x3A98 = 15000
+	         linux m_frustration +0x3A78 -> gate +0x3A84 = 14980
+	     本次把 gamedata 改成 15000 / 14980; 插件侧不再写死平台默认值 ——
+	     实测 spcomp 1.12 没有 _WIN32 / __linux__ 这类预定义宏, 写 #if 平台分支只会
+	     永远走同一支。改成"gamedata 读到才算数"(g_bTVOffsetsValid), 读不到就不碰内存。
 	1.7.6-applefix (2026-11-18)  修"插件掉控明显快于游戏" + 新增坦克控制权写入日志
 	   * 根因(不是把数字改小, 是有代码证据的叠加): 1.7.5 的"看不见-接管"写入分支在落后引擎时,
 	     除了"不写小", 还顺手把插件累加器抬到引擎读数上 ——
@@ -145,7 +251,7 @@
 #define PLG_NAME		   "Tank Attack Control Plus"
 #define PLG_AUTH		   "游而戏之,apples1949"
 #define PLG_DESC		   "-"
-#define PLG_VERS		   "1.7.6-applefix"
+#define PLG_VERS		   "1.7.9-applefix"
 #define PLG_URLS		   "-"
 
 #define IsValidClient(%1)  (0 < %1 <= MaxClients && IsClientInGame(%1))
@@ -203,7 +309,13 @@ enum ApexSkillCostType
        即加速度 = sv_gravity * 0.4 (默认 800 * 0.4 = 320 点/秒^2)
      * 石头碰撞盒 ±4 点 (CTankRock::Spawn 写入)
      * 石头凡命中即碎(不反弹, CTankRock::Detonate), 所以只需要算到第一次碰撞 */
-#define PRED_HULL_SIZE	   4.0	  /* 石头碰撞盒半径(引擎值 ±4 点) */
+#define PRED_HULL_SIZE	   4.0	  /* 石头刚释放时的碰撞盒半径(引擎 CTankRock::Spawn 写 ±4 点) */
+/* 石头碰撞盒会随飞行时间长大: CTankRock::ProximityThink (throw.cpp:626-641)
+   MinSize=4 / FullSize=16 / GrowInterval=0.5 秒 —— 线性长到 ±16 之后固定。
+   以前这里用固定 ±4, 中远距离(>0.5 秒)会"穿过"实际会蹭到的墙角/箱角。 */
+#define PRED_HULL_FULL_SIZE  16.0 /* 飞行满 0.5 秒后的碰撞盒半径(引擎值 ±16 点) */
+#define PRED_HULL_GROW_TIME  0.5  /* 从 ±4 长到 ±16 所用时间(秒) */
+#define PRED_ROCK_RADIUS_DEF 100.0 /* z_tank_rock_radius 的引擎默认值(throw.cpp:42) */
 #define PRED_FALLBACK_SPEED 800.0 /* 取不到 z_tank_throw_force 时的兜底出石初速 */
 #define PRED_PHYS_STEP	   0.02	  /* 物理推进步长(秒): 越小越不容易漏掉薄墙 */
 #define PRED_BEAM_LIFE	   0.055 /* 每段光束存活时间(秒): 配合 tank_pred_emit(0.033s) 只叠 1~2 份,
@@ -243,7 +355,7 @@ enum ApexSkillCostType
 #define PRED_DEBUG_FULL	  2 /* 详细: 起手/结束、贴图索引、画了几段、命中与否(写日志+发给玩家) */
 
 /* 调试日志版本标记: 进服看服务器日志里这一行就知道跑的是哪个 build */
-#define PRED_BUILD		  "2026-10-20-startsolid"
+#define PRED_BUILD		  "2026-12-10-nearblast-hullgrow"
 
 Handle g_hFwdSkillCost;
 Handle g_hFwdTracRockHit;
@@ -263,23 +375,47 @@ int	   BhopBtn[MAXPLAYERS + 1];	   /* 上一帧按键快照(检测 IN_JUMP 按�
 int	   BhopTick[MAXPLAYERS + 1];   /* 下一次连跳允许的最小 tick(lilac: next_bhop) */
 int	   BhopChain[MAXPLAYERS + 1];  /* 当前连续完美连跳次数(lilac: perfect_bhops) */
 
-ConVar Apex[52];
 
 /* -----------------------------------------------------------
 	坦克视野(原独立插件 l4d2_tank_vision.sp, 已合并回本插件)
 	-----------------------------------------------------------
-	为什么必须自己算「看得见」(实测结论, 别再走回头路):
-	  玩家控坦克时, 引擎那条“敌人可见性”路径(CTerrorPlayer::CheckEnemySightings)
-	  一次都不跑 —— 它属于 AI think, 只有 AI 控特感才走。玩家坦克的 m_frustration
-	  是无条件累加的: 看得见看不见都照涨, 到 100 就 tank_frustrated 掉控。
-	  所以本插件自己判: 看得见 -> **冻结**怒气(只挡住它继续涨, 不清 0: 已经消耗掉的
-	  控制权不会因为看得见而补回来, 见 1.7.5); 看不见 -> 不干预引擎自己的累积, 只在
-	  “跟踪石命中 / 存活满门限”这两个状态下按原版节奏额外再扣一点(见下面“扣控”说明)。
+	为什么必须自己算「看得见」—— 1.7.7 更正: 这句以前写反了
+	  旧注释(1.7.6 及以前)说: “玩家控坦克时引擎那条 CheckEnemySightings 一次都不跑,
+	  它属于 AI think, 只有 AI 控特感才走, 玩家坦克的 m_frustration 是无条件累加的”。
+	  **这是错的**(泄露源码 + 现版二进制双平台都核实过):
+	    CTerrorPlayer::PostThink() 会调用 CheckEnemySightings(), 对所有存活玩家都跑,
+	    不限 AI; 引擎在 UpdateZombieFrustration() 里正是用它刷新的 m_threatInLOSTimer
+	    来决定涨不涨怒气(GetTimeSinceThreatInLOS() > z_frustration_los_delay)。
+	  也就是说: **引擎本来就有“看得见就不涨”的行为**, 玩家坦克同样享受。
+	  旧的错误前提导致插件用一套更严的口径(±45° 锥 + 阶梯范围)去“补”一个本来已经存在的
+	  判定, 于是出现了“引擎认为看得见、插件硬扣” —— 用户报的两个现象(转身掉控、
+	  c5m2/c4m4 远距离掉控)都是这么来的。
+	  1.7.7 起默认 l4d2_tankvision_los_source=1: 直接读引擎的 m_threatInLOSTimer,
+	  与引擎口径完全一致。
+	  插件仍然需要“干预”的部分只剩: 看得见时**冻结**怒气(只挡住继续涨, 不清 0, 见 1.7.5),
+	  以及“跟踪石命中 / 存活满门限”这两个自定义扣控加成(见下面“扣控”说明)。
 
-	判定口径(三条全过才算看得见):
+	判定口径(l4d2_tankvision_los_source=1, 默认, 与引擎一致):
+	  看得见 = 引擎记录的「最后看见生还者时刻」距今 <= z_frustration_los_delay(本服 1.2 秒)
+	  而引擎刷新那条记录的路径是(TargetScan(this, team, 2.0f, 10000.0f)):
+	    * 朝向: 不限制(aimTolerance=2.0 -> m_closeDot=-1.0, 只有正后方点积恰为 -1 除外)
+	    * 距离: 10000
+	    * 视线: IsAbleToSee(DISREGARD_FOV), 再叠雾(IsHiddenByFog)与 nav 暗区过滤
+	  因此 1.7.7 不再使用下面的朝向锥/阶梯范围做判定(阶梯只在 los_source=0 时还生效)。
+	  雾那一层由 l4d2_tankvision_los_ignore_fog(默认 1)兜底: 引擎说看不见时再补一次
+	  不含雾的纯几何判定, 免得 fogend 只有 1200~2500 的地图把远距离视线判成看不见。
+	  ⚠ 这个兜底**比引擎略宽松**, 两处差异要心里有数:
+	     * 引擎的 ComputeLOS 会被"非战斗角色但阻挡视线"的实体挡住(CTraceFilterNoCombatCharacters
+	       会放过它们, 但 MASK_OPAQUE 会被它们挡), 插件的射线只让世界几何体挡;
+	     * 引擎还有 nav 暗区(SPAWN_OBSCURED + nav_obscure_range 默认 400)那一层, 插件没有。
+	  换句话说: 兜底只用来抵消"雾"这一层, 不是"完全复刻引擎"。想严格按引擎就把
+	  l4d2_tankvision_los_ignore_fog 设 0。
+
+	判定口径(l4d2_tankvision_los_source=0, 旧口径, 保留兼容):
 	  距离  : 坦克眼睛 -> 生还者眼睛 <= 当前档位范围(范围按存活时长阶梯收紧)
-	  朝向锥: 坦克视线与目标方向点积 >= l4d2_tankvision_dot (0.7≈±45°)
+	  朝向锥: l4d2_tankvision_min_fov_dot(默认 -1 = 不限朝向; 旧版固定 0.7≈±45°)
 	  视线  : MASK_VISIBLE 射线, 只让世界几何体挡(忽略所有客户端实体)
+	  宽限  : 连续看不见超过 l4d2_tankvision_los_delay 才开始扣控
 
 	扣控规则(2026-11 需求, 最终版):
 	  * 接管门槛: 坦克存活满 start_time(默认 240 秒 = 4 分钟)之后, 插件才开始接管控制权;
@@ -296,6 +432,8 @@ ConVar Apex[52];
 	    涨, 所以看不见时怒气会从冻结点继续涨到 100 -> 引擎自己的 tank_frustrated 掉控照常生效。
 	  * 两条秒数提示各说各的语义(1.7.5): “视野范围阶梯门槛”(t1/t2/t3_time) 只决定多远算看得见;
 	    “接管门槛”(start_time) 只决定插件从第几秒开始扣控制权。提示里两个数字都带标签, 不混用。
+	  * 1.7.7: los_source=1(默认)下阶梯范围与朝向锥都不参与判定, 所以也**不再播报"范围收紧"**
+	    (播了会让人以为判定被收窄, 实际根本没用它 —— 这正是用户困惑的来源之一)。
 	  * 与引擎“取大”, 不叠加(1.7.6): 玩家坦克的怒气是引擎每秒 +5 累加的, 只要
 	    force_blind=1 引擎就一定在涨; 插件这一笔只在**更靠前**时才写上去(iWant > iMeter),
 	    落后时只抬这一笔要写的值、不改插件自己的累加器 —— 所以面板上的速度是
@@ -326,6 +464,21 @@ ConVar Apex[52];
 #define APEX_TV_FORCE_DROP	48	/* 1=扣满100且引擎不判掉控时, 由插件走原生换控(备用) */
 #define APEX_TV_FORCE_BLIND	49	/* 1=插件判定看不见时, 把引擎的"最后看见时间"写老, 让引擎自己走原生掉控 */
 #define APEX_TV_WRITE_LOG	50	/* 1=记录插件每一次写坦克控制权(时间/新旧值/delta/原因) 0=关; 与 debug 无关 */
+#define APEX_TV_LOS_SOURCE	51	/* "看得见"用谁的口径: 1=引擎(读 m_threatInLOSTimer, 见 1.7.7) 0=插件几何(旧口径) */
+#define APEX_TV_LOS_DELAY	52	/* "看不见"要持续多久才算真看不见(-1=跟随引擎 z_frustration_los_delay) */
+#define APEX_TV_MIN_FOV_DOT	53	/* 朝向锥下限(只对 los_source=0 生效; -1=不限朝向, 与引擎等价) */
+#define APEX_TV_LOS_IGNORE_FOG	54	/* 1=引擎判定看不见时再补一次纯几何判定(不含雾), 治大视野地图误判 */
+#define APEX_TV_LOS_FOG_RANGE	55	/* 雾兜底的判定距离(默认 10000 = 引擎坦克扫描的 MaxRange; 0=不限) */
+
+/* 石头轨迹预测: 对齐引擎真实命中判定的三处补强(详见 Apex.sp 预测段的 PRED_* 注释) */
+#define APEX_PRED_NEAR		56	/* 1=预测里计算 z_tank_rock_radius 近炸半径(引擎真正的主要命中方式) 0=只算命中盒 */
+#define APEX_PRED_HULL_GROW	57	/* 1=碰撞盒按飞行时间 4->16 长大(与 CTankRock::ProximityThink 一致) 0=固定 ±4 */
+#define APEX_PRED_OFF_LEARN	58	/* 1=按姿势学习出手偏移(不依赖 tank_pred_debug) 0=只用起手快照 */
+
+/* cvar 数组尺寸由"最大编号 + 1"推出, 不再靠人工对齐: 以后加 cvar 只改上面的编号即可。
+   声明必须放在编号定义之后(所以它在文件中部而不是变量区), 否则宏还没展开。 */
+#define APEX_MAX_CVARS	(APEX_PRED_OFF_LEARN + 1)
+ConVar Apex[APEX_MAX_CVARS];
 
 /* 引擎原始 m_frustration: 0 -> 100 累加, 到顶即掉控(把坦克交给 AI) */
 #define TV_FRUSTRATION_MAX	100
@@ -336,10 +489,24 @@ ConVar Apex[52];
 #define VISION_SEEN_HOLD_TOL	10
 
 ConVar g_hTankVisionControlAfter;    /* tankcontrol_trac_after: 跟踪石命中后的加速持续时间(0=到死亡/交接) */
+ConVar g_hZFrLosDelay;               /* 1.7.7: z_frustration_los_delay 的句柄缓存(引擎的"看见宽限") */
 
 Handle g_hTVGateConf;						/* gamedata: CTerrorPlayer 怒气闸门偏移 */
-int    g_iTVGateOffset = 14984;				/* 默认 Windows 偏移, 加载 gamedata 后覆盖 */
-int    g_iTVLastSeenOffset = 12604;			/* 「最后看见生还者时刻」偏移 */
+/* 1.7.7: 修正偏移错位(源码 + 现场反汇编双重复核, 详见文件头 1.7.7 注释)。
+   真正的"怒气闸门" = m_frustrationTimer.m_timestamp = m_frustration + 0xC:
+     win   m_frustration +0x3A8C -> +0x3A98 = 15000
+     linux m_frustration +0x3A78 -> +0x3A84 = 14980
+   旧值 14984(+0x3A88) 在 win 上是布尔 byte 标志, 14992(+0x3A90) 在 linux 上是另一个
+   IntervalTimer 对象起点(往那里写 float 会踩坏它的 vptr)。
+
+   ⚠ 这里**故意不再写死平台默认值**: SourcePawn 没有 _WIN32 / __linux__ 这类预定义宏
+   (实测 spcomp 1.12 两个宏都不存在), 写 #if 平台分支只会永远走同一支 —— 那比没有更危险。
+   所以改成"gamedata 读到才算数": 两个偏移的默认值都是 0, 只有 GameConfGetOffset 成功
+   才置 g_bTVOffsetsValid, 所有依赖这两个偏移的路径(开闸门 / 强制致盲 / 读引擎计时器)
+   都会先看这个标志。gamedata 丢了就自动退回几何口径, 绝不会往错误的地址上读写。 */
+int    g_iTVGateOffset = 0;					/* 0 = 未从 gamedata 读到; 见 g_bTVOffsetsValid */
+int    g_iTVLastSeenOffset = 0;				/* 「最后看见生还者时刻」= m_threatInLOSTimer.m_timestamp */
+bool   g_bTVOffsetsValid;					/* 两个偏移都从 gamedata 成功读到(否则不碰引擎内存) */
 bool   g_bTVGateLogged[MAXPLAYERS + 1];		/* 该坦克已经记过"闸门已打开"日志 */
 float  g_fVisionEngAcc[MAXPLAYERS + 1];		/* 引擎怒气速率统计: 窗口内增量 */
 float  g_fVisionEngSpan[MAXPLAYERS + 1];	/* 引擎怒气速率统计: 窗口时长 */
@@ -364,6 +531,7 @@ int    g_iVisionMeter[MAXPLAYERS + 1];     /* 上次观察到的怒气原始值(
 float  g_fVisionEngineAt[MAXPLAYERS + 1];   /* 上次观察到"引擎自己让怒气上涨"的时刻(判游戏是否在掉控) */
 float  g_fVisionMeterF[MAXPLAYERS + 1];     /* 插件接管时的怒气读数(浮点): 每秒 += 速率, 直接覆盖写 m_frustration */
 float  g_fVisionSeenHold[MAXPLAYERS + 1];   /* 看得见期间的"怒气冻结值"(-1 = 这一段还没建立): 只挡住继续涨, 绝不往上补 */
+float  g_fVisionLosSeenAt[MAXPLAYERS + 1];  /* 1.7.7 los_source=0 旧口径用: "连续看不见"的**起始时刻**(0=当前看得见/计时未开), 用来算 los_delay 宽限 */
 float  g_fVisionPayAt[MAXPLAYERS + 1];      /* 上次"插件强制扣控"的时刻(与游戏掉控频率一致: 每秒一笔) */
 float  g_fVisionSampleAt[MAXPLAYERS + 1];  /* 上次结算时刻 */
 float  g_fVisionChatAt[MAXPLAYERS + 1];    /* 每秒一条调试日志的节流 */
@@ -473,6 +641,7 @@ float  g_fPredDraw[MAXPLAYERS + 1][PRED_SEG_MAX + 1][3]; /* 采样后的线段�
 int	   g_iPredDrawCount[MAXPLAYERS + 1];				 /* 端点数(>=2 才画) */
 float  g_fPredImpact[MAXPLAYERS + 1][3];				 /* 命中点(落点标记用) */
 bool   g_bPredHasImpact[MAXPLAYERS + 1];				 /* 是否真的撞到东西(没撞就不画落点标记) */
+bool   g_bPredNearHit[MAXPLAYERS + 1];					 /* 本发落点是"近炸半径"判出来的(而不是命中盒/几何) */
 float  g_fPredCalcAt[MAXPLAYERS + 1];					 /* 上次重算时间 */
 float  g_fPredImpactTime[MAXPLAYERS + 1];			 /* 预测的飞行时间(命中时刻, 没命中=最长预测时间) */
 int	   g_iPredHitEnt[MAXPLAYERS + 1];				 /* 预测停在哪: 命中的实体索引(0=世界) */
@@ -496,6 +665,16 @@ float  g_fPredLastVel[MAXPLAYERS + 1][3];				 /* 上次重算时的初速 */
 float  g_fPredLastAng[MAXPLAYERS + 1][3];				 /* 上次重算时的瞄准角度 */
 ConVar g_hSvGravity;				/* sv_gravity: 石头重力 = sv_gravity * 0.4 */
 ConVar g_hThrowForce;				/* z_tank_throw_force: 石头出石初速 */
+ConVar g_hRockRadius;				/* z_tank_rock_radius: 石头近炸半径(引擎默认 100 点) */
+ConVar g_hZDifficulty;				/* z_difficulty: 简单难度下近炸半径 ×0.75(与引擎一致) */
+ConVar g_hCollIncapRock;			/* collision_tankrock_incap: 1=石头穿过倒地生还者(预测线也要穿过) */
+
+/* 近炸判定的候选生还者列表: 每次 Pred_Calc 开头建一次, 逐步只做距离计算(避免每步都扫玩家) */
+int	  g_iPredCandCount;
+int	  g_iPredCandTank;						   /* 建表时的投掷坦克(近炸视线过滤器要排除他) */
+float g_fPredNearRadius;					   /* 本发的近炸半径(每发算一次: 读 cvar + 难度修正不该进内层循环) */
+int	  g_iPredCandSurvivor[MAXPLAYERS + 1];
+float g_fPredCandCenter[MAXPLAYERS + 1][3];
 ConVar g_hTankSwapMenuSecs;			/* l4d2_tank_swap 的 l4d_tankswap_menudisplay(选克面板显示秒数), 取不到时按 5 秒 */
 
 public Plugin myinfo =
@@ -628,13 +807,16 @@ public void
 	Apex[27] = CreateConVar("tank_pred_lockout", "0.6", "掷出后的锁定期(秒): 收招阶段引擎还会重选投掷动作, 这段时间内不重开预测窗口(否则石头离手后线会再出现, 而且会取到收招姿势让线画在脚边)", _, true, 0.0, true, 3.0);
 	Apex[26] = CreateConVar("tank_pred_emit", "0.033", "光束发射间隔(秒): 越小越跟手但残影越多(残影=多条线叠在一起). 30Hz 配光束寿命 0.055 秒刚好一条线", _, true, 0.01, true, 0.2);
 	Apex[25] = CreateConVar("tank_pred_off_r", "14.0", "画线视觉右移(点): 整条线往准星右侧让开避免挡视线, 末端收敛到真实落点. 0=不偏移", _, true, 0.0, true, 64.0);
+	Apex[APEX_PRED_NEAR] = CreateConVar("tank_pred_near", "1", "预测时计算石头近炸半径(z_tank_rock_radius, 默认100点): 石头擦到生还者就会爆, 不算这条预测线会飞过头. 0=只算命中盒(旧行为)", _, true, 0.0, true, 1.0);
+	Apex[APEX_PRED_HULL_GROW] = CreateConVar("tank_pred_hull_grow", "1", "预测碰撞盒按飞行时间从 ±4 长大到 ±16(0.5秒内, 与引擎 CTankRock 一致). 0=固定 ±4(旧行为)", _, true, 0.0, true, 1.0);
+	Apex[APEX_PRED_OFF_LEARN] = CreateConVar("tank_pred_off_learn", "1", "按投掷姿势学习出手偏移(用引擎真实出石点校准, 越用越准). 0=只用本发起手快照. 与 tank_pred_debug 无关", _, true, 0.0, true, 1.0);
 
 	/* 坦克视野(原 l4d2_tank_vision.sp): 判定口径 / 范围阶梯 / 额外扣控
 	   扣控只有两项加成(跟踪石命中 / 存活满门限); step <=0 时自动读 tankcontrol_trac_base,
 	   alive_time <0 时自动读 tankcontrol_trac_longlife_time(读不到就视为关闭)。 */
 	Apex[APEX_TV_ENABLE]      = CreateConVar("l4d2_tankvision_enable", "1", "坦克视野: 1=接管(看得见就不掉控; 看不见时按跟踪石命中/存活满门限额外扣控制权) 0=关闭(原版行为)", _, true, 0.0, true, 1.0);
-	Apex[APEX_TV_RANGE]       = CreateConVar("l4d2_tankvision_range", "2000.0", "基准可见范围(单位): 未到阶梯门槛时用这个值, 0=无限");
-	Apex[APEX_TV_DOT]         = CreateConVar("l4d2_tankvision_dot", "0.7", "朝向锥: 坦克视线与目标方向点积下限. 0.7≈±45°(与引擎 z_alert_dot 同源), 写 -1 只退化成前半球", _, true, -1.0, true, 1.0);
+	Apex[APEX_TV_RANGE]       = CreateConVar("l4d2_tankvision_range", "2000.0", "基准可见范围(单位): 未到阶梯门槛时用这个值, 0=无限. los_source=0(默认)时这是判定的主要依据; los_source=1 时不参与");
+	Apex[APEX_TV_DOT]         = CreateConVar("l4d2_tankvision_dot", "0.7", "朝向锥(仅在 l4d2_tankvision_min_fov_dot 被写成非法值 < -1 时才作为兜底; 正常由 min_fov_dot 决定). 0.7≈±45°", _, true, -1.0, true, 1.0);
 	Apex[APEX_TV_INTERVAL]    = CreateConVar("l4d2_tankvision_interval", "0.2", "视野判定间隔(秒)", _, true, 0.05, true, 1.0);
 	Apex[APEX_TV_DEBUG]       = CreateConVar("l4d2_tankvision_debug", "2", "调试输出(聊天框+服务器日志): 0=安静 1=每秒一条(发给坦克本人, 含是否看得见) 2=再加范围收紧/开始扣控/每笔扣控日志", _, true, 0.0, true, 2.0);
 	Apex[APEX_TV_T1_TIME]     = CreateConVar("l4d2_tankvision_t1_time", "270.0", "阶梯1: 坦克存活满多少秒开始收紧可见范围(0=禁用该档)");
@@ -656,6 +838,31 @@ public void
 	Apex[APEX_TV_FORCE_BLIND] = CreateConVar("l4d2_tankvision_force_blind", "1", "1=插件判定看不见时, 把引擎记录的「最后看见生还者时刻」写老, 让引擎自己也判定看不见 -> 走原生掉控(有玩家=二控, 没玩家=AI); 0=不碰引擎内存", _, true, 0.0, true, 1.0);
 	Apex[APEX_TV_WRITE_LOG]   = CreateConVar("l4d2_tankvision_write_log", "1", "坦克控制权写入日志: 1=插件每一次写 m_frustration 都记一条([tankvision-write] 服务器本地时间 + GetGameTime 秒数 + 玩家 + 旧值->新值 + delta + 速率来源 + 原因), 写进 SourceMod 日志 logs/; 与 l4d2_tankvision_debug 无关. 0=不记录", _, true, 0.0, true, 1.0);
 
+	/* 1.7.7: "看得见"用谁的口径。默认 1 = 引擎口径(源码核实, 见文件头 1.7.7 说明)。
+	   引擎口径下朝向锥与阶梯范围都不再参与判定 —— 这是用户报的"转身/远距离就掉控"的根因,
+	   任何仍然生效的收窄都会重新制造"引擎看得见、插件硬扣"。 */
+	/* 1.7.8: 默认改回 0 = 插件范围口径。
+	   用户明确要求: **插件设置的可视范围必须参与判定**, 否则这个插件没有意义。
+	   0 = 插件口径(默认): 坦克到生还者 <= 阶梯范围(l4d2_tankvision_range + t1/t2/t3)
+	       且视线通畅 -> 看得见。**不看朝向**(min_fov_dot 默认 -1 = 不限, 所以转身不掉控),
+	       **射线不含雾**(MASK_VISIBLE 只让世界几何体挡, 雾根本不参与), 带 los_delay 宽限。
+	   1 = 引擎口径: 直接读引擎的 m_threatInLOSTimer, 距离/朝向全按引擎(10000, 基本不限朝向)。
+	       这条路上插件范围**完全不参与** —— 只留给"想完全照原版"的场合。 */
+	Apex[APEX_TV_LOS_SOURCE]  = CreateConVar("l4d2_tankvision_los_source", "0", "「看得见」按谁的口径判: 0=插件范围口径(默认: 用 l4d2_tankvision_range + t1/t2/t3 阶梯范围, 不看朝向所以转身不掉控, 射线不含雾) 1=引擎口径(读引擎的「最后看见生还者时刻」, 距离按引擎 10000, 插件范围不参与)", _, true, 0.0, true, 1.0);
+	Apex[APEX_TV_LOS_DELAY] = CreateConVar("l4d2_tankvision_los_delay", "-1.0", "插件判定「看不见」需要持续多久才算真看不见(秒). -1=自动跟随引擎的 z_frustration_los_delay(本服配置 1.2, 引擎默认 2). 这个宽限是引擎原生行为: 短暂被墙挡住/短暂转身不会立刻掉控", _, true, -1.0, true, 60.0);
+	Apex[APEX_TV_MIN_FOV_DOT] = CreateConVar("l4d2_tankvision_min_fov_dot", "-1.0", "朝向锥下限(只对 los_source=0 的旧口径生效): -1.0=不限朝向(与引擎的 TargetScan aimTolerance=2.0 等价, 默认) 0.0=前半球 0.7=+/-45°(旧版行为). los_source=1 时本项完全不参与", _, true, -1.0, true, 1.0);
+	/* 引擎的 IsAbleToSee 里还叠了 IsHiddenByFog(range): 雾的 end 在不少地图上只有 1200~2500,
+	   于是"视线通畅但隔着大半个地图"在引擎眼里也算看不见。这是原版行为, 但大服普遍不接受
+	   (社区直接用 stripper 调大 fogend)。默认 1 = 补一次纯几何判定, 让大视野地图不再误判。 */
+	/* 注意: 本项**只在 los_source=1(引擎口径)下有意义**。
+	   los_source=0(默认, 插件范围口径)本来就不含雾 —— 插件射线是 MASK_VISIBLE, 只让世界
+	   几何体挡, 雾根本不参与, 所以不需要这个兜底。 */
+	Apex[APEX_TV_LOS_IGNORE_FOG] = CreateConVar("l4d2_tankvision_los_ignore_fog", "1", "【仅 los_source=1 有效】1=引擎判定「看不见」时, 再补一次不含雾、不限朝向的纯几何视线判定, 视线通畅就不扣控. 0=严格按引擎(含雾). los_source=0(默认)时插件射线本来就不含雾, 本项无作用", _, true, 0.0, true, 1.0);
+	/* 雾兜底的判定距离: 默认 10000 = 引擎坦克扫描自己的 MaxRange。
+	   以前这里错用了 l4d2_tankvision_range(2000), 于是在 2000~10000 之间引擎因雾判"看不见"
+	   时兜底也够不着, 大视野地图的远处掉控并没有被真正修好。 */
+	Apex[APEX_TV_LOS_FOG_RANGE] = CreateConVar("l4d2_tankvision_los_fog_range", "10000.0", "【仅 los_source=1 且 los_ignore_fog=1 有效】雾兜底的判定距离(单位). 默认 10000 = 引擎坦克扫描自己的范围. 0=不限距离. los_source=0(默认)时本项无作用", _, true, 0.0);
+
 	/* 版本/关键参数落一条日志: 现场核对"服务器跑的到底是不是这个 build" */
 	LogMessage("[tankvision] build %s loaded: enable=%d base=%.1f start=%.0fs alive=%.0fs extra=%.1f/%.1f force=%d seen_clear=%d",
 		PLG_VERS, Apex[APEX_TV_ENABLE].IntValue, VisionBaseStep(), VisionStartTime(), VisionAliveTime(),
@@ -670,12 +877,13 @@ public void
 		/* -1 = "这辆坦克这段控制权还没进入过看得见状态"(0 是合法冻结值, 不能拿来当未初始化):
 		   漏了这一步, 插件加载后第一次判定"看得见"时 hold 会是 0 -> 又把怒气写回 0 = 回满 bug */
 		g_fVisionSeenHold[i]  = -1.0;
+		g_fVisionLosSeenAt[i] = 0.0;
 	}
 
 	/* 坦克生命期记录: 清空所有槽位并把 client -> 槽 的映射置 -1(没有记录的 client 一律 -1) */
 	VisionLifeResetAll();
 
-	/* 怒气闸门偏移(用于 l4d2_tankvision_gate): 读不到就用默认 Windows 偏移 */
+	/* 怒气闸门偏移(用于 l4d2_tankvision_gate): 读不到就不碰引擎内存(见上面 1.7.7 说明) */
 	g_hTVGateConf = LoadGameConfigFile("apex_tank_vision");
 	if (g_hTVGateConf != null)
 	{
@@ -690,12 +898,27 @@ public void
 		g_hTVGateConf = null;
 	}
 
+	/* 两个偏移必须同时拿到才允许碰引擎内存: 缺一个就说明 gamedata 没加载/键名被改,
+	   这时按偏移去读写等于往随机地址上写 —— 宁可整体退回几何口径。 */
+	g_bTVOffsetsValid = (g_iTVGateOffset > 0 && g_iTVLastSeenOffset > 0);
+
+	if (!g_bTVOffsetsValid)
+	{
+		LogMessage("[tankvision] gamedata apex_tank_vision 没读到偏移(TankGateOffset=%d TankLastSeenOffset=%d) -> 自动退回插件几何口径, 不碰引擎内存; 请检查 addons/sourcemod/gamedata/apex_tank_vision.txt",
+			g_iTVGateOffset, g_iTVLastSeenOffset);
+
+		/* los_source=1 完全依赖引擎计时器, 没有偏移时它会把每辆坦克都判成"看不见";
+		   这里强制降到 0(几何口径), 保证功能可用而不是静默失效。 */
+		if (Apex[APEX_TV_LOS_SOURCE].BoolValue)
+			Apex[APEX_TV_LOS_SOURCE].SetInt(0);
+	}
+
 	/* 所有坦克视野参数都挂变更钩子: 现场改 cvar 不需要重载插件 —— 钩子里重启判定定时器、
 	   复位各坦克"已通知范围"标记, 下一个判定周期(<= interval)就按新值生效;
 	   debug>=1 时会写一条日志, 用来核对"改的值到底有没有被插件读到"。
 	   以前只给 enable / interval 挂了钩子, 改 range / step / start_time 靠每 tick 实时读,
 	   值本身是实时生效的, 但现场没有任何反馈, 才会被当成"改了不生效"。 */
-	for (int i = APEX_TV_ENABLE; i <= APEX_TV_FORCE_BLIND; i++)
+	for (int i = APEX_TV_ENABLE; i <= APEX_TV_LOS_FOG_RANGE; i++)
 	{
 		if (Apex[i] != null)
 			Apex[i].AddChangeHook(OnTankVisionCvarChanged);
@@ -705,6 +928,9 @@ public void
 	/* 石头轨迹预测用到的游戏 cvar: 缓存句柄, 避免每帧 FindConVar */
 	g_hSvGravity  = FindConVar("sv_gravity");		 /* 引擎 cvar, L4D2 恒存在; 取不到时按 800 兜底 */
 	g_hThrowForce = FindConVar("z_tank_throw_force"); /* 服务端 cvar, 默认 800; 取不到时按 800 兜底 */
+	g_hRockRadius = FindConVar("z_tank_rock_radius"); /* 引擎 cvar, 默认 100; 取不到时按 100 兜底 */
+	g_hZDifficulty = FindConVar("z_difficulty");	  /* 只用来复刻"简单难度半径 ×0.75" */
+	g_hCollIncapRock = FindConVar("collision_tankrock_incap"); /* 由 l4d2_collision_adjustments 提供, 可能不存在 */
 
 	/* 版本标记 + 重力自检: 只在 tank_pred_debug >= 1 时写日志。
 	   默认 0 时插件完全静默(不写日志、不发聊天), 部署核对时临时 sm_cvar tank_pred_debug 1 看一眼再设回 0。 */
@@ -1466,29 +1692,47 @@ public void L4D_TankRock_OnRelease_Post(int tank, int rock, const float vecPos[3
 			GetVectorLength(pred), pred[0], pred[1], pred[2],
 			GetVectorLength(vecVel), vecVel[0], vecVel[1], vecVel[2]);
 
-	if (Apex[16].IntValue < PRED_DEBUG_KEY)
-		return;
+	/* ⚠ 以前这里有一句 `if (Apex[16].IntValue < PRED_DEBUG_KEY) return;`, 于是"学习出手偏移"
+	   和"记录石头实飞"这两块**只在调试档位下才执行** —— 而 tank_pred_debug 默认 0,
+	   生产环境等于从来没学过姿势偏移: 每一发都退化成 slot 0 的"起手瞬间快照"
+	   (那时手臂还在蓄力低位), 起点系统性偏低/偏后, 正是"预测落点总差一点"的主因。
+	   现在这两块无条件执行, 只有 PredLog 受档位控制(它内部自己判档位)。 */
 
-	/* 学到这个姿势真正的出手偏移(车身坐标系): 引擎给的出石点 - 眼睛锚点。
-	   同姿势多次投掷做加权平均(0.7/0.3), 越用越准; 之后预测就用这个固定值, 不再跟手臂动画。 */
-	if (g_iPredSeq[tank] >= 49 && g_iPredSeq[tank] <= 51)
+	/* 学到这个姿势真正的出手偏移(车身 yaw 系): 引擎给的出石点 - 眼睛锚点。
+	   同姿势多次投掷做加权平均(0.7/0.3), 越用越准; 之后预测就用这个固定值, 不再跟手臂动画。
+	   取样优先用我们读到的 handPos(原始附着点): 引擎的 vecPos 在贴墙时会做 hull 夹取
+	   (throw.cpp:986-991), 夹过的样本会把均值带偏, 那正是"偶尔一发线偏低"的来源。 */
+	if (Apex[APEX_PRED_OFF_LEARN].BoolValue && g_iPredSeq[tank] >= 49 && g_iPredSeq[tank] <= 51)
 	{
 		int	  pose = g_iPredSeq[tank] - 48;
-		float vis[3], fwd[3], right[3], up[3], d[3];
+		float vis[3], d[3], local[3], samplePos[3];
+
+		/* 取样源: 优先我们自己读到的原始手部附着点; 读不到才用引擎回调给的出石点
+		   (那个点在贴墙时已被 hull 夹取, 会把均值带偏) */
+		if (handOk)
+		{
+			samplePos[0] = handPos[0];
+			samplePos[1] = handPos[1];
+			samplePos[2] = handPos[2];
+		}
+		else
+		{
+			samplePos[0] = vecPos[0];
+			samplePos[1] = vecPos[1];
+			samplePos[2] = vecPos[2];
+		}
 
 		GetPredStart(tank, angles, vis);
-		GetAngleVectors(angles, fwd, right, up);
-		NormalizeVector(fwd, fwd);
-		NormalizeVector(right, right);
-		NormalizeVector(up, up);
 
-		d[0] = vecPos[0] - vis[0];
-		d[1] = vecPos[1] - vis[1];
-		d[2] = vecPos[2] - vis[2];
+		d[0] = samplePos[0] - vis[0];
+		d[1] = samplePos[1] - vis[1];
+		d[2] = samplePos[2] - vis[2];
 
-		float l0 = d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
-		float l1 = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
-		float l2 = d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2];
+		Pred_WorldToBodyLocal(angles, d, local);
+
+		float l0 = local[0];
+		float l1 = local[1];
+		float l2 = local[2];
 
 		float sampleLen = GetVectorLength(d);
 		float avgLen	= GetVectorLength(g_fPredPoseOff[tank][pose]);
@@ -1511,9 +1755,10 @@ public void L4D_TankRock_OnRelease_Post(int tank, int rock, const float vecPos[3
 			g_bPredPoseOk[tank][pose]	  = true;
 		}
 
-		PredLog(tank, PRED_DEBUG_KEY, "学到姿势%d 出手偏移(车身系): 右%.0f 上%.0f 前%.0f |均值%.0f| 本次测得|%.0f|",
+		PredLog(tank, PRED_DEBUG_KEY, "学到姿势%d 出手偏移(车身yaw系): 右%.0f 上%.0f 前%.0f |均值%.0f| 本次测得|%.0f| 取样=%s",
 				g_iPredSeq[tank], g_fPredPoseOff[tank][pose][0], g_fPredPoseOff[tank][pose][1],
-				g_fPredPoseOff[tank][pose][2], GetVectorLength(g_fPredPoseOff[tank][pose]), GetVectorLength(d));
+				g_fPredPoseOff[tank][pose][2], GetVectorLength(g_fPredPoseOff[tank][pose]), GetVectorLength(d),
+				handOk ? "手部附着点" : "引擎夹取后出石点");
 	}
 
 	/* 开始记录石头实飞: 记下这一发的预测结果, 等石头碎裂时对比 */
@@ -1747,6 +1992,12 @@ public void OnConfigsExecuted()
 
 	if (g_iBeamSprite <= 0)
 		g_iBeamSprite = PrecacheModel("materials/sprites/laserbeam.vmt");
+
+	/* collision_tankrock_incap 由 l4d2_collision_adjustments 创建: 本插件若比它先加载,
+	   OnPluginStart 里的 FindConVar 会拿到 null 且永不重试, 于是"石头穿倒地者"这条
+	   预测规则会静默失效。这里每次配置执行补查一次(拿到就不再找)。 */
+	if (g_hCollIncapRock == null)
+		g_hCollIncapRock = FindConVar("collision_tankrock_incap");
 }
 
 public void OnClientPutInServer(int client)
@@ -2015,7 +2266,67 @@ void GetPredStart(int client, const float angles[3], float start[3])
 }
 
 /**
- * 手部出石点相对"眼睛锚点"的偏移, 拆到坦克自身坐标系(右/上/前)输出。
+ * 把世界向量拆到"坦克身体 yaw 坐标系"(右/上=世界Z/前)。
+ *
+ * 为什么不用瞄准角(angles)派生的基向量: 那个基会随俯仰一起翻。同一个投掷姿势,
+ * 平视学到 上=+40 前=+30, 抬头 40° 之后同一只手的位置在"上/前"两轴上的投影完全不同,
+ * 学到的固定值会投到错的世界方向 —— 表现就是"抬头扔时线突然偏一截"。
+ * 手部附着点是绑在角色骨骼上的, 它的横向/高度/前后本来就跟"身体朝向(yaw)"走,
+ * 与俯仰无关, 所以这里只用 yaw 建基: 右=水平右向, 上=世界 Z, 前=水平前向。
+ */
+void Pred_WorldToBodyLocal(const float angles[3], const float world[3], float local[3])
+{
+	float fwd[3] = { 0.0, 0.0, 0.0 };
+	float right[3] = { 0.0, 0.0, 0.0 };
+
+	/* 只用 yaw: 让前向落回水平面(俯仰大的时候水平分量可能极小, 退化时退回纯右向) */
+	GetAngleVectors(angles, fwd, NULL_VECTOR, NULL_VECTOR);
+	fwd[2] = 0.0;
+	if (NormalizeVector(fwd, fwd) < 0.001)
+	{
+		fwd[0] = 1.0;
+		fwd[1] = 0.0;
+		fwd[2] = 0.0;
+	}
+
+	/* 水平右向 = 前向 × 世界Z (右手系) */
+	right[0] = fwd[1];
+	right[1] = -fwd[0];
+	right[2] = 0.0;
+
+	float up[3] = { 0.0, 0.0, 1.0 };
+
+	local[0] = world[0] * right[0] + world[1] * right[1] + world[2] * right[2];
+	local[1] = world[0] * up[0] + world[1] * up[1] + world[2] * up[2];
+	local[2] = world[0] * fwd[0] + world[1] * fwd[1] + world[2] * fwd[2];
+}
+
+/* Pred_WorldToBodyLocal 的逆变换: 车身 yaw 系(右/上/前) -> 世界坐标 */
+void Pred_BodyLocalToWorld(const float angles[3], const float local[3], float world[3])
+{
+	float fwd[3] = { 0.0, 0.0, 0.0 };
+
+	GetAngleVectors(angles, fwd, NULL_VECTOR, NULL_VECTOR);
+	fwd[2] = 0.0;
+	if (NormalizeVector(fwd, fwd) < 0.001)
+	{
+		fwd[0] = 1.0;
+		fwd[1] = 0.0;
+		fwd[2] = 0.0;
+	}
+
+	float right[3];
+	right[0] = fwd[1];
+	right[1] = -fwd[0];
+	right[2] = 0.0;
+
+	world[0] = right[0] * local[0] + fwd[0] * local[2];
+	world[1] = right[1] * local[0] + fwd[1] * local[2];
+	world[2] = local[1];
+}
+
+/**
+ * 手部出石点相对"眼睛锚点"的偏移, 拆到坦克身体 yaw 坐标系(右/上/前)输出。
  *
  * 引擎真正用的出石点是手部 "debris" 附着点: 不同姿势(49/50/51)它离眼睛的高度/前后都不同,
  * 抬手姿势在头顶之上 —— 用眼睛点算落点会差出上百点(实测"预测 0.09 秒/误差 700+")。
@@ -2026,25 +2337,18 @@ void GetPredStart(int client, const float angles[3], float start[3])
 bool GetPredPhysOffset(int client, const float angles[3], float local[3])
 {
 	float hand[3], vis[3], ang[3];
-	float fwd[3], right[3], up[3];
+	float d[3];
 
 	if (!GetAttachmentVectors(client, "debris", hand, ang))
 		return false;
 
 	GetPredStart(client, angles, vis);
-	GetAngleVectors(angles, fwd, right, up);
-	NormalizeVector(fwd, fwd);
-	NormalizeVector(right, right);
-	NormalizeVector(up, up);
 
-	float d[3];
 	d[0] = hand[0] - vis[0];
 	d[1] = hand[1] - vis[1];
 	d[2] = hand[2] - vis[2];
 
-	local[0] = d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
-	local[1] = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
-	local[2] = d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2];
+	Pred_WorldToBodyLocal(angles, d, local);
 
 	return true;
 }
@@ -2052,15 +2356,13 @@ bool GetPredPhysOffset(int client, const float angles[3], float local[3])
 /* 拼出真正用于计算的起点: 眼睛锚点 + 平滑后的手部偏移(转回世界坐标) */
 void Pred_ComposeStart(const float vis[3], const float angles[3], const float local[3], float out[3])
 {
-	float fwd[3], right[3], up[3];
-	GetAngleVectors(angles, fwd, right, up);
-	NormalizeVector(fwd, fwd);
-	NormalizeVector(right, right);
-	NormalizeVector(up, up);
+	float world[3];
 
-	out[0] = vis[0] + right[0] * local[0] + up[0] * local[1] + fwd[0] * local[2];
-	out[1] = vis[1] + right[1] * local[0] + up[1] * local[1] + fwd[1] * local[2];
-	out[2] = vis[2] + right[2] * local[0] + up[2] * local[1] + fwd[2] * local[2];
+	Pred_BodyLocalToWorld(angles, local, world);
+
+	out[0] = vis[0] + world[0];
+	out[1] = vis[1] + world[1];
+	out[2] = vis[2] + world[2];
 }
 
 /* 起点自救专用的碰撞过滤器: 除坦克自己外, 再把所有玩家排除 ——
@@ -2229,6 +2531,7 @@ void Pred_ResetCache(int client)
 	g_fPredEmitAt[client]	 = 0.0;
 	g_fPredImpactTime[client] = 0.0;
 	g_iPredHitEnt[client]	 = 0;
+	g_bPredNearHit[client]	 = false;
 	g_fPredLastAng[client][0] = 0.0;
 	g_fPredLastAng[client][1] = 0.0;
 	g_fPredLastAng[client][2] = 0.0;
@@ -2291,29 +2594,348 @@ void Pred_EvalAt(const float start[3], const float vel[3], float gravity, float 
 }
 
 /**
- * 单步碰撞检测(石头 ±4 碰撞盒)
+ * 当前生效的石头近炸半径(点)。
+ *
+ * 引擎 CTankRock::ProximityThink 用的就是 z_tank_rock_radius, 简单难度 ×0.75
+ * (throw.cpp:577-581)。这是实战里最主要的命中方式: 石头擦到生还者 100 点以内就瞬移过去引爆,
+ * 所以预测线不算这一段就会"飞过头"。
+ */
+float Pred_RockRadius()
+{
+	float radius = (g_hRockRadius == null) ? PRED_ROCK_RADIUS_DEF : g_hRockRadius.FloatValue;
+	if (radius <= 0.0)
+		return 0.0;
+
+	if (g_hZDifficulty != null)
+	{
+		char diff[16];
+		g_hZDifficulty.GetString(diff, sizeof(diff));
+		if (StrEqual(diff, "easy", false))
+			radius *= 0.75;
+	}
+
+	return radius;
+}
+
+/**
+ * 某一时刻石头的碰撞盒半径。引擎 CTankRock::ProximityThink (throw.cpp:626-641):
+ *   MinSize=4 -> FullSize=16, 线性长满 GrowInterval=0.5 秒, 之后固定 16。
+ * 固定用 ±4 会让中远距离的预测线"穿过"实际会蹭到的墙角/箱角。
+ */
+void Pred_HullAt(float t, float hullMin[3], float hullMax[3])
+{
+	float size = PRED_HULL_SIZE;
+
+	if (Apex[APEX_PRED_HULL_GROW].BoolValue && t > 0.0)
+	{
+		if (t >= PRED_HULL_GROW_TIME)
+			size = PRED_HULL_FULL_SIZE;
+		else
+			size = PRED_HULL_SIZE + (PRED_HULL_FULL_SIZE - PRED_HULL_SIZE) * (t / PRED_HULL_GROW_TIME);
+	}
+
+	hullMin[0] = -size;
+	hullMin[1] = -size;
+	hullMin[2] = -size;
+	hullMax[0] = size;
+	hullMax[1] = size;
+	hullMax[2] = size;
+}
+
+/* 点 pos 到线段 start->end 的最近点(超出两端就夹到端点, 与实体引擎的 ClosestPointOnRay 一致) */
+void Pred_ClosestPointOnSeg(const float pos[3], const float start[3], const float end[3], float out[3])
+{
+	float dir[3];
+	dir[0] = end[0] - start[0];
+	dir[1] = end[1] - start[1];
+	dir[2] = end[2] - start[2];
+
+	float len = GetVectorLength(dir);
+	if (len < 0.0001)
+	{
+		out[0] = start[0];
+		out[1] = start[1];
+		out[2] = start[2];
+		return;
+	}
+
+	float to[3];
+	to[0] = pos[0] - start[0];
+	to[1] = pos[1] - start[1];
+	to[2] = pos[2] - start[2];
+
+	float rangeAlong = (dir[0] * to[0] + dir[1] * to[1] + dir[2] * to[2]) / len;
+
+	if (rangeAlong <= 0.0)
+	{
+		out[0] = start[0];
+		out[1] = start[1];
+		out[2] = start[2];
+		return;
+	}
+	if (rangeAlong >= len)
+	{
+		out[0] = end[0];
+		out[1] = end[1];
+		out[2] = end[2];
+		return;
+	}
+
+	float k = rangeAlong / len;
+	out[0] = start[0] + dir[0] * k;
+	out[1] = start[1] + dir[1] * k;
+	out[2] = start[2] + dir[2] * k;
+}
+
+/* 生还者世界中心: 优先用引擎口径(left4dhooks 的 L4D_GetEntityWorldSpaceCenter), 取不到退回原点+36 */
+void Pred_GetPlayerCenter(int player, float center[3])
+{
+	static bool s_bCenterNative = true;
+	static bool s_bCenterChecked;
+
+	if (!s_bCenterChecked)
+	{
+		s_bCenterChecked = true;
+		s_bCenterNative = (GetFeatureStatus(FeatureType_Native, "L4D_GetEntityWorldSpaceCenter") == FeatureStatus_Available);
+	}
+
+	if (s_bCenterNative)
+	{
+		L4D_GetEntityWorldSpaceCenter(player, center);
+		return;
+	}
+
+	GetClientAbsOrigin(player, center);
+	center[2] += 36.0;
+}
+
+/* 近炸视线过滤: 只忽略目标本人、投掷者自己、以及已知的隐形阻挡体 */
+bool Pred_NearLOSFilter(int entity, int contentsMask, any data)
+{
+	int target = data & 0xFFFF;
+	int tank = (data >> 16) & 0xFFFF;
+
+	if (entity == target || entity == tank)
+		return false;
+
+	if (entity > 0 && entity < sizeof(g_bPredIgnoreEnt) && g_bPredIgnoreEnt[entity])
+		return false;
+
+	return true;
+}
+
+/* 该生还者是否"安全区(关卡的 checkpoint 里)"的人 —— 引擎不会对这类人做近炸(throw.cpp:573-575) */
+bool Pred_SurvivorInCheckpoint(int survivor)
+{
+	static bool s_bNavNative = true;
+	static bool s_bNavChecked;
+
+	if (!s_bNavChecked)
+	{
+		s_bNavChecked = true;
+		s_bNavNative = (GetFeatureStatus(FeatureType_Native, "L4D_GetLastKnownArea") == FeatureStatus_Available)
+					&& (GetFeatureStatus(FeatureType_Native, "L4D_GetNavArea_SpawnAttributes") == FeatureStatus_Available);
+	}
+
+	if (!s_bNavNative)
+		return false; /* 没这两个 native 就不做这项豁免(宁可多算一次近炸, 也别漏) */
+
+	Address area = L4D_GetLastKnownArea(survivor);
+	if (area == Address_Null)
+		return false;
+
+	return (L4D_GetNavArea_SpawnAttributes(area) & NAV_SPAWN_CHECKPOINT) != 0;
+}
+
+/**
+ * 建立本发近炸判定的候选生还者(每发只建一次, 逐步只做距离比较)。
+ * 照抄引擎 ProximityCheck 的排除项(throw.cpp:556-576):
+ *   已死 / 已倒地 / 投掷者本人 / 与投掷者同队 / 站在 checkpoint 区里。
+ * 前面 Pred_SurvivorFilter 已经按 collision_tankrock_incap 处理了"物理命中盒",
+ * 但近炸是引擎另一条路径, 它对倒地者**一律豁免**, 与那个 cvar 无关。
+ */
+void Pred_BuildCandidates(int tank)
+{
+	g_iPredCandCount	   = 0;
+	g_iPredCandTank	   = tank;
+	g_fPredNearRadius = Apex[APEX_PRED_NEAR].BoolValue ? Pred_RockRadius() : 0.0;
+
+	if (g_fPredNearRadius <= 0.0)
+		return;
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsValidClient(i) || GetClientTeam(i) != 2)
+			continue;
+
+		if (!IsPlayerAlive(i) || L4D_IsPlayerIncapacitated(i))
+			continue;
+
+		if (i == tank)
+			continue;
+
+		if (Pred_SurvivorInCheckpoint(i))
+			continue;
+
+		Pred_GetPlayerCenter(i, g_fPredCandCenter[g_iPredCandCount]);
+		g_iPredCandSurvivor[g_iPredCandCount] = i;
+		g_iPredCandCount++;
+
+		if (g_iPredCandCount >= MAXPLAYERS + 1)
+			break;
+	}
+}
+
+/**
+ * 近炸判定: from -> to 这一小段飞行, 是否有候选生还者落进 ±radius 的圆柱范围。
+ * 引擎的做法(throw.cpp:583-611): 取生还者中心到这一段射线的最近点, 距离 < radius,
+ * 再从最近点向生还者中心打一条 MASK_SOLID 射线确认没有遮挡, 通顺就把石头瞬移到最近点引爆。
+ * @param from       这一小段的起点
+ * @param to         这一小段的终点(本段内石头飞行范围)
+ * @param hitDist    已经确定的更近命中距离(-1 = 之前没有任何命中); 近炸必须赢过它才算
+ * @param hitPos     输出: 引爆点(最近点)
+ * @param hitEnt     输出: 被炸到的生还者
+ * @return true = 这一段会先在 hitPos 近炸
+ */
+bool Pred_NearBlastStep(const float from[3], const float to[3], float hitDist, float hitPos[3], int &hitEnt)
+{
+	if (!Apex[APEX_PRED_NEAR].BoolValue || g_iPredCandCount <= 0 || g_fPredNearRadius <= 0.0)
+		return false;
+
+	float radiusSq = g_fPredNearRadius * g_fPredNearRadius;
+
+	float best	  = hitDist; /* 世界几何/命中盒已经命中的更近点, 近炸必须赢过它 */
+	int	  bestEnt = 0;
+	float bestPos[3];
+
+	for (int i = 0; i < g_iPredCandCount; i++)
+	{
+		int survivor = g_iPredCandSurvivor[i];
+
+		float close[3];
+		Pred_ClosestPointOnSeg(g_fPredCandCenter[i], from, to, close);
+
+		if (GetVectorDistance(g_fPredCandCenter[i], close, true) >= radiusSq)
+			continue;
+
+		any data = (g_iPredCandTank << 16) | (survivor & 0xFFFF); /* 低位=目标, 高位=坦克 */
+		TR_TraceRayFilter(close, g_fPredCandCenter[i], MASK_SOLID, RayType_EndPoint, Pred_NearLOSFilter, data);
+		if (TR_DidHit())
+			continue;
+
+		float d = GetVectorDistance(from, close);
+		if (best < 0.0 || d < best)
+		{
+			best	= d;
+			bestEnt = survivor;
+			bestPos[0] = close[0];
+			bestPos[1] = close[1];
+			bestPos[2] = close[2];
+		}
+	}
+
+	if (bestEnt <= 0)
+		return false;
+
+	hitPos[0] = bestPos[0];
+	hitPos[1] = bestPos[1];
+	hitPos[2] = bestPos[2];
+	hitEnt	  = bestEnt;
+	return true;
+}
+
+/* 出石点夹取专用过滤器: 只忽略坦克自己 + 隐形阻挡体。
+   引擎 throw.cpp:970-984 的 CThrowTraceFilter 只额外忽略 NextBot(僵尸类),
+   这里保持同样口径; 玩家本身在 MASK_SOLID 层面就不是实心(命中盒是 CONTENTS_HITBOX),
+   所以不需要像 Pred_StartFilter 那样显式排除所有玩家。 */
+bool Pred_ClampFilter(int entity, int contentsMask, any data)
+{
+	if (entity == data)
+		return false;
+
+	if (entity > 0 && entity < sizeof(g_bPredIgnoreEnt) && g_bPredIgnoreEnt[entity])
+		return false;
+
+	return true;
+}
+
+/**
+ * 出石点夹取: 复刻引擎在 CTankRock::OnRelease 之前的防穿墙修正
+ * (throw.cpp:986-991: UTIL_TraceHull(坦克世界中心 -> debris 附着点, 石头 mins/maxs, MASK_SOLID),
+ *  被打断就把出石点改到 tr.endpos)。
+ * 贴墙/门框/楼梯下蓄力时, "眼睛 + 学到的偏移"会比真实出石点更靠前, 落点因此偏。
+ * 只在真的被几何打断时才改, 正常情况一个坐标都不动。
+ * @return true = 起点被夹过
+ */
+bool Pred_ClampStart(int tank, float start[3])
+{
+	float center[3];
+	Pred_GetPlayerCenter(tank, center); /* 同一套"世界中心"取法, 坦克也是玩家 */
+
+	float hullMin[3] = { -PRED_HULL_SIZE, -PRED_HULL_SIZE, -PRED_HULL_SIZE };
+	float hullMax[3] = { PRED_HULL_SIZE, PRED_HULL_SIZE, PRED_HULL_SIZE };
+
+	TR_TraceHullFilter(center, start, hullMin, hullMax, PRED_WORLD_MASK, Pred_ClampFilter, tank);
+	if (!TR_DidHit())
+		return false;
+
+	if (TR_StartSolid() || TR_AllSolid())
+		return false; /* 起点本来就在几何里: 交给 Pred_FixStart 上抬自救, 不要夹成零距离 */
+
+	float endpos[3];
+	TR_GetEndPosition(endpos);
+
+	if (GetVectorDistance(center, endpos) < PRED_MIN_STEP_DIST)
+		return false;
+
+	start[0] = endpos[0];
+	start[1] = endpos[1];
+	start[2] = endpos[2];
+
+	if (PredLogCanSpam(tank))
+		PredLog(tank, PRED_DEBUG_FULL, "出石点被世界几何夹取: 合成起点被挡, 改到引擎同款位置(%.0f,%.0f,%.0f)", start[0], start[1], start[2]);
+
+	return true;
+}
+
+/* Pred_StepTraceOnce 的三种结果 */
+#define PRED_STEP_MISS	   0	 /* 这一步没撞到任何东西 */
+#define PRED_STEP_HIT	   1	 /* 撞到了: to 已被改写成命中点 */
+#define PRED_STEP_LEARNED (-1) /* 只学到了一个隐形阻挡体, 需要上层重扫这一步 */
+
+/**
+ * 单步碰撞检测(碰撞盒半径随飞行时间 4->16)
  * @return true = 真撞上了, 此时 to 被改写成命中点
  *   命中点贴在起点上时视为 startsolid(起点被坦克自己的碰撞盒/命中盒包住):
  *   换只擦世界几何的 MASK_SOLID 重试一次, 仍贴住就当这一步没撞, 让后面几步去撞真墙。
  */
-bool Pred_StepTrace(int client, const float from[3], float to[3], const float hullMin[3], const float hullMax[3])
+bool Pred_StepTrace(int client, const float from[3], float to[3], float t)
 {
-	/* 最多重试 4 次: 每次可能学会一个新的"隐形阻挡体"并把它从这一扫里排除掉 */
+	/* 只有"学到了新的隐形阻挡体"才值得重扫。
+	   以前 Pred_StepTraceOnce 对"没撞"和"学到了"都返回 false, 于是每一次空的精查
+	   都要白做 3 次全量 trace —— 5 秒弹道 × 50 步就是上百次浪费的扫描。 */
 	for (int attempt = 0; attempt < 4; attempt++)
 	{
-		if (Pred_StepTraceOnce(client, from, to, hullMin, hullMax))
+		int result = Pred_StepTraceOnce(client, from, to, t);
+		if (result == PRED_STEP_HIT)
 			return true;
+		if (result != PRED_STEP_LEARNED)
+			return false;
 	}
 
 	return false;
 }
 
-/* 单次扫描(不含学习重试) */
-bool Pred_StepTraceOnce(int client, const float from[3], float to[3], const float hullMin[3], const float hullMax[3])
+/* 单次扫描(不含学习重试); t = 这一步的飞行时刻, 决定碰撞盒大小 */
+int Pred_StepTraceOnce(int client, const float from[3], float to[3], float t)
 {
 	float endpos[3];
 	float best	 = -1.0; /* 本次命中的距离, -1 = 没命中 */
 	int	  bestEnt = 0;
+
+	/* 碰撞盒跟着飞行时间长大(±4 -> ±16), 与引擎 CTankRock::ProximityThink 一致 */
+	float hullMin[3], hullMax[3];
+	Pred_HullAt(t, hullMin, hullMax);
 
 	/* 1) 世界几何: ±4 石头碰撞盒扫; 掩码已排除感染者(石头从感染者身上穿过去) */
 	TR_TraceHullFilter(from, to, hullMin, hullMax, PRED_WORLD_MASK, TraceFilter_Pred, client);
@@ -2364,8 +2986,24 @@ bool Pred_StepTraceOnce(int client, const float from[3], float to[3], const floa
 		}
 	}
 
+	/* 3) 近炸半径: 引擎真正的主力命中方式(ProximityCheck)。
+	   石头不需要真的碰到命中盒 —— 擦到 ±z_tank_rock_radius(默认 100 点)以内就会瞬移过去引爆。
+	   以前完全没算这一段, 于是"瞄准腿边/头顶一点"的石头实战会中, 预测线却径直飞过去。
+	   注意它必须跟前面两路的命中比"谁更近": 更近的墙才是真的先被撞到。 */
+	float nearPos[3];
+	int	  nearEnt = 0;
+	if (Pred_NearBlastStep(from, to, best, nearPos, nearEnt))
+	{
+		g_iPredHitEnt[client] = nearEnt;
+		g_bPredNearHit[client] = true;
+		to[0] = nearPos[0];
+		to[1] = nearPos[1];
+		to[2] = nearPos[2];
+		return PRED_STEP_HIT;
+	}
+
 	if (best < 0.0)
-		return false; /* 没撞, 或者命中点贴着起点(卡在几何里): 这一步当没撞, 交给后面几步 */
+		return PRED_STEP_MISS; /* 没撞, 或者命中点贴着起点(卡在几何里): 这一步当没撞, 交给后面几步 */
 
 	/* 学到新的隐形阻挡体: 记进忽略名单, 让上层重扫这一步(石头其实会穿过去) */
 	if (bestEnt > 0 && bestEnt < sizeof(g_bPredIgnoreEnt) && !g_bPredIgnoreEnt[bestEnt] && bestEnt > MaxClients)
@@ -2380,18 +3018,35 @@ bool Pred_StepTraceOnce(int client, const float from[3], float to[3], const floa
 
 			PredLog(client, PRED_DEBUG_FULL, "发现隐形物理阻挡体 %s #%d (只挡物理道具, 石头会穿过去), 已加入忽略名单(共 %d 个)",
 					cls, bestEnt, g_iPredIgnored);
-			return false; /* 让 Pred_StepTrace 重扫 */
+			return PRED_STEP_LEARNED; /* 让 Pred_StepTrace 重扫这一步 */
 		}
 	}
 
 	g_iPredHitEnt[client] = bestEnt;
-	return true;
+	return PRED_STEP_HIT;
 }
 
-/* 生还者过滤器: 只有生还者的命中盒挡石头(感染者/世界几何不走这一路) */
+/**
+ * 生还者过滤器: 哪些玩家的命中盒挡石头。
+ *
+ * 引擎的石头物理是 MASK_SOLID(含 CONTENTS_MONSTER), 所以所有玩家本来都挡;
+ * 服务器用 l4d2_collision_adjustments 的 collision_tankrock_incap 让石头**穿过倒地的生还者**
+ * (startup/shared_settings_05.cfg:30 = 1)。预测线必须跟着这条规则走, 否则
+ * "石头从倒地队友身上飞过去"会被预测线画成"停在他身上"。
+ * 死亡玩家(team 仍为 2)一律不算阻挡。
+ */
 bool Pred_SurvivorFilter(int entity, int contentsMask, any data)
 {
-	return (entity > 0 && entity <= MaxClients && GetClientTeam(entity) == 2);
+	if (entity <= 0 || entity > MaxClients || GetClientTeam(entity) != 2)
+		return false;
+
+	if (!IsPlayerAlive(entity))
+		return false;
+
+	if (g_hCollIncapRock != null && g_hCollIncapRock.BoolValue && L4D_IsPlayerIncapacitated(entity))
+		return false;
+
+	return true;
 }
 
 /**
@@ -2399,13 +3054,17 @@ bool Pred_SurvivorFilter(int entity, int contentsMask, any data)
  * (每帧只做 Pred_Emit 重发光束, 不含任何 trace, 参考 miwuki 的 Calc_Interval 思路)
  *
  * 推进采用"批量空域 + 疑似逐步精查": 空域一次弦扫 tank_pred_batch 步;
- * 弦上扫到东西就退化成逐步精确检查, 所以既不会漏薄墙, 也不会被抛物线拱起部分骗到
- * (弦在抛物线上方, 弦撞到不代表抛物线会撞)。石头命中即碎, 只算到第一次碰撞。
+ * 弦上扫到东西(或这一段里会近炸)就退化成逐步精确检查。
+ * ⚠ 几何方向: 抛物线开口向下, 两端连成的"弦"在**弧线下方**。所以"弦扫不到"只能说明
+ *   弦没撞, 理论上弧线还可能擦到比弦更高的薄几何(挑檐/门楣/天花边), 实战极少;
+ *   想更稳就把 tank_pred_batch 调到 2 或 1(等于全程逐步精查)。
+ * 石头命中即碎, 只算到第一次碰撞。
  */
 void Pred_Calc(int client, const float angles[3], const float start[3], const float vel[3])
 {
 	g_iPredDrawCount[client] = 0;
 	g_bPredHasImpact[client] = false;
+	g_bPredNearHit[client]	 = false;
 
 	float gravityScale = Apex[13].FloatValue;
 	if (gravityScale < 0.0)
@@ -2425,8 +3084,8 @@ void Pred_Calc(int client, const float angles[3], const float start[3], const fl
 			PredLog(client, PRED_DEBUG_FULL, "光束贴图索引为 0, 已在本图重新预缓存 -> %d (0=画不出来)", g_iBeamSprite);
 	}
 
-	float hullMin[3] = { -PRED_HULL_SIZE, -PRED_HULL_SIZE, -PRED_HULL_SIZE };
-	float hullMax[3] = { PRED_HULL_SIZE, PRED_HULL_SIZE, PRED_HULL_SIZE };
+	/* 本发近炸判定的候选生还者(每发建一次): 排除已死/已倒地/同队/checkpoint 区内的 */
+	Pred_BuildCandidates(client);
 
 	int batch = RoundToNearest(Apex[24].FloatValue);
 	if (batch < 1)
@@ -2452,17 +3111,41 @@ void Pred_Calc(int client, const float angles[3], const float start[3], const fl
 
 		Pred_EvalAt(start, vel, gravity, tNext, probe);
 
-		/* 空域快速通道: 这一段连"拱起的弦"都扫不到东西, 抛物线自然也能过。
+		/* 空域快速通道: 这一段的世界几何扫不到东西, 抛物线也能过。
+		   注意方向: 这是"弦"(两端连直线), 而抛物线开口向下 —— **弦在弧线下方**,
+		   所以弦扫不到只说明"弦没撞", 弧线理论上还可能擦到比弦更高的薄几何
+		   (挑檐/门楣/天花边)。这类几何在实战里极少, 用 tank_pred_batch=6 已经是
+		   精度/开销的折中; 想更稳就把 tank_pred_batch 调到 2 或 1(全逐步精查)。
 		   (起点卡在实心里时这一扫也会"假命中", 会掉进下面的逐步精查 —— 那里已经显式识别
-		     startsolid 并当作没撞, 代价只是这几帧多几次短扫描, 换来的是不漏掉真墙和生还者) */
+		     startsolid 并当作没撞, 代价只是这几帧多几次短扫描, 换来的是不漏掉真墙和生还者)
+		   碰撞盒取这一段末端(最大)的尺寸, 偏保守: 只会多扫到, 不会漏。 */
+		float hullMin[3], hullMax[3];
+		Pred_HullAt(tNext, hullMin, hullMax);
+
 		TR_TraceHullFilter(cur, probe, hullMin, hullMax, PRED_WORLD_MASK, TraceFilter_Pred, client);
 		if (!TR_DidHit())
 		{
-			cur[0] = probe[0];
-			cur[1] = probe[1];
-			cur[2] = probe[2];
-			t	   = tNext;
-			continue;
+			/* 世界几何这一段是空的, 但"近炸"仍可能在这一段里发生(擦着生还者 100 点以内)。
+			   近炸不查命中盒, 它查"生还者中心到这一段线段"的距离, 所以必须单独判一次,
+			   否则批量跳过的这一段就会漏掉真实的擦身爆。 */
+			float nearProbe[3];
+			nearProbe[0] = probe[0];
+			nearProbe[1] = probe[1];
+			nearProbe[2] = probe[2];
+
+			float nearPos[3];
+			int	  nearEnt = 0;
+
+			if (!Pred_NearBlastStep(cur, nearProbe, -1.0, nearPos, nearEnt))
+			{
+				cur[0] = probe[0];
+				cur[1] = probe[1];
+				cur[2] = probe[2];
+				t	   = tNext;
+				continue;
+			}
+
+			/* 这一段里有近炸: 掉进下面的逐步精查, 找出最早的那一步(近炸点是引爆点) */
 		}
 
 		/* 弦上疑似有东西 -> 逐步精查这一段 */
@@ -2476,7 +3159,7 @@ void Pred_Calc(int client, const float angles[3], const float start[3], const fl
 
 			Pred_EvalAt(start, vel, gravity, ts, probe);
 
-			if (Pred_StepTrace(client, cur, probe, hullMin, hullMax))
+			if (Pred_StepTrace(client, cur, probe, ts))
 			{
 				hit		  = true;
 				tHit	  = ts;
@@ -2723,12 +3406,13 @@ void Pred_Emit(int client)
 			else
 				strcopy(hitName, sizeof(hitName), "世界几何");
 
-			PredLog(client, PRED_DEBUG_FULL, "落点标记: 动作=%d 光柱高=%.0f 粗=%.0f 圈半径=%.0f 位置(%.0f,%.0f,%.0f)[物理落点(%.0f,%.0f,%.0f) 位移%.0f] 距起点 %.0f 点 预测飞行 %.2f 秒 重力=%.0f 忽略阻挡=%d 停在=%s",
+			PredLog(client, PRED_DEBUG_FULL, "落点标记: 动作=%d 光柱高=%.0f 粗=%.0f 圈半径=%.0f 位置(%.0f,%.0f,%.0f)[物理落点(%.0f,%.0f,%.0f) 位移%.0f] 距起点 %.0f 点 预测飞行 %.2f 秒 重力=%.0f 忽略阻挡=%d 停在=%s(%s)",
 					g_iPredSeq[client], markH, markW, Apex[22].FloatValue, pos[0], pos[1], pos[2],
 					g_fPredImpact[client][0], g_fPredImpact[client][1], g_fPredImpact[client][2],
 					GetVectorDistance(pos, g_fPredImpact[client]),
 					GetVectorDistance(pos, g_fPredDraw[client][0]), g_fPredImpactTime[client],
-					g_fPredGravity[client], g_iPredIgnored, hitName);
+					g_fPredGravity[client], g_iPredIgnored, hitName,
+					g_bPredNearHit[client] ? "近炸半径命中" : "命中盒/几何命中");
 		}
 	}
 
@@ -2771,6 +3455,7 @@ void Pred_Update(int client, const float angles[3])
 		GetPredStart(client, angles, vis);
 		GetPredPhysOffset(client, angles, local); /* 自检: 直接用当前手部偏移, 方便对照 */
 		Pred_ComposeStart(vis, angles, local, s);
+		Pred_ClampStart(client, s); /* 自检也走同一套出石点夹取, 才能和实战轨迹一致 */
 		Pred_FixStart(client, s, vis); /* 自检也要自救: 蓄力时手部附着点在低处, 起点常被压到脚边 */
 		GetPredVelocity(client, angles, v);
 
@@ -2851,6 +3536,12 @@ void Pred_Update(int client, const float angles[3])
 	}
 
 	Pred_ComposeStart(vis, angles, local, start);
+
+	/* 出石点夹取: 复刻引擎在 CTankRock::OnRelease 之前的防穿墙修正(throw.cpp:986-991)。
+	   贴墙/门框/楼梯下蓄力时, "眼睛 + 学到的偏移"会比引擎真实出石点更靠前, 落点因此偏。
+	   必须放在 Pred_FixStart 之前: 先把起点夹回引擎同款位置, 再让"起点自救"处理
+	   "夹完还是插在几何里"这种残余情况。 */
+	Pred_ClampStart(client, start);
 
 	/* 起点自救: 合成出来的起点如果插在脚下地面/台阶里(或者贴着地面), 引擎第一步扫描就会
 	   当成撞地 —— 线刚出来就被"脚下"切断、落点插在脚边。这里只在起点确实不可用时才上抬,
@@ -3014,6 +3705,7 @@ void VisionClearTracking(int client)
 	g_bTVGateLogged[client]    = false;
 	g_fVisionMeterF[client]    = 0.0;
 	g_fVisionSeenHold[client]  = -1.0;
+	g_fVisionLosSeenAt[client]= 0.0; /* 1.7.7: los_delay 宽限计时一起清(否则下一辆坦克会带着上一位的"看不见起点") */
 	g_fVisionPayAt[client]     = 0.0;
 	/* 采样点不接受 0: 0 会让下一次结算算出 fDt = GetGameTime() - 0 = 几百秒, 一帧把怒气
 	   涨满(玩家体感 = 二控/回控/换人后瞬间掉控)。这里写"离开跟踪的这一刻", 于是任何漏了
@@ -3404,6 +4096,7 @@ void VisionRenewSegment(int client, float fNow, const char[] reason)
 	g_iVisionMeter[client]	 = GetEntProp(client, Prop_Send, "m_frustration");
 	g_fVisionMeterF[client]	 = float(g_iVisionMeter[client]);
 	g_fVisionSeenHold[client] = -1.0; /* 新的一段:"看得见冻结"的基线重新取(否则上一段的冻结值会把怒气压低) */
+	g_fVisionLosSeenAt[client] = 0.0; /* 1.7.7: 宽限计时也按新段重来, 不让上一段的"看不见起点"续用 */
 	g_fVisionEngineAt[client] = 0.0;
 	g_fVisionSampleAt[client] = fNow;
 	g_fVisionPayAt[client]	  = fNow;
@@ -3931,6 +4624,148 @@ float VisionBaseStep()
 	return f;
 }
 
+/* ---------------------------------------------------------------------------
+	1.7.7: 引擎口径的"看不见宽限"与"引擎最后看见时刻"
+	---------------------------------------------------------------------------
+	引擎的判定链(泄露源码 terrorplayerthinks.cpp:2784 + 2336, 现版二进制双平台复核):
+	    UpdateZombieFrustration():  GetTimeSinceThreatInLOS() > z_frustration_los_delay 才涨
+	    CheckEnemySightings() 坦克分支: TargetScan(this, team, 2.0f, 10000.0f) 命中就 Start()
+	GetTimeSinceThreatInLOS() 就是 m_threatInLOSTimer.GetElapsedTime(), 而它的 m_timestamp
+	正是 gamedata 里记的 TankLastSeenOffset(+0x313C / +0x3128)。
+	所以插件直接读这一个字段, 得到的语义和引擎**完全一致**:
+	    看得见 = (GetGameTime() - m_timestamp) <= los_delay
+	读不到(Timer 没启动过, 值为 <=0 或是垃圾)时按"从未看见过"= 看不见处理。 */
+float VisionLosDelay()
+{
+	float f = Apex[APEX_TV_LOS_DELAY].FloatValue;
+
+	/* -1(默认) = 自动跟随引擎自己的 z_frustration_los_delay。
+	   找不到那个 cvar 就按引擎默认 2 秒 —— 绝不能变成 0 秒: 0 秒 = 完全没有宽限,
+	   等于把 1.7.6 及以前的"瞬时判定"bug 又装回去。 */
+	if (f < 0.0)
+	{
+		/* 句柄缓存(与 VisionControlCvar 同一套做法): 这个函数每个判定周期对每辆坦克都会被
+		   调到, 每拍 FindConVar 是纯浪费; 对方 cvar 不存在时句柄保持 null, 每次都会重查,
+		   不会有"缓存了一个失效句柄"的问题。 */
+		if (g_hZFrLosDelay == null || !IsValidHandle(g_hZFrLosDelay))
+			g_hZFrLosDelay = FindConVar("z_frustration_los_delay");
+
+		f = (g_hZFrLosDelay == null) ? 2.0 : g_hZFrLosDelay.FloatValue;
+	}
+
+	if (f < 0.0)
+		f = 0.0;
+	if (f > 60.0)
+		f = 60.0;
+
+	return f;
+}
+
+/* 读引擎记录的「最后看见生还者时刻」距今多少秒。返回 -1 = 读不到/字段不像时间(调用方按看不见处理) */
+float VisionEngineUnseenSeconds(int tank)
+{
+	/* 偏移没从 gamedata 读到就不许按偏移读内存(见 g_bTVOffsetsValid 说明) */
+	if (!g_bTVOffsetsValid)
+		return -1.0;
+
+	if (GetEntityAddress(tank) == Address_Null)
+		return -1.0;
+
+	float fLast = view_as<float>(LoadFromAddress(
+		GetEntityAddress(tank) + view_as<Address>(g_iTVLastSeenOffset), NumberType_Int32));
+
+	/* IntervalTimer 没启动过时 m_timestamp 是 -1; 引擎的 GetElapsedTime() 这时返回 99999.9。
+	   反过来, 明显大于当前游戏时长或者为负的值都不是有效时间戳。 */
+	float fNow = GetGameTime();
+
+	if (fLast <= 0.0 || fLast > fNow + 1.0)
+		return -1.0;
+
+	float fAgo = fNow - fLast;
+
+	if (fAgo < 0.0)
+		fAgo = 0.0;
+
+	return fAgo;
+}
+
+/* 1.7.7 主判定: 这辆坦克"看不见生还者"是否已经成立。
+   los_source=1(默认, 引擎口径): 只看引擎自己的计时器, 与朝向/阶梯范围完全无关。
+   los_source=0(旧口径): 插件几何判定 + 同样补上 los_delay 宽限。
+   bSeeOut 输出最终判定(给调试面板用)。 */
+bool VisionJudgementUnseen(int tank, float fRange, float &fNearest, bool &bSeeOut)
+{
+	float fDelay = VisionLosDelay();
+
+	/* ---- 引擎口径 ---- */
+	if (Apex[APEX_TV_LOS_SOURCE].BoolValue)
+	{
+		float fAgo = VisionEngineUnseenSeconds(tank);
+
+		fNearest = 0.0;
+
+		/* 读不到(计时器没启动) -> 引擎那边 GetElapsedTime() 是 99999.9, 也就是"看不见" */
+		if (fAgo >= 0.0 && fAgo <= fDelay)
+		{
+			bSeeOut = true;
+			return false;
+		}
+
+		/* 引擎说"看不见", 但这里要分清是**哪种**看不见:
+		     挡住(PVS/墙) -> 真的看不见, 该扣;
+		     雾          -> 引擎的 IsAbleToSee 里有 IsHiddenByFog(range), 而雾的终点
+		                    end 在不少地图上只有 1200~2500(见下面说明), 于是"隔着大半个
+		                    地图却视线通畅"在引擎眼里也算看不见 —— 这是原版行为, 但大服
+		                    普遍不接受(社区直接用 stripper 把 fogend 调大来治, 例如本仓库
+		                    cfg/stripper/.../c8m3_sewers.cfg 的 "Fix the fog by the burger
+		                    tank causing tanks to lose rage even while they have sight")。
+		   l4d2_tankvision_los_ignore_fog=1 时补一次**不含雾、不限朝向**的纯几何判定:
+		   l4d2_tankvision_los_fog_range 内视线通畅就算看得见 -> 不扣控。
+		   这个距离默认 10000(与引擎坦克扫描的 MaxRange 一致), 写 0 = 不限距离(整张图)。
+		   注意这里故意**不用** l4d2_tankvision_range(2000) 或阶梯范围(500):
+		   那等于又引入一个新的"引擎看得见、插件硬扣" —— 正是要修的问题本身。 */
+		if (Apex[APEX_TV_LOS_IGNORE_FOG].BoolValue)
+		{
+			/* 用雾兜底自己的距离(默认 10000, 与引擎坦克扫描一致), 不是 l4d2_tankvision_range:
+			   后者只有 2000, 会漏掉 2000~10000 这一大段"引擎因雾判看不见、其实视线通畅"的情况。 */
+			float fFogRange = Apex[APEX_TV_LOS_FOG_RANGE].FloatValue;
+			if (fFogRange < 0.0)
+				fFogRange = 0.0;
+
+			if (VisionCanSeeSurvivor(tank, fFogRange, fNearest, true))
+			{
+				bSeeOut = true;
+				return false;
+			}
+		}
+
+		bSeeOut = false;
+		return true;
+	}
+
+	/* ---- 旧口径: 插件几何 + 宽限。
+	   朝向由 l4d2_tankvision_min_fov_dot 决定(-1 = 不限, 默认), 所以这里必须传 false:
+	   传 true 会把朝向锥整个关掉, 那个 cvar 就变成永远不生效的死开关。 */
+	bSeeOut = VisionCanSeeSurvivor(tank, fRange, fNearest, false);
+
+	if (bSeeOut)
+	{
+		g_fVisionLosSeenAt[tank] = 0.0;	/* 引擎这一拍确认看得见 -> 宽限计时清零 */
+		return false;
+	}
+
+	/* 看不见: 从这里开始累计"连续看不见"的时长, 超过 los_delay 才算真看不见 */
+	float fNow = GetGameTime();
+
+	if (g_fVisionLosSeenAt[tank] <= 0.0)
+	{
+		g_fVisionLosSeenAt[tank] = fNow;
+		return false;
+	}
+
+	return (fNow - g_fVisionLosSeenAt[tank]) >= fDelay;
+}
+
 /* 接管门槛(秒): 坦克存活满这么久之后, 插件才开始接管控制权 */
 float VisionStartTime()
 {
@@ -4042,8 +4877,9 @@ bool VisionLineOfSightClear(const float vStart[3], const float vEnd[3])
 	return bClear;
 }
 
-/* 判定"这辆坦克现在看得见生还者吗"。fNearest 输出最近的生还者距离(没有生还者时 0, 只用于调试) */
-bool VisionCanSeeSurvivor(int tank, float fRange, float &fNearest)
+/* 判定"这辆坦克现在看得见生还者吗"。fNearest 输出最近的生还者距离(没有生还者时 0, 只用于调试)
+   bIgnoreFov: true = 不限朝向(引擎口径), false = 按 min_fov_dot / l4d2_tankvision_dot 收锥。 */
+bool VisionCanSeeSurvivor(int tank, float fRange, float &fNearest, bool bIgnoreFov = false)
 {
 	float vTankEye[3];
 	GetClientEyePosition(tank, vTankEye);
@@ -4053,12 +4889,31 @@ bool VisionCanSeeSurvivor(int tank, float fRange, float &fNearest)
 	GetClientEyeAngles(tank, vAngles);
 	GetAngleVectors(vAngles, vFwd, NULL_VECTOR, NULL_VECTOR);
 
-	/* 朝向锥恒定生效: 写 -1 也只退化成前半球, 永远不允许"背后的生还者也算看得见" */
-	float fDotMin = Apex[APEX_TV_DOT].FloatValue;
-	if (fDotMin < 0.0)
-		fDotMin = 0.0;
-	if (fDotMin > 1.0)
-		fDotMin = 1.0;
+	/* 朝向锥: 引擎口径下不参与(bIgnoreFov=true, 引擎的 TargetScan 用 aimTolerance=2.0 即
+	   m_closeDot=-1.0, 等于不限朝向); 旧口径下才读 min_fov_dot, 未设(-1)时回退到旧的 dot 值。
+	   注意旧版这里有个 bug: 写 -1 会被夹成 0 = 前半球, 于是"背后的生还者不算看得见",
+	   与引擎的 -1.0 正好相反 —— 这正是用户报的"转身就掉控"。 */
+	float fDotMin = -1.0;
+	if (!bIgnoreFov)
+	{
+		/* min_fov_dot 是独立的开关, 不再拿它去"回退"旧的 l4d2_tankvision_dot:
+		   那个回退在默认值 -1.0 上会被 `>= 0.0` 判成假, 于是 -1 反而变成 0.7 ——
+		   默认值彻底失效, 与注释写的"默认不限朝向"相反。现在:
+		     min_fov_dot >= -1.0 一律按它自己算(默认 -1.0 = 不限朝向 = 引擎口径);
+		     想让旧口径保持旧的 ±45° 行为, 显式写 min_fov_dot 0.7 即可。
+		   l4d2_tankvision_dot 仍保留(配置里还有人写它), 但只有在 min_fov_dot 被写成
+		   非法值(<-1) 时才拿来兜底, 且同样允许 -1 = 不限。 */
+		float fCfg = Apex[APEX_TV_MIN_FOV_DOT].FloatValue;
+
+		if (fCfg < -1.0)
+			fCfg = Apex[APEX_TV_DOT].FloatValue;
+
+		fDotMin = fCfg;
+		if (fDotMin < -1.0)
+			fDotMin = -1.0;
+		if (fDotMin > 1.0)
+			fDotMin = 1.0;
+	}
 
 	fNearest = 0.0;
 
@@ -4083,7 +4938,9 @@ bool VisionCanSeeSurvivor(int tank, float fRange, float &fNearest)
 		MakeVectorFromPoints(vTankEye, vTarget, vDir);
 		NormalizeVector(vDir, vDir);
 
-		if (GetVectorDotProduct(vFwd, vDir) < fDotMin)
+		/* fDotMin <= -1.0 = 不限朝向(与引擎一致): 只有点积恰好为 -1.0 的"正后方一点"
+		   才排除, 这正是 TargetScan 里 dot > -1.0 的语义。 */
+		if (fDotMin > -1.0 && GetVectorDotProduct(vFwd, vDir) < fDotMin)
 			continue;
 
 		if (VisionLineOfSightClear(vTankEye, vTarget))
@@ -4226,7 +5083,8 @@ Action Cmd_TankVision(int client, int args)
 		float fAlive   = VisionAliveSeconds(i);
 		float fRange   = VisionRangeByAlive(fAlive);
 		float fNearest = 0.0;
-		bool  bSee     = VisionCanSeeSurvivor(i, fRange, fNearest);
+		bool  bSee     = false;
+		VisionJudgementUnseen(i, fRange, fNearest, bSee);
 		float fUnseen  = (g_fVisionUnseenAt[i] > 0.0) ? (GetGameTime() - g_fVisionUnseenAt[i]) : 0.0;
 		int   iMeter   = GetEntProp(i, Prop_Send, "m_frustration");
 		float fBase     = VisionBaseStep();
@@ -4236,9 +5094,52 @@ Action Cmd_TankVision(int client, int args)
 		bool  bTakeover = VisionTakeover(fAlive);
 		bool  bGameDrop = (g_fVisionEngineAt[i] > 0.0) && ((GetGameTime() - g_fVisionEngineAt[i]) <= 2.0);
 
-		ReplyToCommand(client, "[坦克视野] %N 存活 %.0f 秒 | 范围 %.0f | 看得见 %s(最近 %.0f) | 怒气 %d/100 | 看不见 %.0f 秒 | %s",
-			i, fAlive, fRange, bSee ? "是" : "否", fNearest, iMeter, fUnseen,
-			g_bVisionPenalty[i] ? "插件正在强制扣控" : "未扣控");
+		/* 1.7.7: 直接报引擎那条计时器, 这是"游戏到底怎么判"的唯一权威读数 */
+		float fEngAgo  = VisionEngineUnseenSeconds(i);
+		float fLosDelay = VisionLosDelay();
+		char  sEngAgo[32];
+
+		if (fEngAgo < 0.0)
+			FormatEx(sEngAgo, sizeof(sEngAgo), "从未(计时器未启动)");
+		else
+			FormatEx(sEngAgo, sizeof(sEngAgo), "%.2f 秒前", fEngAgo);
+
+		/* 首行讲的是"插件最终采用的口径"(los_ignore_fog 的几何兜底可能把引擎的"看不见"翻成
+		   "看得见"); 第二行再单独把引擎原始读数报出来。两行说的不是同一件事, 都带口径标签,
+		   免得现场把"引擎认为看不见"和"插件判定看得见"当成矛盾。 */
+		bool bEngSee = (fEngAgo >= 0.0 && fEngAgo <= VisionLosDelay());
+
+		/* 1.7.7: 引擎口径下 l4d2_tankvision_range / 阶梯范围**完全不参与判定**,
+		   再显示"范围 2000"会让人以为判定被它限制(用户就是这么被绕进去的)。
+		   所以这里按口径分别显示真正起作用的那个数字。 */
+		if (Apex[APEX_TV_LOS_SOURCE].BoolValue)
+		{
+			float fFogR = Apex[APEX_TV_LOS_FOG_RANGE].FloatValue;
+			char  sFogR[24];
+
+			if (fFogR <= 0.0)
+				FormatEx(sFogR, sizeof(sFogR), "不限距离");
+			else
+				FormatEx(sFogR, sizeof(sFogR), "%.0f", fFogR);
+
+			ReplyToCommand(client, "[坦克视野] %N 存活 %.0f 秒 | 判定范围: 雾兜底 %s(阶梯范围 %.0f 不参与) | 插件判定看得见 %s(最近 %.0f) | 怒气 %d/100 | 看不见 %.0f 秒 | %s",
+				i, fAlive, sFogR, fRange, bSee ? "是" : "否", fNearest, iMeter, fUnseen,
+				g_bVisionPenalty[i] ? "插件正在强制扣控" : "未扣控");
+		}
+		else
+		{
+			ReplyToCommand(client, "[坦克视野] %N 存活 %.0f 秒 | 判定范围: 阶梯 %.0f(旧口径) | 插件判定看得见 %s(最近 %.0f) | 怒气 %d/100 | 看不见 %.0f 秒 | %s",
+				i, fAlive, fRange, bSee ? "是" : "否", fNearest, iMeter, fUnseen,
+				g_bVisionPenalty[i] ? "插件正在强制扣控" : "未扣控");
+		}
+
+		ReplyToCommand(client, "[坦克视野]   引擎口径: 判定来源=%s | 引擎最后看见=%s | 宽限=%.2f 秒 -> 引擎认为%s%s",
+			Apex[APEX_TV_LOS_SOURCE].BoolValue ? "引擎计时器(los_source=1)" : "插件几何(los_source=0)",
+			sEngAgo, fLosDelay,
+			bEngSee ? "看得见(不该涨怒气)" : "看不见",
+			(!bEngSee && bSee && Apex[APEX_TV_LOS_SOURCE].BoolValue)
+				? " | 注: 引擎说看不见, 但纯几何(不含雾)看得见 -> 按 los_ignore_fog 判为看得见"
+				: "");
 
 		/* 生效诊断: 用户反馈"改了可视范围/扣控速率不生效"时, 这一行直接说明当前为什么没动作 */
 		if (!Apex[APEX_TV_ENABLE].BoolValue)
@@ -4257,7 +5158,7 @@ Action Cmd_TankVision(int client, int args)
 
 		float fGateVal = -1.0;
 		float fLastSeenAgo = -1.0;
-		if (GetEntityAddress(i) != Address_Null)
+		if (g_bTVOffsetsValid && GetEntityAddress(i) != Address_Null)
 		{
 			fGateVal = view_as<float>(LoadFromAddress(GetEntityAddress(i) + view_as<Address>(g_iTVGateOffset), NumberType_Int32));
 
@@ -4542,6 +5443,9 @@ Action Cmd_TankVisionFrust(int client, int args)
 /* 打开某个坦克的"怒气闸门"(CTerrorPlayer+偏移): 只有 >0 引擎才会累加怒气并触发掉控 */
 void VisionOpenGate(int client, const char[] reason)
 {
+	if (!g_bTVOffsetsValid)
+		return;
+
 	if (GetEntityAddress(client) == Address_Null)
 		return;
 
@@ -4613,6 +5517,16 @@ void VisionForceDrop(int tank)
    "看不见"处理 -> 怒气累加到 100 -> 原生掉控(有玩家=二控, 没玩家=AI)。 */
 void VisionForceBlind(int tank)
 {
+	/* 1.7.7: 这一笔只在 los_source=0(旧几何口径)时需要, 因为那时插件可能判定"看不见"
+	   而引擎判定"看得见"。los_source=1(引擎口径)下一旦写老这个字段, 插件下一步读到的
+	   就是自己写下去的值(判定回环), 所以最先判掉 —— 调用方也已经跳过它, 这里再兜一道,
+	   免得将来又有人从别处调到本函数把引擎口径的判据搞坏。 */
+	if (Apex[APEX_TV_LOS_SOURCE].BoolValue)
+		return;
+
+	if (!g_bTVOffsetsValid)
+		return;
+
 	if (GetEntityAddress(tank) == Address_Null)
 		return;
 
@@ -4703,6 +5617,7 @@ Action Timer_TankVision(Handle timer)
 				g_iVisionMeter[i]	  = iMeterBot;
 				g_fVisionMeterF[i]	  = float(iMeterBot);
 				g_fVisionSeenHold[i]  = -1.0; /* 新的一段: "看得见冻结"基线重新取 */
+				g_fVisionLosSeenAt[i] = 0.0;
 				g_bVisionDropped[i]	  = false;
 				g_bVisionWroteFull[i] = false;
 				g_bVisionDropTried[i] = false;
@@ -4781,6 +5696,7 @@ Action Timer_TankVision(Handle timer)
 				g_bVisionDropTried[i] = false;
 				g_fVisionFullAt[i]	  = 0.0;
 				g_fVisionSeenHold[i]  = -1.0; /* 交接来的新一段: "看得见冻结"基线重新取 */
+				g_fVisionLosSeenAt[i] = 0.0;
 
 				VisionLifeBind(i, fNow, fLate);
 
@@ -4822,7 +5738,9 @@ Action Timer_TankVision(Handle timer)
 			}
 		}
 
-		if (Apex[APEX_TV_NOTIFY].BoolValue)
+		/* 1.7.7: los_source=1 时"看得见"不再由阶梯范围决定, 所以不能再播报"范围收紧"
+		   (那会让玩家以为视野被收窄而实际判定根本没用它 —— 正是用户报的困惑来源之一)。 */
+		if (Apex[APEX_TV_NOTIFY].BoolValue && !Apex[APEX_TV_LOS_SOURCE].BoolValue)
 			VisionNotifyRange(i, fRange, fAlive);
 
 		int iMeter = GetEntProp(i, Prop_Send, "m_frustration");
@@ -4886,7 +5804,16 @@ Action Timer_TankVision(Handle timer)
 			VisionOpenGate(i, "gate=1 常开");
 
 		float fNearest = 0.0;
-		bool  bSee = VisionCanSeeSurvivor(i, fRange, fNearest);
+		bool  bSee = false;
+
+		/* 1.7.7: "看得见"按 l4d2_tankvision_los_source 决定口径。
+		   默认 1 = 引擎口径(读引擎的 m_threatInLOSTimer + z_frustration_los_delay 宽限),
+		   与游戏行为一致: 朝向不影响、远距离(<10000)仍算看得见、短暂遮挡有宽限。
+		   los_source=1 时 fRange 完全不参与判定。 */
+		bool bUnseen = VisionJudgementUnseen(i, fRange, fNearest, bSee);
+
+		/* 判定函数与"看得见"标记必须自洽: 任何一条路径算错都会让下面两个分支同时成立或都不成立 */
+		bSee = !bUnseen;
 
 		/* ---------------- 看得见: 停止扣控(冻结怒气), 但绝不把怒气写小 ----------------
 		   2026-11 用户报的"坦克看到生还者就将控制权回满": 1.7.4 及以前这里在 seen_clear=1 时
@@ -5092,8 +6019,15 @@ Action Timer_TankVision(Handle timer)
 
 		g_iVisionMeter[i] = iWant;
 
-		/* 让引擎也判定"看不见"(不依赖玩家自己跑到盲区): 写老"最后看见时间" */
-		if (Apex[APEX_TV_FORCE_BLIND].BoolValue)
+		/* 让引擎也判定"看不见"(不依赖玩家自己跑到盲区): 写老"最后看见时间"
+		   1.7.7: los_source=1(引擎口径)时这里必须**跳过** —— 插件此时正是靠读这个字段
+		   来复刻引擎的判定, 再把它写老就成了自己改自己判据的回环:
+		   一旦写过一次 60 秒前, 后面即使坦克真的看见生还者, 插件读到的也还是"很久没看见",
+		   `sm_tankvision` 面板上的"引擎最后看见"也会变成一个假读数。
+		   引擎口径下本项本来就是冗余的: 引擎自己就会因为看不见而让计时器自然变老,
+		   看得见时 CheckEnemySightings 每 0.5 秒会重新 Start() 它。
+		   0 号口径(旧几何判定)仍然保留这个功能, 因为那时插件与引擎的结论可能不一致。 */
+		if (Apex[APEX_TV_FORCE_BLIND].BoolValue && !Apex[APEX_TV_LOS_SOURCE].BoolValue)
 			VisionForceBlind(i);
 
 		/* 扣到顶: 打开闸门, 让引擎自己走"tank_frustrated -> 掉控/二控" */

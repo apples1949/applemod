@@ -3,7 +3,7 @@
     "left4dead2"
     {
         /*
-         * 本文件只保留插件真正用到的 6 个虚函数表索引。
+         * 本文件只保留插件真正用到的虚函数表索引。
          *
          * SourceMod 的 SDKConf_Virtual 读的是 **vtable 槽位索引**，不是字节偏移
          * （见 sdktools.inc：SDKConf_Virtual = "Read a virtual index from the Offsets section"）。
@@ -13,13 +13,17 @@
          * 校验依据：
          *  - Linux server_srv.so 的 _ZTV 符号逐个对上（ILocomotion::Reset 第 41 槽、
          *    ClimbUpToLedge 第 47 槽、IsClimbingUpToLedge 第 51 槽、
-         *    ZombieBotLocomotion::SetAcceleration 第 98 槽）；
+         *    ZombieBotLocomotion::SetAcceleration 第 98 槽、
+         *    INextBot::GetBodyInterface 第 49 槽、IBody::SetDesiredPosture 第 59 槽）；
          *  - Windows server.dll 的 WitchAttack::Update 调用点对上
-         *    （GetLocomotionInterface = +0xBC = 第 47 槽，GetBodyInterface = +0xC0）。
+         *    （GetLocomotionInterface = +0xBC = 第 47 槽，GetBodyInterface = +0xC0 = 第 48 槽）。
          *
          * 源码对应：
          *  - CBaseEntity::MyNextBotPointer        game/server/baseentity.h
          *  - INextBot::GetLocomotionInterface     game/server/nextbot/nextbotinterface.h:47
+         *  - INextBot::GetBodyInterface           game/server/nextbot/nextbotinterface.h:48
+         *  - IBody::SetDesiredPosture             game/server/nextbot/nextbotbodyinterface.h:96
+         *  - IBody::GetDesiredPosture             game/server/nextbot/nextbotbodyinterface.h:97
          *  - ILocomotion::Reset                   game/server/nextbot/nextbotlocomotioninterface.h:25
          *  - ILocomotion::ClimbUpToLedge          game/server/nextbot/nextbotlocomotioninterface.h:49
          *  - ILocomotion::IsClimbingUpToLedge     game/server/nextbot/nextbotlocomotioninterface.h:53
@@ -39,6 +43,21 @@
                 "windows"   "47"
                 "linux"     "48"
             }
+            "INextBot::GetBodyInterface"
+            {
+                "windows"   "48"
+                "linux"     "49"
+            }
+            "IBody::SetDesiredPosture"
+            {
+                "windows"   "58"
+                "linux"     "59"
+            }
+            "IBody::GetDesiredPosture"
+            {
+                "windows"   "59"
+                "linux"     "60"
+            }
             "ILocomotion::Reset"
             {
                 "windows"   "40"
@@ -53,6 +72,11 @@
             {
                 "windows"   "46"
                 "linux"     "47"
+            }
+            "ILocomotion::Jump"
+            {
+                "windows"   "48"
+                "linux"     "49"
             }
             "ILocomotion::IsClimbingUpToLedge"
             {

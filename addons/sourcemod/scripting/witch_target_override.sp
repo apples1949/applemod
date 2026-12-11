@@ -124,6 +124,9 @@ enum
 #define Pai 3.14159265358979323846 
 #define MAXENTITY 2048
 
+// witch_control 接管某只女巫时置真：本插件完全跳过这只女巫（不跟随、不接力、不写序列）
+bool g_bIgnoreWitch[MAXENTITY+1];
+
 public Plugin myinfo = 
 {
 	name = "Witch Target Override",
@@ -159,7 +162,21 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 		return APLRes_SilentFailure;
 	}
 	
+	// 给 witch_control 用：玩家接管某只女巫时，本插件跳过该实体
+	CreateNative("WitchTargetOverride_IgnoreWitch", Native_IgnoreWitch);
+	
 	return APLRes_Success; 
+}
+
+public any Native_IgnoreWitch(Handle plugin, int numParams)
+{
+	int witch = GetNativeCell(1);
+	bool ignore = (GetNativeCell(2) != 0);
+	if (witch > 0 && witch <= MAXENTITY)
+	{
+		g_bIgnoreWitch[witch] = ignore;
+	}
+	return 0;
 }
 
 ConVar g_hCvarAllow, g_hCvarIncapOverride, g_hCvarKillOverride,
@@ -615,6 +632,7 @@ public void witch_spawn(Event event, const char[] event_name, bool dontBroadcast
 	bWitchScared[witchid] = false;
 	bWitchSit[witchid] = false;
 	bWitchFollowing[witchid] = false;
+	g_bIgnoreWitch[witchid] = false;   // 实体号复用：新女巫不继承"被玩家操控"标记
 	g_bFakeBurnHit[witchid] = false;
 	g_fFakeBurnClearAt[witchid] = 0.0;   // 1.10.1：新刷出的女巫不该继承上一只的灭火窗口
 	ResetWitchAggro(witchid);   // 实体号会被复用：仇恨目标/冷却/跟随许可都要重新开始
@@ -720,6 +738,9 @@ public void OnEntityDestroyed(int entity)
 {
 	if (!IsValidEntityIndex(entity))
 		return;
+
+	if (entity > 0 && entity <= MAXENTITY)
+		g_bIgnoreWitch[entity] = false;
 
 	EnsureThinkUnhooked(entity);   // 1.10.0：ThinkPost 现在常驻，销毁时必须显式解掉
 	StopHookWitch(entity);
@@ -948,6 +969,10 @@ void FixDoubleStartle(int witch)
 
 public Action ThinkWitch(int witch)
 {
+	// 玩家正在操控这只女巫：完全跳过（witch_control 的 native 会置位）
+	if (witch > 0 && witch <= MAXENTITY && g_bIgnoreWitch[witch])
+		return Plugin_Continue;
+
 	// 1.12.0：受惊动作去重。放最前面 —— 必须在所有 early-return 之前，
 	// 否则"没在跟随/坐在原地"的女巫（恰恰是最容易触发这个 bug 的那批）会被漏掉。
 	if (g_bDoubleStartleFix)

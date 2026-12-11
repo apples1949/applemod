@@ -58,7 +58,9 @@
  *   COLLISION_GROUP_PLAYER，玩家会持续被判 stuck；CGameMovement::CheckStuck
  *   会随机改写玩家位置，极端情况 15 秒后 CommitSuicide（绕过
  *   m_takedamage / FL_GODMODE）。本版：MOVETYPE_NOCLIP（PlayerMove 跳过
- *   CheckStuck）+ RENDER_NONE + 全程不移动本体。
+ *   CheckStuck）+ RENDER_NONE + 本体每 tick NOCLIP 跟随女巫位置（保证听觉
+ *   位置就在女巫附近，不会因为本体留在原地而听不到声音）。
+ * - 玩家操控的女巫固定站立：接管时 SetDesiredPosture(STAND)，不再提供坐姿切换。
  * - 旧版只写 m_hViewEntity、没有 Enable point_viewcontrol。CTriggerCamera
  *   在 USE_OFF 时 FL_EDICT_DONTSEND，客户端收不到该实体，镜头会回落到
  *   玩家眼睛。本版用 AcceptEntityInput(camera, "Enable", client) 让相机
@@ -67,6 +69,30 @@
  *   switch 没有 witch 分支，SetModelFromClass 回退 hunter，且会重置外观）。
  * - 解除接管顺序按源码：玩家活着时先 Disable 相机（Disable 只在
  *   IsAlive() 时复位视角），再恢复属性，不自杀。
+ *
+ * ------------------------------------------------------------------
+ * 五、二进制核对（server_srv.so，2026-12，两份 Linux 服务端构建）
+ * ------------------------------------------------------------------
+ * 源码是快照，出货二进制才是最终事实。以下结论已用 ELF 符号 + 反汇编核对：
+ *  - 10 个 gamedata vtable 索引全部对上：Reset=41、ClimbUpToLedge=47、
+ *    IsClimbingUpToLedge=51、GetLocomotionInterface=48、Jump=49、
+ *    GetBodyInterface=49、SetDesiredPosture=59、GetDesiredPosture=60、
+ *    SetAcceleration=98、MyNextBotPointer=82（Linux；Windows 少 1 个析构槽）。
+ *  - Witch::GetClass = mov eax,7（ZOMBIE_WITCH=7）。
+ *  - CBaseAnimating::SetSequence：m_nSequence 在 +0x494，只在值变化时调用
+ *    虚函数 OnSequenceSet；Infected::OnSequenceSet 把 +0x1CD8 写成
+ *    gpGlobals->curtime（只在变化时）。
+ *  - DT_Infected 的 ServerClassInit 里确实注册了 m_sequenceStartTime
+ *    （offset 0x1CD8），说明出货构建启用了 INFECTED_CLIENT_SIDE_ANIMATION。
+ *  - 爪击伤害：WitchSlashEnumerator::EnumElement 硬编码 100.0f（.rodata），
+ *    并读取 z_witch_always_kills；z_witch_attack_range 在 Witch::DoAttack 里读。
+ *  - z_witch_damage 对象在代码里 0 处读取（只有构造/注册）——出货服务器
+ *    根本不用它。因此本插件默认 100，只有 witch_control_follow_z_witch_damage=1
+ *    时才改用它。
+ *  - CTriggerCamera::InputEnable 在无 targetname 时用 inputdata.pActivator；
+ *    Enable 设置 USE_ON、调用 CBasePlayer::SetViewEntity（写 +0x2088）、
+ *    关 viewmodel；UpdateTransmitState 在 USE_ON 时 FL_EDICT_ALWAYS。
+ *  - WitchKillIncapVictim 读 z_witch_damage_per_kill_hit（本插件未实现补刀）。
  *
  * @author apples1949
  */
@@ -79,13 +105,17 @@
 #include <sdkhooks>
 #include <actions>
 
-#define PLUGIN_VERSION "2026.12.06"
+// 兼容 witch_target_override.smx：接管时让它跳过这只女巫（可选 native，未安装也能加载）
+native void WitchTargetOverride_IgnoreWitch(int witch, bool ignore);
+
+#define PLUGIN_VERSION "2026.12.10"
 
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
 #define ZC_TANK 8
 
 #define MAXSIZE (MAXPLAYERS + 1)
+#define MAX_WITCH_ENTS 2049   // 实体索引 0..2048
 
 /* ==================================================================
  * 女巫模型序列（anim_witch.mdl 表索引，0 基）
@@ -104,9 +134,6 @@
 #define WITCH_ANIM_FALL          53   // Fall_05              (ACT_TERROR_FALL)
 #define WITCH_ANIM_LADDER_UP     69   // Ladder_Ascend        (ACT_CLIMB_UP)
 
-#define POSE_STAND 0
-#define POSE_SIT   1
-
 /* ==================================================================
  * 全局状态
  * ================================================================== */
@@ -124,7 +151,6 @@ int   g_iScanTo;
 int   g_iScanStep;
 
 bool  g_bControl[MAXSIZE];
-bool  g_bPoseSit[MAXSIZE];
 bool  g_bMoving[MAXSIZE];
 bool  g_bOnLadder[MAXSIZE];
 
@@ -134,6 +160,15 @@ float g_fNextClaw[MAXSIZE];
 float g_fWitchLostSince[MAXSIZE];
 float g_fDeadSince[MAXSIZE];
 float g_fLastLog[MAXSIZE];
+float g_fEnragedUntil[MAXSIZE];    // 被生还者打中后的激怒到期时间
+float g_fNextRageSound[MAXSIZE];   // 激怒音效冷却
+float g_fNextHealthHud[MAXSIZE];   // 中央血量刷新节流
+int   g_iSolidTypeBak[MAXSIZE];    // 隐形本体的 m_nSolidType（解除时还原）
+int   g_iSolidFlagsBak[MAXSIZE];   // 隐形本体的 m_usSolidFlags
+
+// 女巫是否已经被生还者攻击过（攻击后禁止接管），按实体索引
+bool  g_bWitchAttacked[MAX_WITCH_ENTS];
+bool  g_bWitchDamageHooked[MAX_WITCH_ENTS];
 
 // 玩家接管前的状态备份
 int   g_iTakedamageBak[MAXSIZE];
@@ -150,23 +185,27 @@ float g_fAnglesBak[MAXSIZE][3];
  * ConVar / 句柄
  * ================================================================== */
 ConVar g_hWitchWander;
-ConVar g_hWitchSpeed;
-ConVar g_hNbGravity;
+ConVar g_hTargetOverrideSpeed;
+ConVar g_hWitchRunSpeed;
 ConVar g_hAttackRange;
 ConVar g_hAlwaysKills;
 ConVar g_hZombieWitchDamage;
 ConVar g_hDifficulty;
 
 ConVar g_hSpeed;
-ConVar g_hJumpHeight;
 ConVar g_hClawDamage;
+ConVar g_hFollowZWitchDamage;
+ConVar g_hClawBypassHooks;
 ConVar g_hLadder;
 ConVar g_hLadderSpeed;
+ConVar g_hEnrageTime;
+ConVar g_hEnrageSound;
+ConVar g_hShowHealth;
+ConVar g_hAudioAnchor;
 ConVar g_hMaxTime;
 ConVar g_hThirdPerson;
 ConVar g_hTPDistance;
 ConVar g_hTPHeight;
-ConVar g_hTPSitDrop;
 ConVar g_hHint;
 ConVar g_hDebug;
 ConVar g_hChat;
@@ -178,20 +217,28 @@ bool  g_bThirdPerson = true;
 bool  g_bHintOn = true;
 bool  g_bChatOn = true;
 bool  g_bActions;
+bool  g_bFollowZWitchDamage;
+bool  g_bClawBypassHooks;
 
-float g_fSpeedScale   = 0.60;
-float g_fJumpHeight   = 180.0;
+float g_fWalkSpeed   = 0.0;    // 0 = 跟随 witch_target_override_followsurvivor_speed（默认 55）
 float g_fClawDamage   = 100.0;
 float g_fLadderSpeed  = 200.0;
+float g_fEnrageTime   = 5.0;
+bool  g_bEnrageSound  = true;
+bool  g_bShowHealth   = true;
+bool  g_bAudioAnchor  = true;
 int   g_iMaxTime;
 int   g_iTPDistance   = 130;
 int   g_iTPHeight     = 80;
-int   g_iTPSitDrop    = 20;
 int   g_iSeqBase      = 1;
 
 Handle g_hGetNextBot;
 Handle g_hGetLocomotion;
+Handle g_hGetBodyInterface;
+Handle g_hSetDesiredPosture;
+Handle g_hGetDesiredPosture;
 Handle g_hLocomotionReset;
+Handle g_hLocomotionJump;
 Handle g_hSetAcceleration;
 Handle g_hClimbUpToLedge;
 Handle g_hIsClimbingUpToLedge;
@@ -211,6 +258,13 @@ public Plugin myinfo =
     url         = "https://github.com/Paimon-Kawaii/L4D2-Plugins"
 };
 
+public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max)
+{
+    // witch_target_override 可能不加载；native 缺失时插件仍要能启动
+    MarkNativeAsOptional("WitchTargetOverride_IgnoreWitch");
+    return APLRes_Success;
+}
+
 public void OnPluginStart()
 {
     if (!LoadGameData())
@@ -223,12 +277,17 @@ public void OnPluginStart()
         LogMessage("[witch_control] 未检测到 actions 扩展，AI 抑制关闭（女巫 AI 可能顶掉控制）");
 
     // 用游戏自己的参数
-    g_hWitchSpeed  = FindConVar("z_witch_speed");         // witch.cpp:30  默认 300
-    g_hNbGravity   = FindConVar("nb_gravity");            // zombiebotlocomotion.cpp:39  默认 1000
+    g_hTargetOverrideSpeed = FindConVar("witch_target_override_followsurvivor_speed"); // 默认 55
+    g_hWitchRunSpeed = FindConVar("z_witch_speed");       // 激怒时的奔跑速度（默认 300）
     g_hAttackRange = FindConVar("z_witch_attack_range");  // witch.cpp:39  默认 60
     g_hAlwaysKills = FindConVar("z_witch_always_kills");  // witch.cpp:43  默认 0
     // 女巫伤害 ConVar：director.cpp:279  ConVar ZombieWitchDamage("z_witch_damage", "100", FCVAR_CHEAT)
-    // 服务器可以改它，插件默认跟随；witch_control_claw_damage > 0 时才覆盖。
+    // 逆向核对（server_srv.so，两份 Linux 服务端构建）：
+    //   - WitchSlashEnumerator::EnumElement 里爪击伤害是硬编码 100.0f（.rodata），
+    //     不是读 z_witch_damage；
+    //   - ZombieWitchDamage 对象的 m_pParent 在代码里 0 处引用（只有构造/注册），
+    //     即出货服务器根本不读这个 ConVar。
+    // 所以默认按二进制 100；witch_control_follow_z_witch_damage=1 时才改用它。
     g_hZombieWitchDamage = FindConVar("z_witch_damage");
     g_hDifficulty  = FindConVar("z_difficulty");
 
@@ -239,19 +298,34 @@ public void OnPluginStart()
         g_hWitchWander.SetBool(false);
     }
 
-    g_hSpeed = CreateConVar("witch_control_speed", "0.60",
-        "受控女巫移动速度倍率（1.0 = z_witch_speed 原速 300）",
-        FCVAR_NONE, true, 0.10, true, 2.0);
-    g_hJumpHeight = CreateConVar("witch_control_jump_height", "180",
-        "跳跃目标高度；起跳初速 = sqrt(2*nb_gravity*此值)，源码 GetMaxJumpHeight()=180",
-        FCVAR_NONE, true, 0.0, true, 400.0);
+    g_hSpeed = CreateConVar("witch_control_speed", "0",
+        "移动速度：0 = 跟随 witch_target_override_followsurvivor_speed（默认 55，与 witch_target_override 的行走速度一致）；>0 = 绝对速度（单位/秒）",
+        FCVAR_NONE, true, 0.0, true, 1000.0);
     g_hClawDamage = CreateConVar("witch_control_claw_damage", "0",
-        "爪击伤害：0 = 跟随服务器 z_witch_damage（默认）；>0 = 强制覆盖。对门固定 1000（源码）",
+        "爪击伤害：0 = 按出货二进制硬编码 100；>0 = 覆盖。对门固定 1000（源码/二进制一致）",
         FCVAR_NONE, true, 0.0, true, 5000.0);
+    g_hFollowZWitchDamage = CreateConVar("witch_control_follow_z_witch_damage", "0",
+        "1 = 爪击伤害改用服务器 z_witch_damage。注意：逆向核对显示出货服务器爪击硬编码 100，不读该 ConVar；仅当你确实想用它当自定义伤害时开",
+        FCVAR_NONE, true, 0.0, true, 1.0);
+    g_hClawBypassHooks = CreateConVar("witch_control_claw_bypass_hooks", "0",
+        "0 = 爪击伤害走服务器 OnTakeDamage 钩子（与 l4d2_ultra_witch / l4d_witch_damage 兼容，默认）；1 = 绕过钩子直接结算（调试/独立使用）",
+        FCVAR_NONE, true, 0.0, true, 1.0);
     g_hLadder = CreateConVar("witch_control_ladder", "1",
         "1 = 允许按 W 对着梯子往上爬", FCVAR_NONE, true, 0.0, true, 1.0);
     g_hLadderSpeed = CreateConVar("witch_control_ladder_speed", "200",
         "爬梯上升速度（单位/秒）", FCVAR_NONE, true, 20.0, true, 600.0);
+    g_hEnrageTime = CreateConVar("witch_control_enrage_time", "5.0",
+        "被生还者打中后的激怒加速持续时间（秒）；期间移动速度 = z_witch_speed（默认 300）；0=不加速",
+        FCVAR_NONE, true, 0.0, true, 60.0);
+    g_hEnrageSound = CreateConVar("witch_control_enrage_sound", "1",
+        "1 = 被生还者打中时播放原版女巫激怒音效（WitchZombie.Rage / GrowlHigh）",
+        FCVAR_NONE, true, 0.0, true, 1.0);
+    g_hShowHealth = CreateConVar("witch_control_show_health", "1",
+        "1 = 屏幕中央持续显示受控女巫的血量",
+        FCVAR_NONE, true, 0.0, true, 1.0);
+    g_hAudioAnchor = CreateConVar("witch_control_audio_anchor", "1",
+        "1 = 隐形本体跟随女巫上方（保证听觉位置）；0 = 不动本体（若生还者打不到感染者/推不动，用它隔离问题）",
+        FCVAR_NONE, true, 0.0, true, 1.0);
     g_hMaxTime = CreateConVar("witch_control_max_time", "0",
         "最长接管秒数（0 = 不限）", FCVAR_NONE, true, 0.0, true, 3600.0);
     g_hThirdPerson = CreateConVar("witch_control_thirdperson", "1",
@@ -261,30 +335,32 @@ public void OnPluginStart()
         "第三人称相机在女巫身后多远", FCVAR_NONE, true, 40.0, true, 400.0);
     g_hTPHeight = CreateConVar("witch_control_tp_height", "80",
         "第三人称相机在女巫基点上方多高", FCVAR_NONE, true, 0.0, true, 200.0);
-    g_hTPSitDrop = CreateConVar("witch_control_tp_sit_drop", "20",
-        "坐下时第三人称相机下压多少", FCVAR_NONE, true, 0.0, true, 80.0);
     g_hHint = CreateConVar("witch_control_hint", "1",
         "1 = 女巫刷新时给感染者显示按 E 接管的提示", FCVAR_NONE, true, 0.0, true, 1.0);
     g_hDebug = CreateConVar("witch_control_debug", "0",
-        "调试日志：0=关 1=关键事件 2=每帧状态（logs/witch_control_debug.log）",
+        "调试日志：0=完全关闭（默认）；1=关键事件；2=每帧状态",
         FCVAR_NONE, true, 0.0, true, 2.0);
-    g_hChat = CreateConVar("witch_control_chat", "1",
-        "1 = 测试/关键信息同时发到相关玩家聊天；0 = 只写服务器控制台和日志（防刷屏）",
+    g_hChat = CreateConVar("witch_control_chat", "0",
+        "1 = 测试/关键信息同时发到相关玩家聊天；0 = 只写服务器控制台（默认，正式服用）",
         FCVAR_NONE, true, 0.0, true, 1.0);
     g_hSeqBase = CreateConVar("witch_control_seq_base", "1",
         "运行时序列 = anim_witch 表索引 + 本值（当前 L4D2 模型实测为 1）",
         FCVAR_NONE, true, 0.0, true, 8.0);
 
     g_hSpeed.AddChangeHook(OnCvarChanged);
-    g_hJumpHeight.AddChangeHook(OnCvarChanged);
     g_hClawDamage.AddChangeHook(OnCvarChanged);
+    g_hFollowZWitchDamage.AddChangeHook(OnCvarChanged);
+    g_hClawBypassHooks.AddChangeHook(OnCvarChanged);
     g_hLadder.AddChangeHook(OnCvarChanged);
     g_hLadderSpeed.AddChangeHook(OnCvarChanged);
+    g_hEnrageTime.AddChangeHook(OnCvarChanged);
+    g_hEnrageSound.AddChangeHook(OnCvarChanged);
+    g_hShowHealth.AddChangeHook(OnCvarChanged);
+    g_hAudioAnchor.AddChangeHook(OnCvarChanged);
     g_hMaxTime.AddChangeHook(OnCvarChanged);
     g_hThirdPerson.AddChangeHook(OnCvarChanged);
     g_hTPDistance.AddChangeHook(OnCvarChanged);
     g_hTPHeight.AddChangeHook(OnCvarChanged);
-    g_hTPSitDrop.AddChangeHook(OnCvarChanged);
     g_hHint.AddChangeHook(OnCvarChanged);
     g_hDebug.AddChangeHook(OnCvarChanged);
     g_hChat.AddChangeHook(OnCvarChanged);
@@ -293,14 +369,17 @@ public void OnPluginStart()
 
     RegAdminCmd("sm_witchseq", Cmd_WitchSeq, ADMFLAG_CHEATS, "女巫控制：打印受控女巫的完整状态");
     RegAdminCmd("sm_witchtest", Cmd_WitchTest, ADMFLAG_CHEATS,
-        "女巫控制测试：dump|anim <n>|off|scan [from] [to]|ai|spawn|claw|sit|stand");
+        "女巫控制测试：dump|anim <n>|off|scan [from] [to]|ai|spawn|claw");
     RegConsoleCmd("sm_witchrelease", Cmd_WitchRelease, "解除自己当前的女巫控制");
 
     HookEvent("round_start", Event_RoundStart);
     HookEvent("witch_spawn", Event_WitchSpawned);
     AddNormalSoundHook(SoundHook);
 
-    OpenDebugLog();
+    if (g_hDebug.IntValue > 0)
+        OpenDebugLog();
+
+    ScanExistingWitches();
     ServerMessage("witch_control 已加载：seq_base=%d 视角=%s actions=%s 调试=%d 聊天=%d",
         g_iSeqBase, g_bThirdPerson ? "第三人称" : "第一人称",
         g_bActions ? "可用" : "不可用（AI 抑制关闭）",
@@ -315,6 +394,14 @@ public void OnPluginEnd()
     {
         if (!g_bControl[client])
             continue;
+
+        int witch = GetClientWitch(client);
+        if (IsValidEntity(witch))
+        {
+            SetTargetOverrideIgnore(witch, false);
+            SDKUnhook(witch, SDKHook_ThinkPost, WitchThinkPost);
+            SDKUnhook(witch, SDKHook_OnTakeDamageAlivePost, OnWitchDamagedPost);
+        }
 
         DetachCamera(client, true);
         if (IsClientInGame(client))
@@ -337,7 +424,11 @@ public void OnClientDisconnect(int client)
 
     int witch = GetClientWitch(client);
     if (IsValidEntity(witch))
+    {
+        SetTargetOverrideIgnore(witch, false);   // 断线也要让 target_override 重新接管这只女巫
         SDKUnhook(witch, SDKHook_ThinkPost, WitchThinkPost);
+        SDKUnhook(witch, SDKHook_OnTakeDamageAlivePost, OnWitchDamagedPost);
+    }
 
     int camera = GetClientCamera(client);
     if (IsValidEntity(camera))
@@ -348,19 +439,29 @@ public void OnClientDisconnect(int client)
 
 public void OnCvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
-    g_fSpeedScale  = g_hSpeed.FloatValue;
-    g_fJumpHeight  = g_hJumpHeight.FloatValue;
+    g_fWalkSpeed   = g_hSpeed.FloatValue;
     g_fClawDamage  = g_hClawDamage.FloatValue;
+    g_bFollowZWitchDamage = g_hFollowZWitchDamage.BoolValue;
+    g_bClawBypassHooks = g_hClawBypassHooks.BoolValue;
     g_bLadder      = g_hLadder.BoolValue;
     g_fLadderSpeed = g_hLadderSpeed.FloatValue;
+    g_fEnrageTime  = g_hEnrageTime.FloatValue;
+    g_bEnrageSound = g_hEnrageSound.BoolValue;
+    g_bShowHealth  = g_hShowHealth.BoolValue;
+    g_bAudioAnchor = g_hAudioAnchor.BoolValue;
     g_iMaxTime     = g_hMaxTime.IntValue;
     g_bThirdPerson = g_hThirdPerson.BoolValue;
     g_iTPDistance  = g_hTPDistance.IntValue;
     g_iTPHeight    = g_hTPHeight.IntValue;
-    g_iTPSitDrop   = g_hTPSitDrop.IntValue;
     g_bHintOn      = g_hHint.BoolValue;
     g_bChatOn      = g_hChat.BoolValue;
     g_iSeqBase     = g_hSeqBase.IntValue;
+
+    // debug=0 时不建/不写日志文件
+    if (g_hDebug.IntValue > 0)
+        OpenDebugLog();
+    else
+        CloseDebugLog();
 }
 
 /* ==================================================================
@@ -395,12 +496,51 @@ bool LoadGameData()
     else LogError("gamedata 缺少 INextBot::GetLocomotionInterface");
     if (g_hGetLocomotion == null) ok = false;
 
+    // IBody* INextBot::GetBodyInterface(void) const
+    StartPrepSDKCall(SDKCall_Raw);
+    if (PrepSDKCall_SetFromConf(gamedata, SDKConf_Virtual, "INextBot::GetBodyInterface"))
+    {
+        PrepSDKCall_SetReturnInfo(SDKType_PlainOldData, SDKPass_Plain);
+        g_hGetBodyInterface = EndPrepSDKCall();
+    }
+    else LogError("gamedata 缺少 INextBot::GetBodyInterface");
+    if (g_hGetBodyInterface == null) ok = false;
+
+    // void IBody::SetDesiredPosture(PostureType) —— 接管时强制站立
+    StartPrepSDKCall(SDKCall_Raw);
+    if (PrepSDKCall_SetFromConf(gamedata, SDKConf_Virtual, "IBody::SetDesiredPosture"))
+    {
+        PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Plain);
+        g_hSetDesiredPosture = EndPrepSDKCall();
+    }
+    else LogError("gamedata 缺少 IBody::SetDesiredPosture");
+    if (g_hSetDesiredPosture == null) ok = false;
+
+    // IBody::PostureType IBody::GetDesiredPosture(void) const
+    StartPrepSDKCall(SDKCall_Raw);
+    if (PrepSDKCall_SetFromConf(gamedata, SDKConf_Virtual, "IBody::GetDesiredPosture"))
+    {
+        PrepSDKCall_SetReturnInfo(SDKType_PlainOldData, SDKPass_Plain);
+        g_hGetDesiredPosture = EndPrepSDKCall();
+    }
+    else LogError("gamedata 缺少 IBody::GetDesiredPosture");
+    if (g_hGetDesiredPosture == null) ok = false;
+
     // void ILocomotion::Reset(void)
     StartPrepSDKCall(SDKCall_Raw);
     if (PrepSDKCall_SetFromConf(gamedata, SDKConf_Virtual, "ILocomotion::Reset"))
         g_hLocomotionReset = EndPrepSDKCall();
     else LogError("gamedata 缺少 ILocomotion::Reset");
     if (g_hLocomotionReset == null) ok = false;
+
+    // void ILocomotion::Jump(void) —— 必须走引擎自己的 Jump：
+    // 它会设置 m_isJumping，UpdateGroundConstraint 才会用 DidJustJump() 跳过贴地吸附；
+    // 直接塞 z 加速度会被贴地约束清零（这就是"跳不起来"的根因）。
+    StartPrepSDKCall(SDKCall_Raw);
+    if (PrepSDKCall_SetFromConf(gamedata, SDKConf_Virtual, "ILocomotion::Jump"))
+        g_hLocomotionJump = EndPrepSDKCall();
+    else LogError("gamedata 缺少 ILocomotion::Jump");
+    if (g_hLocomotionJump == null) ok = false;
 
     // void ZombieBotLocomotion::SetAcceleration(const Vector&)
     // 注意：它不是 ILocomotion 的虚函数，而是 ZombieBotLocomotion 新增的虚函数
@@ -453,6 +593,7 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
     int prev = g_iButtons[client];
     bool infected = (GetClientTeam(client) == TEAM_INFECTED);
     bool tank = infected && GetEntProp(client, Prop_Send, "m_zombieClass") == ZC_TANK;
+    bool ghost = infected && GetEntProp(client, Prop_Send, "m_isGhost") != 0;
 
     if (!infected || tank)
     {
@@ -462,8 +603,21 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
         return Plugin_Continue;
     }
 
+    if (ghost)
+    {
+        if (g_bControl[client])
+            ReleaseControl(client, "进入灵魂状态");
+        if ((raw & IN_USE) && !(prev & IN_USE))
+            ShowNeedAliveNotice(client);
+        g_iButtons[client] = raw;
+        return Plugin_Continue;
+    }
+
     if (!IsPlayerAlive(client))
     {
+        if ((raw & IN_USE) && !(prev & IN_USE))
+            ShowNeedAliveNotice(client);
+
         if (g_bControl[client])
         {
             if (g_fDeadSince[client] == 0.0)
@@ -530,37 +684,23 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
 
     bool changed = false;
 
-    // Ctrl：坐下 / 起身（女巫坐姿 = anim_witch[3] Idle_Sitting，不碰 FL_DUCKING）
-    bool duckNow = (raw & IN_DUCK) != 0;
-    if (duckNow && !(prev & IN_DUCK))
-    {
-        g_bPoseSit[client] = !g_bPoseSit[client];
-        g_bMoving[client] = false;
-        TestMessage(client, client, "姿态切换：%s（序列 anim_witch[%d]）",
-            g_bPoseSit[client] ? "坐下" : "起身",
-            g_bPoseSit[client] ? WITCH_ANIM_SIT : WITCH_ANIM_STAND);
-    }
+    // 让隐形本体的位置跟住女巫：引擎的听觉位置取玩家本体，
+    // 本体留在原地会导致女巫附近的音效全部衰减到听不见。
+    SyncHiddenBody(client, witch);
 
-    g_bMoving[client] = !g_bPoseSit[client] &&
-        (raw & (IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT)) != 0;
+    // 取消姿态切换：玩家操控的女巫固定站立
+    g_bMoving[client] = (raw & (IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT)) != 0;
 
     if ((raw & IN_ATTACK) && !(prev & IN_ATTACK))
         DoClaw(client, witch);
 
-    if ((raw & IN_ATTACK2) && !(prev & IN_ATTACK2) && !g_bPoseSit[client])
+    if ((raw & IN_ATTACK2) && !(prev & IN_ATTACK2))
         TryClimbLedge(client, witch, angles);
 
-    // 跳跃：把初速算好，和水平加速度合并成一次 SetAcceleration（否则会被后面的
-    // ApplyMovement 覆盖掉 z 分量）
-    bool jumpNow = !g_bPoseSit[client] && (raw & IN_JUMP) && !(prev & IN_JUMP) &&
-        (GetEntityFlags(witch) & FL_ONGROUND);
-    float jumpVZ = 0.0;
+    // 跳跃：交给引擎 ILocomotion::Jump()（设置 m_isJumping + 起跳速度 + 跳动作）
+    bool jumpNow = (raw & IN_JUMP) && !(prev & IN_JUMP) && IsWitchGrounded(witch);
     if (jumpNow)
-    {
-        float gravity = g_hNbGravity != null ? g_hNbGravity.FloatValue : 1000.0;
-        jumpVZ = SquareRoot(2.0 * gravity * g_fJumpHeight);
-        LogDebug(client, 2, 0.0, "跳跃：vz=%.0f", jumpVZ);
-    }
+        DoJump(client, witch);
 
     // 清掉会驱动玩家本体（隐形 noclip）的按键
     int clear = IN_ATTACK | IN_ATTACK2 | IN_JUMP | IN_DUCK |
@@ -581,28 +721,37 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
     if (IsClimbingUpToLedge(witch))
     {
         UpdateCamera(client, witch, angles);
+        UpdateHealthHud(client, witch);
         g_iButtons[client] = raw;
         return changed ? Plugin_Changed : Plugin_Continue;
     }
 
-    if (g_bPoseSit[client])
-    {
-        g_bOnLadder[client] = false;
-        StopWitch(witch);
-    }
-    else
-    {
-        ApplyMovement(client, witch, raw, angles[1], jumpVZ);
-    }
+    ApplyMovement(client, witch, raw, angles[1]);
 
     UpdateCamera(client, witch, angles);
+    UpdateHealthHud(client, witch);
 
     g_iButtons[client] = raw;
     return changed ? Plugin_Changed : Plugin_Continue;
 }
 
+// 死亡/灵魂状态按 E 时，明确告诉玩家为什么不能扮演
+void ShowNeedAliveNotice(int client)
+{
+    PrintToChat(client, "%T", "WitchNeedAlive", client);
+    PrintHintText(client, "%T", "WitchNeedAlive", client);
+}
+
 void TryTakeControl(int client)
 {
+    if (!CanControlWitchClient(client))
+    {
+        // 死亡 / 灵魂状态的感染者在按 E 时给一次明确提示；其他阵营不提示
+        if (IsInfected(client) && (!IsPlayerAlive(client) || GetEntProp(client, Prop_Send, "m_isGhost") != 0))
+            ShowNeedAliveNotice(client);
+        return;
+    }
+
     int witch = GetClientAimTarget(client, false);
     if (!IsValidEntity(witch))
         return;
@@ -630,12 +779,25 @@ void TryTakeControl(int client)
     if (GetEntProp(witch, Prop_Data, "m_iHealth") <= 0)
         return;
 
+    // 已经被生还者攻击过的女巫不能再接管（刚被攻击时可能还没有 flag，用血量兜底）
+    int maxhp = GetEntProp(witch, Prop_Data, "m_iMaxHealth");
+    int hp = GetEntProp(witch, Prop_Data, "m_iHealth");
+    if (g_bWitchAttacked[witch] || (maxhp > 0 && hp < maxhp))
+    {
+        PrintToChat(client, "%T", "WitchAttacked", client);
+        PrintHintText(client, "%T", "WitchAttacked", client);
+        return;
+    }
+
     // 被激怒 / 正在攻击都可以接管：
     // 接管后 SuppressWitchActions 会把 WitchAttack / WitchRetreat / WitchBurn 等
     // 直接结束（DONE），把 WitchIdle / WitchAngry / WitchWander 冻结，
     // 并每 tick 把 m_rage 清零，所以不会出现 AI 和玩家抢实体的情况。
 
     SetClientWitch(client, witch);
+    // 兼容：让 witch_target_override 跳过这只女巫（否则它会每帧 TeleportEntity 抢走移动）
+    SetTargetOverrideIgnore(witch, true);
+    ForceStandPosture(witch);   // 接管瞬间先让 IBody 目标姿态 = STAND
     BackupPlayer(client);
     HidePlayer(client);
 
@@ -651,19 +813,18 @@ void TryTakeControl(int client)
     g_bOnLadder[client]      = false;
     g_iButtons[client]       = 0;
 
-    g_bPoseSit[client] = (GetEntProp(witch, Prop_Send, "m_nSequence") == GetAnimSeq(WITCH_ANIM_SIT));
-
+    // 接管即站立，不再提供坐姿切换
     CreateAndEnableCamera(client);
     SDKHook(witch, SDKHook_ThinkPost, WitchThinkPost);
+    SDKHook(witch, SDKHook_OnTakeDamageAlivePost, OnWitchDamagedPost);
     SuppressWitchActions(witch, client);
     ShowControlHints(client);
 
     char model[128];
     GetWitchModel(witch, model, sizeof(model));
     int seq = GetEntProp(witch, Prop_Send, "m_nSequence");
-    TestMessage(client, client, "接管 witch#%d：模型=%s 血量=%d 当前序列=%d(anim_witch[%d]) 姿态=%s seq_base=%d",
-        witch, model, GetEntProp(witch, Prop_Data, "m_iHealth"), seq, seq - g_iSeqBase,
-        g_bPoseSit[client] ? "坐" : "站", g_iSeqBase);
+    TestMessage(client, client, "接管 witch#%d：模型=%s 血量=%d 当前序列=%d(anim_witch[%d]) 姿态=站 seq_base=%d",
+        witch, model, GetEntProp(witch, Prop_Data, "m_iHealth"), seq, seq - g_iSeqBase, g_iSeqBase);
 }
 
 void ReleaseControl(int client, const char[] reason)
@@ -673,7 +834,11 @@ void ReleaseControl(int client, const char[] reason)
 
     int witch = GetClientWitch(client);
     if (IsValidEntity(witch))
+    {
+        SetTargetOverrideIgnore(witch, false);   // 交还移动权给 witch_target_override
         SDKUnhook(witch, SDKHook_ThinkPost, WitchThinkPost);
+        SDKUnhook(witch, SDKHook_OnTakeDamageAlivePost, OnWitchDamagedPost);
+    }
 
     // 源码 trigger 相机：Disable 只在玩家 IsAlive() 时才复位视角，所以先关相机
     DetachCamera(client, true);
@@ -700,7 +865,6 @@ void ClearState(int client)
     g_iSeqWant[client]  = -1;
     g_iStomp[client]    = 0;
     g_bControl[client]  = false;
-    g_bPoseSit[client]  = false;
     g_bMoving[client]   = false;
     g_bOnLadder[client] = false;
     g_fControlStart[client]    = 0.0;
@@ -708,6 +872,9 @@ void ClearState(int client)
     g_fNextClaw[client]        = 0.0;
     g_fWitchLostSince[client]  = 0.0;
     g_fDeadSince[client]       = 0.0;
+    g_fEnragedUntil[client]    = 0.0;
+    g_fNextRageSound[client]   = 0.0;
+    g_fNextHealthHud[client]   = 0.0;
     g_iSeqOverride[client]     = -1;
     g_fOverrideUntil[client]   = 0.0;
 
@@ -732,6 +899,10 @@ void BackupPlayer(int client)
     g_iMoveTypeBak[client]      = view_as<int>(GetEntityMoveType(client));
     g_iRenderModeBak[client]    = view_as<int>(GetEntityRenderMode(client));
     g_iDrawViewmodelBak[client] = GetEntProp(client, Prop_Send, "m_bDrawViewmodel");
+    g_iSolidTypeBak[client]     = GetEntProp(client, Prop_Send, "m_nSolidType");
+    if (g_iSolidTypeBak[client] <= 0)
+        g_iSolidTypeBak[client] = 2;   // 兜底：玩家原本是 SOLID_BBOX，避免还原成非实心
+    g_iSolidFlagsBak[client]    = GetEntProp(client, Prop_Data, "m_usSolidFlags");
     GetEntityRenderColor(client, g_iColorBak[client][0], g_iColorBak[client][1],
         g_iColorBak[client][2], g_iColorBak[client][3]);
     GetClientAbsOrigin(client, g_fOriginBak[client]);
@@ -739,6 +910,32 @@ void BackupPlayer(int client)
 
     int weapon = GetEntPropEnt(client, Prop_Data, "m_hActiveWeapon");
     g_iWeaponBak[client] = IsValidEntity(weapon) ? EntIndexToEntRef(weapon) : -1;
+}
+
+// 让隐形本体跟住女巫：引擎的听觉位置取玩家本体，本体留在原地会导致
+// 女巫附近的音效全部衰减到听不见。
+void SyncHiddenBody(int client, int witch)
+{
+    if (!g_bAudioAnchor)
+        return;
+
+    if (!IsValidEntity(witch))
+        return;
+
+    float pos[3], zero[3] = { 0.0, 0.0, 0.0 };
+    GetEntPropVector(witch, Prop_Send, "m_vecOrigin", pos);
+
+    // 放在女巫头顶上方：既能让听觉位置贴近女巫，又避开生还者子弹/推搡的
+    // 目标搜索（否则会选中这个无敌的隐形玩家，女巫既不掉血也推不动）。
+    pos[2] += 160.0;
+
+    TeleportEntity(client, pos, NULL_VECTOR, zero);
+
+    // 本体只是听觉锚点，必须非实心：否则生还者的子弹/推搡会先打到这个
+    // 无敌的隐形玩家，导致女巫本体既吃不到伤害也推不动。
+    // SOLID_NONE(0) + FSOLID_NOT_SOLID(0x4)；玩家实体可能被引擎重置，所以每 tick 写。
+    SetEntProp(client, Prop_Send, "m_nSolidType", 0);
+    SetEntProp(client, Prop_Data, "m_usSolidFlags", 0x0004);
 }
 
 void HidePlayer(int client)
@@ -751,6 +948,10 @@ void HidePlayer(int client)
     SetEntProp(client, Prop_Data, "m_takedamage", 0, 1);
     SetEntProp(client, Prop_Send, "m_fFlags", GetEntityFlags(client) | FL_GODMODE);
     SetEntProp(client, Prop_Send, "m_bDrawViewmodel", 0, 1);
+
+    // 非实心：见 SyncHiddenBody 的说明
+    SetEntProp(client, Prop_Send, "m_nSolidType", 0);
+    SetEntProp(client, Prop_Data, "m_usSolidFlags", 0x0004);
 
     // 清掉残余速度，避免 noclip 本体继续飘
     float zero[3] = { 0.0, 0.0, 0.0 };
@@ -775,6 +976,8 @@ void RestorePlayer(int client)
     SetEntityRenderMode(client, view_as<RenderMode>(g_iRenderModeBak[client]));
 
     SetEntProp(client, Prop_Data, "m_takedamage", g_iTakedamageBak[client], 1);
+    SetEntProp(client, Prop_Send, "m_nSolidType", g_iSolidTypeBak[client]);
+    SetEntProp(client, Prop_Data, "m_usSolidFlags", g_iSolidFlagsBak[client]);
     SetEntProp(client, Prop_Send, "m_fFlags", g_iFlagsBak[client]);
     SetEntProp(client, Prop_Send, "m_bDrawViewmodel", g_iDrawViewmodelBak[client], 1);
 
@@ -920,7 +1123,7 @@ void UpdateCamera(int client, int witch, const float viewAngles[3])
     yaw[2] = 0.0;
     GetAngleVectors(yaw, fwd, NULL_VECTOR, NULL_VECTOR);
 
-    float eyeZ = g_bPoseSit[client] ? 34.0 : 58.0;
+    float eyeZ = 58.0;
 
     if (!g_bThirdPerson)
     {
@@ -932,7 +1135,7 @@ void UpdateCamera(int client, int witch, const float viewAngles[3])
     {
         pos[0] = wpos[0] - fwd[0] * float(g_iTPDistance);
         pos[1] = wpos[1] - fwd[1] * float(g_iTPDistance);
-        pos[2] = wpos[2] + float(g_iTPHeight) - (g_bPoseSit[client] ? float(g_iTPSitDrop) : 0.0);
+        pos[2] = wpos[2] + float(g_iTPHeight);
         if (pos[2] < wpos[2] + 20.0)
             pos[2] = wpos[2] + 20.0;
     }
@@ -943,6 +1146,119 @@ void UpdateCamera(int client, int witch, const float viewAngles[3])
 /* ==================================================================
  * 女巫动作
  * ================================================================== */
+bool IsEnraged(int client)
+{
+    return (client > 0 && client <= MaxClients && g_fEnragedUntil[client] > GetGameTime());
+}
+
+// 移动速度：激怒 = z_witch_speed（默认 300）；否则 0 = 跟随
+// witch_target_override_followsurvivor_speed（默认 55），>0 = 插件绝对速度
+float GetWalkSpeed(int client)
+{
+    if (IsEnraged(client))
+    {
+        float runSpeed = (g_hWitchRunSpeed != null) ? g_hWitchRunSpeed.FloatValue : 300.0;
+        if (runSpeed > 0.0)
+            return runSpeed;
+    }
+
+    if (g_fWalkSpeed > 0.0)
+        return g_fWalkSpeed;
+
+    // 兼容 witch_control 先于 witch_target_override 加载的情况：运行时补找一次
+    if (g_hTargetOverrideSpeed == null)
+        g_hTargetOverrideSpeed = FindConVar("witch_target_override_followsurvivor_speed");
+
+    if (g_hTargetOverrideSpeed != null)
+    {
+        float s = g_hTargetOverrideSpeed.FloatValue;
+        if (s > 0.0)
+            return s;
+    }
+
+    return 55.0;
+}
+
+// 屏幕中央显示受控女巫血量（4Hz，避免刷屏）
+void UpdateHealthHud(int client, int witch)
+{
+    if (!g_bShowHealth || !IsValidEntity(witch))
+        return;
+
+    float now = GetGameTime();
+    if (now < g_fNextHealthHud[client])
+        return;
+
+    g_fNextHealthHud[client] = now + 0.25;
+
+    int hp = GetEntProp(witch, Prop_Data, "m_iHealth");
+    int maxhp = GetEntProp(witch, Prop_Data, "m_iMaxHealth");
+    if (maxhp <= 0)
+        maxhp = hp;
+
+    PrintCenterText(client, "女巫血量 %d / %d%s", hp, maxhp, IsEnraged(client) ? "  [激怒]" : "");
+}
+
+// 受生还者伤害：原版激怒音效 + 激怒加速（速度 = z_witch_speed）
+public void OnWitchDamagedPost(int witch, int attacker, int inflictor, float damage, int damagetype)
+{
+    int owner = GetWitchOwner(witch);
+    if (owner == -1 || damage <= 0.0)
+        return;
+
+    if (attacker < 1 || attacker > MaxClients || !IsClientInGame(attacker) || GetClientTeam(attacker) != TEAM_SURVIVOR)
+        return;
+
+    bool wasEnraged = IsEnraged(owner);
+
+    if (g_fEnrageTime > 0.0)
+        g_fEnragedUntil[owner] = GetGameTime() + g_fEnrageTime;
+
+    if (g_bEnrageSound && GetGameTime() >= g_fNextRageSound[owner])
+    {
+        // 第一次被打：原版 Rage；持续被打：用 GrowlHigh（与 WitchAngry 的愤怒低吼一致）
+        g_fNextRageSound[owner] = GetGameTime() + (wasEnraged ? 2.0 : 1.0);
+        EmitSoundToAll(wasEnraged ? "WitchZombie.GrowlHigh" : "WitchZombie.Rage", witch);
+    }
+
+    // 受击立刻刷新中央血量
+    g_fNextHealthHud[owner] = 0.0;
+    UpdateHealthHud(owner, witch);
+
+    LogDebug(owner, 1, 0.0, "受生还者#%d伤害 %.0f → 激怒 %.1f 秒（速度 %.0f）",
+        attacker, damage, g_fEnrageTime, GetWalkSpeed(owner));
+}
+
+// NextBot 的落地判定用 GetGroundEntity()（m_hGroundEntity），FL_ONGROUND 只作兜底
+bool IsWitchGrounded(int witch)
+{
+    if (!IsValidEntity(witch))
+        return false;
+
+    if (GetEntPropEnt(witch, Prop_Data, "m_hGroundEntity") != -1)
+        return true;
+
+    return (GetEntityFlags(witch) & FL_ONGROUND) != 0;
+}
+
+// 必须走引擎 ILocomotion::Jump()：它会设置 m_isJumping，
+// 否则 UpdateGroundConstraint 会把我们塞的 z 速度当成"贴地"清零（跳不起来的根因）。
+void DoJump(int client, int witch)
+{
+    if (g_hLocomotionJump == null)
+        return;
+
+    if (!IsWitchGrounded(witch))
+        return;
+
+    Address locomotion = GetLocomotion(witch);
+    if (locomotion == Address_Null)
+        return;
+
+    SDKCall(g_hLocomotionJump, locomotion);
+    LogDebug(client, 2, 0.0, "跳跃：ILocomotion::Jump()");
+}
+
 void SetWitchAcceleration(int witch, const float accel[3])
 {
     Address locomotion = GetLocomotion(witch);
@@ -953,8 +1269,7 @@ void SetWitchAcceleration(int witch, const float accel[3])
 }
 
 // 让下一 tick 的速度等于 want：a = (want - current) / dt
-// jumpVZ > 0 时用起跳初速顶替 z 分量（同一 tick 只写一次 acceleration）。
-void SetDesiredVelocity(int witch, const float want[3], bool allowZ, float jumpVZ = 0.0)
+void SetDesiredVelocity(int witch, const float want[3], bool allowZ)
 {
     float cur[3];
     GetEntPropVector(witch, Prop_Data, "m_vecAbsVelocity", cur);
@@ -966,25 +1281,12 @@ void SetDesiredVelocity(int witch, const float want[3], bool allowZ, float jumpV
     float accel[3];
     accel[0] = (want[0] - cur[0]) / dt;
     accel[1] = (want[1] - cur[1]) / dt;
-
-    if (jumpVZ > 0.0)
-        accel[2] = (jumpVZ - cur[2]) / dt;
-    else
-        accel[2] = allowZ ? (want[2] - cur[2]) / dt : 0.0;
+    accel[2] = allowZ ? (want[2] - cur[2]) / dt : 0.0;
 
     SetWitchAcceleration(witch, accel);
 }
 
-void StopWitch(int witch)
-{
-    if (!IsValidEntity(witch))
-        return;
-
-    float zero[3] = { 0.0, 0.0, 0.0 };
-    SetDesiredVelocity(witch, zero, false);
-}
-
-void ApplyMovement(int client, int witch, int raw, float viewYaw, float jumpVZ)
+void ApplyMovement(int client, int witch, int raw, float viewYaw)
 {
     float dir[3] = { 0.0, 0.0, 0.0 };
     if (raw & IN_FORWARD)
@@ -1008,7 +1310,7 @@ void ApplyMovement(int client, int witch, int raw, float viewYaw, float jumpVZ)
     if (dir[0] != 0.0 || dir[1] != 0.0)
     {
         NormalizeVector(dir, dir);
-        float speed = g_hWitchSpeed != null ? g_hWitchSpeed.FloatValue * g_fSpeedScale : 300.0 * g_fSpeedScale;
+        float speed = GetWalkSpeed(client);
 
         want[0] = (fwd[0] * dir[0] + right[0] * dir[1]) * speed;
         want[1] = (fwd[1] * dir[0] + right[1] * dir[1]) * speed;
@@ -1021,7 +1323,7 @@ void ApplyMovement(int client, int witch, int raw, float viewYaw, float jumpVZ)
         }
     }
 
-    SetDesiredVelocity(witch, want, false, jumpVZ);
+    SetDesiredVelocity(witch, want, false);
 }
 
 bool TryLadder(int witch, float want[3])
@@ -1090,9 +1392,6 @@ void DoClaw(int client, int witch)
 
     g_fNextClaw[client] = GetGameTime() + 0.45;
 
-    if (g_bPoseSit[client])
-        g_bPoseSit[client] = false;
-
     g_fAttackUntil[client] = GetGameTime() + 0.6;
 
     int victim = FindClawVictim(witch);
@@ -1117,11 +1416,22 @@ void DoClaw(int client, int witch)
 
         if (damage > 0.0)
         {
-            SDKHooks_TakeDamage(victim, witch, witch, damage, dtype, -1, dir);
+            // 默认走服务器 OnTakeDamage 钩子：l4d2_ultra_witch / l4d_witch_damage 等
+            // 才能按 z_witch_damage / l4d_witch_damage_* 改写伤害、击退、直接倒地。
+            SDKHooks_TakeDamage(victim, witch, witch, damage, dtype, -1, dir, NULL_VECTOR, g_bClawBypassHooks);
             EmitSoundToAll("WitchZombie.ShredVictim", victim);
         }
+
+        char src[48];
+        if (g_fClawDamage > 0.0)
+            strcopy(src, sizeof(src), "插件 witch_control_claw_damage");
+        else if (g_bFollowZWitchDamage)
+            strcopy(src, sizeof(src), "z_witch_damage（插件开关开启）");
+        else
+            strcopy(src, sizeof(src), "二进制硬编码 100（原版行为）");
+
         ServerMessage("爪击 幸存者#%d：伤害=%.0f（来源=%s）类型=0x%X",
-            victim, damage, g_fClawDamage > 0.0 ? "插件 cvar 覆盖" : "服务器 z_witch_damage", dtype);
+            victim, damage, src, dtype);
         return;
     }
 
@@ -1255,20 +1565,33 @@ int FindClawProp(int witch)
     return best;
 }
 
+// 兼容 witch_target_override：native 由它提供，未安装时静默跳过
+void SetTargetOverrideIgnore(int witch, bool ignore)
+{
+    if (witch <= 0)
+        return;
+
+    if (GetFeatureStatus(FeatureType_Native, "WitchTargetOverride_IgnoreWitch") != FeatureStatus_Available)
+        return;
+
+    WitchTargetOverride_IgnoreWitch(witch, ignore);
+}
+
 float GetClawDamage()
 {
     // 插件显式覆盖优先
     if (g_fClawDamage > 0.0)
         return g_fClawDamage;
 
-    // 默认跟随服务器 z_witch_damage（director.cpp:279，默认 100）
-    if (g_hZombieWitchDamage != null)
+    // 可选：服务器确实想把 z_witch_damage 当自定义伤害时
+    if (g_bFollowZWitchDamage && g_hZombieWitchDamage != null)
     {
         float d = g_hZombieWitchDamage.FloatValue;
         if (d > 0.0)
             return d;
     }
 
+    // 出货服务器二进制里的硬编码值（WitchSlashEnumerator::EnumElement = 100.0f）
     return 100.0;
 }
 
@@ -1398,6 +1721,41 @@ Address GetLocomotion(int witch)
     return SDKCall(g_hGetLocomotion, nextbot);
 }
 
+Address GetBodyInterface(int witch)
+{
+    if (!IsValidEntity(witch))
+        return Address_Null;
+
+    Address nextbot = SDKCall(g_hGetNextBot, witch);
+    if (nextbot == Address_Null)
+        return Address_Null;
+
+    return view_as<Address>(SDKCall(g_hGetBodyInterface, nextbot));
+}
+
+// 玩家操控的女巫固定站立：把 IBody 的目标姿态设为 STAND（0），
+// 并让引擎自己完成 SIT→STAND 的过渡，而不是只写动画序列。
+// 先读 GetDesiredPosture，已经是 STAND 就不重复 StartActivity（否则会反复
+// 进入 MOTION_CONTROLLED_XY 的过渡动作，反而抢走移动）。
+void ForceStandPosture(int witch)
+{
+    if (g_hSetDesiredPosture == null)
+        return;
+
+    Address body = GetBodyInterface(witch);
+    if (body == Address_Null)
+        return;
+
+    if (g_hGetDesiredPosture != null)
+    {
+        int desired = SDKCall(g_hGetDesiredPosture, body);
+        if (desired == 0)
+            return;
+    }
+
+    SDKCall(g_hSetDesiredPosture, body, 0); // IBody::STAND
+}
+
 /* ==================================================================
  * 序列 / 姿态（ThinkPost：女巫 Think 之后写，避免被 AI 顶掉）
  * ================================================================== */
@@ -1406,6 +1764,9 @@ public Action WitchThinkPost(int witch)
     int owner = GetWitchOwner(witch);
     if (owner == -1)
         return Plugin_Continue;
+
+    // 接管期间固定站立（引擎姿态层，不只是动画序列）
+    ForceStandPosture(witch);
 
     // AI 升级成 WitchAttack 的条件是 rage >= 1（witchangry.cpp:153-158）；
     // Wander 的主动攻击由 wanderrage 驱动。每 tick 归零即可让 AI 保持冷静。
@@ -1433,18 +1794,16 @@ public Action WitchThinkPost(int witch)
             anim = WITCH_ANIM_MELEE;
         else if (g_bOnLadder[owner])
             anim = WITCH_ANIM_LADDER_UP;
-        else if (!(GetEntityFlags(witch) & FL_ONGROUND))
+        else if (!IsWitchGrounded(witch))
         {
             float vel[3];
             GetEntPropVector(witch, Prop_Data, "m_vecAbsVelocity", vel);
             anim = (vel[2] > 0.0) ? WITCH_ANIM_JUMP : WITCH_ANIM_FALL;
         }
-        else if (g_bPoseSit[owner])
-            anim = WITCH_ANIM_SIT;
         else if (g_bMoving[owner])
-            anim = WITCH_ANIM_WALK;
+            anim = IsEnraged(owner) ? WITCH_ANIM_RUN : WITCH_ANIM_WALK;
         else
-            anim = WITCH_ANIM_STAND;
+            anim = IsEnraged(owner) ? WITCH_ANIM_ANGRY : WITCH_ANIM_STAND;
     }
 
     int seq = GetAnimSeq(anim);
@@ -1604,6 +1963,11 @@ public void Event_WitchSpawned(Event event, const char[] name, bool dontBroadcas
     if (!IsValidEntity(witch))
         return;
 
+    // 新女巫：清攻击标记并挂伤害监听
+    if (witch > 0 && witch < MAX_WITCH_ENTS)
+        g_bWitchAttacked[witch] = false;
+    HookWitchDamage(witch);
+
     float pos[3], ang[3], fwd[3];
     GetEntPropVector(witch, Prop_Send, "m_vecOrigin", pos);
     GetEntPropVector(witch, Prop_Send, "m_angRotation", ang);
@@ -1657,31 +2021,105 @@ public void Event_WitchSpawned(Event event, const char[] name, bool dontBroadcas
     SetVariantString(buf);
     AcceptEntityInput(target, "AddOutput");
     AcceptEntityInput(target, "FireUser1");
+
+    // 女巫刷新提示：所有感染者都直接看到同一句说明
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsInfected(i))
+            continue;
+
+        PrintToChat(i, "%T", "WitchNeedAlive", i);
+        PrintHintText(i, "%T", "WitchNeedAlive", i);
+    }
 }
 
 public Action SetTransmitHint(int entity, int client)
 {
-    if (!IsInfected(client))
+    // 只给“存活、非灵魂、非 Tank”的感染者显示提示
+    if (!CanControlWitchClient(client))
         return Plugin_Handled;
 
     return Plugin_Continue;
+}
+
+// 给所有女巫挂伤害监听：只要被生还者打过一次，就标记为不可接管
+void HookWitchDamage(int witch)
+{
+    if (witch <= 0 || witch >= MAX_WITCH_ENTS)
+        return;
+    if (g_bWitchDamageHooked[witch])
+        return;
+
+    SDKHook(witch, SDKHook_OnTakeDamageAlivePost, OnAnyWitchDamagedPost);
+    g_bWitchDamageHooked[witch] = true;
+}
+
+public void OnAnyWitchDamagedPost(int witch, int attacker, int inflictor, float damage, int damagetype)
+{
+    if (witch <= 0 || witch >= MAX_WITCH_ENTS || damage <= 0.0)
+        return;
+
+    if (attacker < 1 || attacker > MaxClients || !IsClientInGame(attacker) || GetClientTeam(attacker) != TEAM_SURVIVOR)
+        return;
+
+    g_bWitchAttacked[witch] = true;
+}
+
+public void OnEntityCreated(int entity, const char[] classname)
+{
+    if (entity <= 0 || entity >= MAX_WITCH_ENTS)
+        return;
+
+    if (StrContains(classname, "witch", false) == 0)
+    {
+        g_bWitchAttacked[entity] = false;
+        HookWitchDamage(entity);
+    }
+}
+
+public void OnEntityDestroyed(int entity)
+{
+    if (entity <= 0 || entity >= MAX_WITCH_ENTS)
+        return;
+
+    g_bWitchAttacked[entity] = false;
+    g_bWitchDamageHooked[entity] = false;
+}
+
+// 插件晚加载 / 地图已存在的女巫：补挂伤害监听
+void ScanExistingWitches()
+{
+    char cls[32];
+    int maxents = GetMaxEntities();
+    if (maxents >= MAX_WITCH_ENTS)
+        maxents = MAX_WITCH_ENTS - 1;
+
+    for (int entity = MaxClients + 1; entity <= maxents; entity++)
+    {
+        if (!IsValidEntity(entity))
+            continue;
+
+        GetEdictClassname(entity, cls, sizeof(cls));
+        if (StrContains(cls, "witch", false) == 0)
+            HookWitchDamage(entity);
+    }
 }
 
 void ShowControlHints(int client)
 {
     ClientCommand(client, "gameinstructor_enable 1");
 
-    char msgs[4][32] = { "WitchAttack", "WitchSkill", "WitchDuck", "WitchLose" };
-    char binds[4][16] = { "+attack", "+attack2", "+duck", "+use" };
-    float delays[4] = { 0.1, 4.1, 8.1, 12.1 };
+    char msgs[3][32] = { "WitchAttack", "WitchSkill", "WitchLose" };
+    char binds[3][16] = { "+attack", "+attack2", "+use" };
+    float delays[3] = { 0.1, 4.1, 8.1 };
 
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 3; i++)
     {
         DataPack data = new DataPack();
         data.WriteCell(client);
         data.WriteString(msgs[i]);
         data.WriteString(binds[i]);
-        data.WriteCell(i == 3);   // 最后一个提示结束时关掉 gameinstructor
+        data.WriteCell(i == 2);   // 最后一个提示结束时关掉 gameinstructor
         CreateTimer(delays[i], Timer_ShowHint, data, TIMER_FLAG_NO_MAPCHANGE);
     }
 }
@@ -1858,18 +2296,6 @@ public Action Cmd_WitchTest(int client, int args)
         DoClaw(owner, witch);
         TestMessage(client, owner, "已强制触发一次爪击（目标/伤害见日志）");
     }
-    else if (StrEqual(sub, "sit", false))
-    {
-        g_bPoseSit[owner] = true;
-        TestMessage(client, owner, "强制坐下：anim_witch[%d] Idle_Sitting（运行时 %d）",
-            WITCH_ANIM_SIT, GetAnimSeq(WITCH_ANIM_SIT));
-    }
-    else if (StrEqual(sub, "stand", false))
-    {
-        g_bPoseSit[owner] = false;
-        TestMessage(client, owner, "强制起身：anim_witch[%d] Idle_Standing（运行时 %d）",
-            WITCH_ANIM_STAND, GetAnimSeq(WITCH_ANIM_STAND));
-    }
     else if (StrEqual(sub, "anim", false))
     {
         char arg[16];
@@ -1995,9 +2421,11 @@ stock void DumpPlayerState(int client)
         view_as<int>(GetEntityRenderMode(client)),
         colors[0], colors[1], colors[2], colors[3]);
     TestMessage(client, client,
-        "takedamage=%d  flags=0x%X  drawViewmodel=%d  health=%d/%d  viewEntity=#%d  相机=#%d(%s)",
+        "takedamage=%d  flags=0x%X  solidType=%d  solidFlags=0x%X  drawViewmodel=%d  health=%d/%d  viewEntity=#%d  相机=#%d(%s)",
         GetEntProp(client, Prop_Data, "m_takedamage"),
         GetEntityFlags(client),
+        GetEntProp(client, Prop_Send, "m_nSolidType"),
+        GetEntProp(client, Prop_Data, "m_usSolidFlags"),
         GetEntProp(client, Prop_Send, "m_bDrawViewmodel"),
         GetEntProp(client, Prop_Data, "m_iHealth"),
         GetEntProp(client, Prop_Data, "m_iMaxHealth"),
@@ -2032,21 +2460,27 @@ stock void DumpWitchState(int admin, int owner, int witch)
         owner, owner, witch, model, GetEntProp(witch, Prop_Data, "m_iHealth"));
     TestMessage(admin, owner, "序列：运行时=%d  anim_witch[%d]=%s  本插件写入=%d  被 AI 顶掉=%d 次",
         seq, anim, animName, g_iSeqWant[owner], g_iStomp[owner]);
-    TestMessage(admin, owner, "相位：m_sequenceStartTime=%.2f  当前=%.2f  已播 %.2f 秒",
-        startTime, GetGameTime(), GetGameTime() - startTime);
-    TestMessage(admin, owner, "姿态=%s  移动=%d  爬梯=%d  强制动画=%d（到期 %.1f）",
-        g_bPoseSit[owner] ? "坐" : "站", g_bMoving[owner] ? 1 : 0, g_bOnLadder[owner] ? 1 : 0,
+    TestMessage(admin, owner, "相位：m_sequenceStartTime=%.2f  当前=%.2f  已播 %.2f 秒  m_bClientSideAnimation=%d",
+        startTime, GetGameTime(), GetGameTime() - startTime,
+        GetEntProp(witch, Prop_Send, "m_bClientSideAnimation"));
+    TestMessage(admin, owner, "姿态=站  移动=%d  爬梯=%d  强制动画=%d（到期 %.1f）",
+        g_bMoving[owner] ? 1 : 0, g_bOnLadder[owner] ? 1 : 0,
         g_iSeqOverride[owner], g_fOverrideUntil[owner]);
-    TestMessage(admin, owner, "速度=(%.0f, %.0f, %.0f)  flags=0x%X  ONGROUND=%d  地面实体=#%d",
-        vel[0], vel[1], vel[2], flags, (flags & FL_ONGROUND) ? 1 : 0,
-        GetEntPropEnt(witch, Prop_Data, "m_hGroundEntity"));
+    TestMessage(admin, owner, "速度=(%.0f, %.0f, %.0f)  flags=0x%X  ONGROUND=%d  地面实体=#%d  目标速度=%.0f  激怒剩余=%.1f",
+        vel[0], vel[1], vel[2], flags, IsWitchGrounded(witch) ? 1 : 0,
+        GetEntPropEnt(witch, Prop_Data, "m_hGroundEntity"), GetWalkSpeed(owner),
+        (g_fEnragedUntil[owner] > GetGameTime()) ? (g_fEnragedUntil[owner] - GetGameTime()) : 0.0);
     TestMessage(admin, owner, "rage=%.2f  wanderrage=%.2f",
         GetEntPropFloat(witch, Prop_Send, "m_rage"),
         GetEntPropFloat(witch, Prop_Send, "m_wanderrage"));
+    char camClass[64] = "无";
+    if (IsValidEntity(camera))
+        GetEntityNetClass(camera, camClass, sizeof(camClass));
+
     TestMessage(admin, owner,
-        "玩家：#%d movetype=%d render=%d takedamage=%d viewEntity=#%d 相机=#%d(%s)",
+        "玩家：#%d movetype=%d render=%d takedamage=%d viewEntity=#%d 相机=#%d(%s, netclass=%s)",
         owner, moveType, renderMode, takeDamage, viewEntity, camera,
-        IsValidEntity(camera) ? "有效" : "无效");
+        IsValidEntity(camera) ? "有效" : "无效", camClass);
     TestMessage(admin, owner, "视角=%s  接管时长=%.1f 秒  seq_base=%d",
         g_bThirdPerson ? "第三人称" : "第一人称",
         g_fControlStart[owner] > 0.0 ? GetGameTime() - g_fControlStart[owner] : 0.0,
@@ -2089,7 +2523,6 @@ stock void PrintTestHelp(int client)
     TestMessage(client, client, "sm_witchtest ai               只列 AI 动作是否存在");
     TestMessage(client, client, "sm_witchtest anim <n|off>     强制 anim_witch 表索引（0-81），持续 8 秒");
     TestMessage(client, client, "sm_witchtest scan [from] [to] 每 2 秒换一个 anim 索引，用来核对姿势");
-    TestMessage(client, client, "sm_witchtest sit|stand        强制坐 / 站");
     TestMessage(client, client, "sm_witchtest claw             强制爪击一次（验证目标与伤害）");
     TestMessage(client, client, "sm_witchtest spawn            在自己面前 150 单位生成一只测试女巫");
     TestMessage(client, client, "sm_witchtest self             打印自己本体的 movetype/render/takedamage/viewEntity（验证还原）");
@@ -2205,6 +2638,9 @@ void WriteLogLine(const char[] msg)
 // 只写服务器控制台 + 日志，不发聊天（用于爪击等高频事件）
 void ServerMessage(const char[] fmt, any ...)
 {
+    if (g_hDebug == null || g_hDebug.IntValue <= 0)
+        return;
+
     char msg[256];
     VFormat(msg, sizeof(msg), fmt, 2);
 
@@ -2214,7 +2650,7 @@ void ServerMessage(const char[] fmt, any ...)
 
 void LogDebug(int client, int level, float throttle, const char[] fmt, any ...)
 {
-    if (g_hDebug == null || g_hDebug.IntValue < level)
+    if (g_hDebug == null || g_hDebug.IntValue <= 0 || g_hDebug.IntValue < level)
         return;
 
     if (throttle > 0.0 && client >= 0 && client < MAXSIZE)
@@ -2347,4 +2783,25 @@ stock bool IsValidClient(int client)
 stock bool IsInfected(int client)
 {
     return (IsValidClient(client) && GetClientTeam(client) == TEAM_INFECTED);
+}
+
+// 只有存活、非灵魂、非 Tank 的感染者才能扮演女巫
+stock bool CanControlWitchClient(int client)
+{
+    if (!IsValidClient(client) || IsFakeClient(client))
+        return false;
+
+    if (GetClientTeam(client) != TEAM_INFECTED)
+        return false;
+
+    if (!IsPlayerAlive(client))
+        return false;
+
+    if (GetEntProp(client, Prop_Send, "m_isGhost") != 0)
+        return false;
+
+    if (GetEntProp(client, Prop_Send, "m_zombieClass") == ZC_TANK)
+        return false;
+
+    return true;
 }

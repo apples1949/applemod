@@ -4,19 +4,53 @@
 	{
 		"Offsets"
 		{
-			// CTerrorPlayer 怒气闸门(float): UpdateZombieFrustration 里第一道判定
-			//   if (*(float*)(this + GateOffset) > 0.0) 才累加, 否则走 else 分支每帧把
-			//   m_frustration 强制清 0 -> 怒气永远 0, 也永远不会触发 tank_frustrated(掉控)。
-			//   插件刷出来的坦克这个字段常是 0, 所以插件写 100 也会被抹掉、不掉控。
-			//   win 0x1034C687 -> +0x3A98 = 14984; linux +0x3A90 = 14992
+			// CTerrorPlayer 怒气闸门 = m_frustrationTimer.m_timestamp (float).
+			//
+			// 引擎里那个闸门是 CTerrorPlayer::UpdateZombieFrustration() 里的一处前置判定:
+			// 只有这个 CountdownTimer 已经 Start() 过(timestamp > 0)才会每秒累加 m_frustration。
+			//
+			// ⚠ 语义更正(1.7.7, 现场反汇编核实): 闸门未启动时引擎是**直接跳过**整段结算
+			//   (a.A = comiss 0.0,[this+gate] ; jae -> return), **不是**"每帧把怒气清 0"。
+			//   这一点很重要, 因为它决定了现场怎么验证:
+			//     若是"跳过"     -> 用 sm_tankvision_frust 100 写进去的值会**停在那里**;
+			//     若是"每帧清0"  -> 会立刻被抹回 0。
+			//   实测按"跳过"读。真正的 `m_frustration = 0` 只出现在最外层 else 上 ——
+			//   即"不是玩家坦克 / 是 bot / 是幽灵 / Director 关了 frustration"这几种情况,
+			//   与闸门本身无关。
+			//   插件刷出来的坦克这个字段常是 0, 于是引擎不结算 -> 怒气不涨、也不掉控,
+			//   所以插件写 100 也不会有反应。
+			//
+			// ⚠ 2026-12 修正(1.7.7): 原来的 14984 / 14992 两个值都是错的。
+			//   旧的 win 14984 (+0x3A88) 现场反汇编是 `mov byte ptr [esi+0x3A88], 0` /
+			//     `cmp byte ptr [esi+0x3A88], 0` —— 那是一个布尔 byte 标志, 不是 float;
+			//     往那里写 4 字节 1.0 会污染相邻字段。
+			//   旧的 linux 14992 (+0x3A90) 是**另一个 IntervalTimer 对象的起点**:
+			//     现场反汇编成对出现 `lea ecx,[ebx+0x3A90]` + `call IntervalTimer::Now`,
+			//     且构造时写入 IntervalTimer 的 vtable(+8) —— 往那里写 float 会踩坏 vptr,
+			//     属于崩溃级错误。
+			//   真正的布局(两平台反汇编一致):
+			//     CountdownTimer { vptr(+0), m_duration(+4), m_timestamp(+8) }
+			//     m_frustration(win +0x3A8C / linux +0x3A78) + 0xC = 闸门
+			//     win   +0x3A8C + 0xC = +0x3A98 = 15000
+			//     linux +0x3A78 + 0xC = +0x3A84 = 14980
+			//   证据: 私人文件/re_verify/verify_tank_frustration.py 与
+			//        private/../tank_frustration_findings.md 第 7 节。
 			"TankGateOffset"
 			{
-				"windows"	"14984"
-				"linux"		"14992"
+				"windows"	"15000"
+				"linux"		"14980"
 			}
-			// CTerrorPlayer 记录的「最后看见生还者时刻」(float). 引擎用它判断"多久没看见" ->
-			//   往老里写 = 让引擎也认为坦克看不见生还者(从而正常累积怒气/掉控)
-			//   win 0x1034D406 (值 +0x313C) = 12604; linux +0x3128 = 12584
+			// CTerrorPlayer 记录的「最后看见生还者时刻」(float).
+			//   = m_threatInLOSTimer.m_timestamp (IntervalTimer 的 m_timestamp),
+			//     由 CTerrorPlayer::CheckEnemySightings() 的坦克专用兜底分支刷新:
+			//         TargetScan<CTerrorPlayer> scan(this, enemyTeam, 2.0f, 10000.0f);
+			//         if (scan.GetTarget()) m_threatInLOSTimer.Start();
+			//     aimTolerance=2.0 -> m_closeDot = -1.0, 即"占地不限朝向"; 范围 10000。
+			//   CTerrorPlayer::UpdateZombieFrustration() 用它判断涨不涨怒气:
+			//     GetTimeSinceThreatInLOS() > z_frustration_los_delay 才涨。
+			//   没启动过时 m_timestamp = -1, GetElapsedTime() 返回 99999.9(= 看不见)。
+			//   插件 1.7.7 起直接读这一个字段来复刻引擎的"看得见"判定。
+			//   win 0x313C (值 +0x313C) = 12604; linux +0x3128 = 12584  —— 这两个值是**对的**。
 			"TankLastSeenOffset"
 			{
 				"windows"	"12604"

@@ -44,6 +44,7 @@
  *   以及聊天框（PrintToChatAll，受速率限制）。聊天/控制台分别有预算，超限会丢弃并计数。
  *
  * 依赖：DHooks（dhooks.ext）。
+ * 默认 sm_attract_debug=0：插件完全静默（不输出聊天/控制台/日志，仅 SetFailState 报错）。
  * 设计为「手动加载」：sm plugins load optional/12v12/l4d_attract_priority.smx
  * 支持中途加载：会补登记已存在的土雷与无父级的胆汁地面。
  */
@@ -197,8 +198,6 @@ public void OnPluginStart()
 	// 那一次不能清空刚补登记的胆汁地面/土雷。
 	g_bSkipFirstMapStart = (GetGameTime() > 0.0);
 
-	PrintToServer("[吸引优先级] v%s 正在手动加载……", PLUGIN_VERSION);
-
 	Handle gameconf = LoadGameConfigFile("l4d_attract_priority");
 	if (gameconf == null)
 	{
@@ -238,8 +237,7 @@ public void OnPluginStart()
 	if (g_hStatsTimer == null)
 		g_hStatsTimer = CreateTimer(DEBUG_STATS_INTERVAL, Timer_DebugStats, _, TIMER_REPEAT);
 
-	PrintToServer("[吸引优先级] v%s 加载完成：钩子 A=%s B=%s | 调试=%d（聊天=%s）| 胆汁半径=%.0f 土雷半径=%.0f | 胆汁地面=%d 土雷=%d",
-		PLUGIN_VERSION,
+	Dbg(1, "加载完成：钩子 A=%s B=%s | 调试=%d（聊天=%s）| 胆汁半径=%.0f 土雷半径=%.0f | 胆汁地面=%d 土雷=%d",
 		g_bHooksOk ? "ok" : "FAILED",
 		g_bHooksOk ? "ok" : "FAILED",
 		g_cvDebug.IntValue,
@@ -257,9 +255,6 @@ public void OnPluginStart()
 		g_cvBileRadius.FloatValue,
 		g_cvPipeRadius.FloatValue);
 
-	if (g_cvDebug.IntValue >= 1)
-		PrintToChatAll("[吸引优先级] v%s 已加载（手动模式），调试等级 %d；输入 !attract_status 或用控制台 sm_attract_status 查看状态",
-			PLUGIN_VERSION, g_cvDebug.IntValue);
 }
 
 public void OnPluginEnd()
@@ -270,7 +265,8 @@ public void OnPluginEnd()
 		g_hStatsTimer = null;
 	}
 
-	PrintToServer("[吸引优先级] v%s 已卸载", PLUGIN_VERSION);
+	if (g_cvDebug != null && g_cvDebug.IntValue >= 1)
+		PrintToServer("[吸引优先级] v%s 已卸载", PLUGIN_VERSION);
 }
 
 public void OnMapStart()
@@ -311,18 +307,23 @@ public void OnMapEnd()
 public void OnDebugChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
 	int level = convar.IntValue;
+	if (level <= 0)
+		return;
 
 	char message[160];
 	Format(message, sizeof(message), "调试等级切换：%s -> %s（0=关 1=关键事件+统计 2=逐次判定）", oldValue, newValue);
 	PrintToServer("[吸引优先级] %s", message);
 	LogMessage("[AttractPriority] %s", message);
 
-	if (level > 0 && g_cvDebugChat.BoolValue)
+	if (g_cvDebugChat.BoolValue)
 		PrintToChatAll("[吸引优先级] %s", message);
 }
 
 public void OnEnableChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 {
+	if (g_cvDebug == null || g_cvDebug.IntValue < 1)
+		return;
+
 	char message[128];
 	Format(message, sizeof(message), "插件逻辑开关：%s -> %s", oldValue, newValue);
 	PrintToServer("[吸引优先级] %s", message);

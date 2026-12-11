@@ -141,8 +141,8 @@ int	 ivotedelay_time;
 float g_fQuorumTeam = 0.60, g_fApprovalTeam = 0.60;
 float g_fQuorumCross = 0.50, g_fApprovalCross = 0.6667;
 int   g_iPunishMinYes = 3;
-int   g_iMinEligibleTeam = 5;
-int   g_iMinEligibleCross = 6;
+int   g_iMinEligibleTeam = 3;
+int   g_iMinEligibleCross = 4;
 
 int	 g_iCount;
 char g_sMapinfo[MAX_CAMPAIGN_LIMIT][MAX_NAME_LENGTH];
@@ -187,7 +187,7 @@ public Plugin myinfo =
 	name		= "Votes AppleMod",
 	author		= "apples1949",
 	description = "Votes Commands (builtinvotes)",
-	version		= "1.3.0",	//1.3.0: 处罚投票分圈(同队60%/60%+本队过半, 跨队50%/66.7%), 未投票=弃权, 小模式人数不足关闭, 门槛ConVar化; 1.2.3: 踢人/强制旁观时被投票者没有投票权；新增 sm_votepass 管理员强制通过；开局提示改为"请通过!votes投票进行游戏投票"；1.2.2: 设置谁玩坦克的候选列表加入发起者自己；1.2.1: votesmap 兼容引擎 mission 代号 L4D2C5 / #L4D360UI_CampaignName_C5
+	version		= "1.3.1",	//1.3.1: 4v4满人恢复处罚投票(同队最少3人/跨队最少4人; 同队3/3、跨队3/4); 1.3.0: 处罚投票分圈(同队60%/60%+本队过半, 跨队50%/66.7%), 未投票=弃权, 小模式人数不足关闭, 门槛ConVar化; 1.2.3: 踢人/强制旁观时被投票者没有投票权；新增 sm_votepass 管理员强制通过；开局提示改为"请通过!votes投票进行游戏投票"；1.2.2: 设置谁玩坦克的候选列表加入发起者自己；1.2.1: votesmap 兼容引擎 mission 代号 L4D2C5 / #L4D360UI_CampaignName_C5
 	url			= "https://github.com/apples1949/l4dplugins"
 };
 
@@ -241,8 +241,8 @@ public void OnPluginStart()
 	g_hQuorumCross		   = CreateConVar("sm_votes_cross_quorum", "0.50", "跨队处罚投票最低参与率", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hApprovalCross	   = CreateConVar("sm_votes_cross_approval", "0.6667", "跨队处罚投票最低同意率", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hPunishMinYes		   = CreateConVar("sm_votes_punish_min_yes", "3", "处罚投票最少同意票数(防止1~2人踢人)", FCVAR_NOTIFY, true, 1.0, true, 64.0);
-	g_hMinEligibleTeam	   = CreateConVar("sm_votes_punish_min_eligible_team", "5", "同队处罚投票最少可投票人数, 低于则关闭(1v1~4v4默认关闭)", FCVAR_NOTIFY, true, 0.0, true, 64.0);
-	g_hMinEligibleCross	   = CreateConVar("sm_votes_punish_min_eligible_cross", "6", "跨队处罚投票最少可投票人数, 低于则关闭(1v1~4v4默认关闭)", FCVAR_NOTIFY, true, 0.0, true, 64.0);
+	g_hMinEligibleTeam	   = CreateConVar("sm_votes_punish_min_eligible_team", "3", "同队处罚投票最少可投票人数, 低于则关闭(1v1~3v3默认关闭, 4v4满人=3人起可用)", FCVAR_NOTIFY, true, 0.0, true, 64.0);
+	g_hMinEligibleCross	   = CreateConVar("sm_votes_punish_min_eligible_cross", "4", "跨队处罚投票最少可投票人数, 低于则关闭(1v1~3v3默认关闭, 4v4满人=4人起可用)", FCVAR_NOTIFY, true, 0.0, true, 64.0);
 
 	HookEvent("round_start", event_Round_Start);
 	HookEvent("map_transition", event_Map_Transition, EventHookMode_PostNoCopy);	   // 战役过关: 服务器即将切换下一关

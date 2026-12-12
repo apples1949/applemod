@@ -27,6 +27,8 @@ ConVar g_hCvarModesOff;
 ConVar g_hCvarModesTog;
 ConVar g_hCvarMPGameMode;
 
+ArrayList g_hCloudTimers;   // 当前活动毒烟计时器, OnMapEnd/OnPluginEnd 统一清理
+
 bool g_bCvarAllow;
 bool g_bIsInCloud[MAXPLAYERS+1];
 bool g_bMeleeDelay[MAXPLAYERS+1];
@@ -77,6 +79,8 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 
 public void OnPluginStart()
 {	
+	g_hCloudTimers = new ArrayList();
+	
 	CreateConVar("l4d_cloud_damage_version", PLUGIN_VERSION, "本服务器上的 L4D 毒烟伤害插件版本 ", CVAR_FLAGS|FCVAR_DONTRECORD);
 	
 	g_hCvarCloudEnabled = CreateConVar(			"l4d_cloud_damage_enabled", 	"1", 	"启用/禁用插件", CVAR_FLAGS);
@@ -200,6 +204,40 @@ public void OnMapStart()
 public void OnMapEnd()
 {
 	g_bMapStarted = false;
+
+	/* 这些 timer 都带 TIMER_FLAG_NO_MAPCHANGE, 换图时已由 SourceMod 自动销毁,
+	   此处只能清空句柄列表, 不能再 KillTimer (会报 Invalid timer handle). */
+	if (g_hCloudTimers != null)
+	{
+		g_hCloudTimers.Clear();
+	}
+
+	g_bAnybodyInCloud = false;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		g_bIsInCloud[i] = false;
+		g_bMeleeDelay[i] = false;
+	}
+}
+
+public void OnPluginEnd()
+{
+	if (g_hCloudTimers == null)
+	{
+		return;
+	}
+
+	for (int i = 0; i < g_hCloudTimers.Length; i++)
+	{
+		Handle timer = g_hCloudTimers.Get(i);
+		if (timer != null)
+		{
+			KillTimer(timer);
+		}
+	}
+	g_hCloudTimers.Clear();
+	delete g_hCloudTimers;
+	g_hCloudTimers = null;
 }
 
 int g_iCurrentMode;
@@ -297,24 +335,66 @@ public Action PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 
 void CreateGasCloud(int client, float pos[3])
 {
+	if (!g_bCvarAllow || !g_bMapStarted)
+	{
+		return;
+	}
+
 	#if DEBUG
 	PrintToChatAll("Action GasCloud running");
 	#endif
 	
 	float targettime = GetEngineTime() + g_fCloudDuration;
 	
+	int userId = 0;
+	if (client > 0 && client <= MaxClients && IsClientConnected(client))
+	{
+		userId = GetClientUserId(client);
+	}
+
 	DataPack data = new DataPack();
-	data.WriteCell(GetClientUserId(client));
+	data.WriteCell(userId);
 	data.WriteFloat(pos[0]);
 	data.WriteFloat(pos[1]);
 	data.WriteFloat(pos[2]);
 	data.WriteFloat(targettime);
 	
-	CreateTimer(1.0, Point_Hurt, data, TIMER_REPEAT | TIMER_DATA_HNDL_CLOSE);
+	Handle timer = CreateTimer(1.0, Point_Hurt, data, TIMER_REPEAT | TIMER_DATA_HNDL_CLOSE | TIMER_FLAG_NO_MAPCHANGE);
+	if (timer == null)
+	{
+		delete data;
+		return;
+	}
+
+	if (g_hCloudTimers != null)
+	{
+		g_hCloudTimers.Push(timer);
+	}
+}
+
+void RemoveCloudTimer(Handle timer)
+{
+	if (g_hCloudTimers == null)
+	{
+		return;
+	}
+
+	int index = g_hCloudTimers.FindValue(timer);
+	if (index != -1)
+	{
+		g_hCloudTimers.Erase(index);
+	}
 }
 
 public Action Point_Hurt(Handle timer, DataPack dp)
 {
+	/* 插件被关闭/换图后, 残留的重复计时器必须自行结束 */
+	if (!g_bCvarAllow || !g_bMapStarted)
+	{
+		RemoveCloudTimer(timer);
+		return Plugin_Stop;
+	}
+
 	dp.Reset();
 	int client = GetClientOfUserId(dp.ReadCell());
 	float pos[3];
@@ -328,6 +408,7 @@ public Action Point_Hurt(Handle timer, DataPack dp)
 		#if DEBUG
 		PrintToChatAll("Target Time reached Action PointHurter killing itself");
 		#endif
+		RemoveCloudTimer(timer);
 		return Plugin_Stop;
 	}
 	
@@ -335,7 +416,10 @@ public Action Point_Hurt(Handle timer, DataPack dp)
 	PrintToChatAll("Action PointHurter running");
 	#endif
 	
-	if (!client || !IsClientInGame(client)) client = g_bCloudDamageIngame ? -1 : 0;
+	if (client <= 0 || client > MaxClients || !IsClientConnected(client) || !IsClientInGame(client))
+	{
+		client = g_bCloudDamageIngame ? -1 : 0;
+	}
 	
 	float targetVector[3];
 	float distance;
@@ -370,7 +454,11 @@ public Action Point_Hurt(Handle timer, DataPack dp)
 		if ( g_bCloudMeleeSlowEnabled )
 		{
 			SetInClound(target, true);
-			CreateTimer(2.0, ClearMeleeBlock, target);
+
+			if (target > 0 && target <= MaxClients && IsClientConnected(target))
+			{
+				CreateTimer(2.0, ClearMeleeBlock, GetClientUserId(target), TIMER_FLAG_NO_MAPCHANGE);
+			}
 		}
 		if( client != -1 )
 		{
@@ -388,11 +476,19 @@ Action HookSound_Callback(int clients[MAXPLAYERS], int &numClients, char sample[
 	
 	if (StrContains(sample, "Swish", false) == -1) return Plugin_Continue;
 	
-	if (!entity || entity > MAXPLAYERS) return Plugin_Continue;
+	if (entity <= 0 || entity > MaxClients) return Plugin_Continue;
 	
 	if (g_bMeleeDelay[entity]) return Plugin_Continue;
 	g_bMeleeDelay[entity] = true;
-	CreateTimer(1.0, Resetg_bMeleeDelay, entity);
+
+	if (entity > 0 && entity <= MaxClients && IsClientConnected(entity))
+	{
+		CreateTimer(1.0, Resetg_bMeleeDelay, GetClientUserId(entity), TIMER_FLAG_NO_MAPCHANGE);
+	}
+	else
+	{
+		g_bMeleeDelay[entity] = false;
+	}
 	
 	#if DEBUG
 	PrintToChatAll("Melee detected via soundhook.");
@@ -405,14 +501,36 @@ Action HookSound_Callback(int clients[MAXPLAYERS], int &numClients, char sample[
 	return Plugin_Continue;
 }
 
-public Action Resetg_bMeleeDelay(Handle timer, int client)
+public Action Resetg_bMeleeDelay(Handle timer, int userId)
 {
+	if (!g_bCvarAllow || !g_bMapStarted)
+	{
+		return Plugin_Continue;
+	}
+
+	int client = GetClientOfUserId(userId);
+	if (client <= 0 || client > MaxClients || !IsClientConnected(client) || !IsClientInGame(client))
+	{
+		return Plugin_Continue;
+	}
+
 	g_bMeleeDelay[client] = false;
 	return Plugin_Continue;
 }
 
-public Action ClearMeleeBlock(Handle timer, int target)
+public Action ClearMeleeBlock(Handle timer, int userId)
 {
+	if (!g_bCvarAllow || !g_bMapStarted)
+	{
+		return Plugin_Continue;
+	}
+
+	int target = GetClientOfUserId(userId);
+	if (target <= 0 || target > MaxClients || !IsClientConnected(target) || !IsClientInGame(target))
+	{
+		return Plugin_Continue;
+	}
+
 	SetInClound(target, false);
 	return Plugin_Continue;
 }

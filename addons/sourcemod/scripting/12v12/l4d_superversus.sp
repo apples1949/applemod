@@ -18,6 +18,11 @@ native bool IsInReady();
    该插件不在时 native 保持未绑定，调用前一律用 SiHud_NativeAvailable 探一次
    （与上面 IsInReady 同一套处理，见 AskPluginLoad2 的 MarkNativeAsOptional）。 */
 native void SpecHud_TankHudDisable(int client);
+/* 同一个接口的反向操作：把某名玩家的坦克HUD重新打开（他这一回合可能先以"非坦克"身份被关过）。
+   返回"他此刻坦克面板是不是开着的"：玩家自己 !tankhud 关掉过 / spechud 不在场时为 false，
+   调用方据此决定是"让位给克面板"还是"直接显示 sihud"。
+   同样是可选依赖，未加载时本插件什么也不做。 */
+native bool SpecHud_TankHudEnable(int client);
 
 /* 可选依赖 builtinvotes 扩展（votes_applemod 就是用它发起投票的）。
    原生投票界面和 SourceMod 的 Panel 抢同一块屏幕：投票期间 sihud 让位，
@@ -27,6 +32,10 @@ native void SpecHud_TankHudDisable(int client);
    该扩展不在时 native 保持未绑定，调用前一律用 SiHud_NativeAvailable 探一次。 */
 native bool IsBuiltinVoteInProgress();
 native bool IsClientInBuiltinVotePool(int client);
+
+/* 可选依赖 l4d2_si_respawn：当前特感复活秒数（模式 1/2 都按当时场上状态实时计算）。
+   该插件不在时 native 保持未绑定，调用前一律用 SiHud_NativeAvailable / GetFeatureStatus 探一次。 */
+native int L4D2_SIRespawn_GetCurrentDelay();
 
 #pragma semicolon 1; // Force strict semicolon mode.
 #pragma newdecls required; 
@@ -73,14 +82,15 @@ native bool IsClientInBuiltinVotePool(int client);
 #define SIHUD_TEXT_BUDGET        510    // 面板总预算 511 字节，单行留 1 字节给换行
 #define SIHUD_NAME_CHARS         2      // 玩家名保留的字符数（需求：只显示前两个字符）
 #define SIHUD_SAFE_HEALTH        40     // "总血量>40"的门槛（倒地人数那一列用）
-// 坦克玩家"让位给克面板"的时长：= 克面板显示总时间 + 1 秒。
+// 坦克玩家"让位给克面板"的时长：= 克面板显示总时间 + 2 秒余量。
 //   克面板（坦克面板 / tankhud）由 spechud_appledmod 画，机制是"每秒重发 + 每次显示 3 秒"
 //   （spechud_appledmod.sp:37 SPECHUD_DRAW_INTERVAL 1.0；spechud_appledmod.sp:764 tankHud.Send(..., 3)），
-//   所以从坦克刷出到这块面板真正从屏幕上消失，总时间 = 最多 1 秒等待重发 + 3 秒显示 = 4~5 秒，
-//   按需求口径取 5 秒；再 + 1 秒余量 = 6 秒，到点才关 tankhud、把本面板交给他。
-//   这 6 秒里面板让位（g_fSiHudTankLockUntil），不受让位限制的只有那 2 秒强制显示。
-#define SIHUD_TANKHUD_SECONDS    5      // 克面板在坦克玩家屏幕上的显示总时间（秒，用户口径）
-#define SIHUD_DEFAULT_TANK_DELAY (SIHUD_TANKHUD_SECONDS + 1)    // sm_sihud_tank_delay 默认值 = 5 + 1 = 6
+//   从坦克刷出到这块面板真正从屏幕上消失最多 1 秒等待重发 + 3 秒显示；按需求口径克面板显示 7 秒，
+//   再 + 2 秒余量 = 9 秒，到点才关 tankhud、把本面板交给他。
+//   这 9 秒里面板让位（g_fSiHudTankLockUntil）：克面板优先，连 2 秒强制显示也不画在他身上
+//   （否则每 0.25 秒重画一次会把克面板顶掉，玩家反馈的"克菜单显示不出来"就是这个原因）。
+#define SIHUD_TANKHUD_SECONDS    7      // 克面板在坦克玩家屏幕上的显示总时间（秒，用户口径）
+#define SIHUD_DEFAULT_TANK_DELAY 9      // sm_sihud_tank_delay 默认值 = 克面板 7 秒 + 2 秒余量 = 9
 #define SIHUD_MAX_TANK_LINES     3      // 坦克行最多画几只（2.6.0：多坦克同时存活时逐只一行）
 // 2.6.1（需求）：坦克行改成 `坦克1:4000 (1控/35%)` ——
 //   ① **不显示玩家名称**（原 2.6.0 是"前两个字符 + *"，玩家要求去掉）；
@@ -147,6 +157,15 @@ ConVar InfectedLimit;
 
 ConVar L4DInfectedLimit;
 ConVar L4DSurvivorLimit;
+
+// Snapshot of the engine ConVar upper bounds before this plugin raises them.
+// These ConVars are shared, so OnPluginEnd restores only the bounds we changed.
+bool g_bSurvivorUpperHad;
+bool g_bSurvivorUpperChanged;
+float g_fSurvivorUpper;
+bool g_bInfectedUpperHad;
+bool g_bInfectedUpperChanged;
+float g_fInfectedUpper;
 ConVar GhostDelayMax;
 ConVar L4DHooks;
 ConVar L4DTown;
@@ -276,15 +295,11 @@ bool LateLoad;
 // 2.5.20：禁止自动入队名单（l4d_superversus_nojoin_steamids）
 //   暖服客户端这类"只站旁观、不该被拉进队伍"的账号写在这里：本插件的
 //   连接后自动入队 / 平衡补位 / 入队重试（Join_Wait 每秒重试）都不会再碰它们。
-//   支持 SteamID64 / STEAM_X:Y:Z / [U:1:accountid] 三种写法，逗号分隔。
+//   只认 SteamID64（"76561197960265728"），逗号分隔。Steam2/Steam3、IP、显示名都不再参与匹配。
 // ---------------------------------------------------------------------------
 ConVar NoJoinSteamIds;						// l4d_superversus_nojoin_steamids：名单原文
 ConVar NoJoinBlockJoinTeam;					// l4d_superversus_nojoin_block_jointeam：是否连客户端 jointeam 也拦
-ConVar NoJoinIps;							// l4d_superversus_nojoin_ips：IP 兜底（前缀匹配）
-ConVar NoJoinNames;							// l4d_superversus_nojoin_names：显示名兜底
 char g_sNoJoinIds[512];						// 名单原文缓存
-char g_sNoJoinIps[256];						// IP 名单缓存
-char g_sNoJoinNames[256];					// 名字名单缓存
 bool g_bNoJoinClient[MAXPLAYERS+1];			// 该 client 是否命中名单
 bool g_bChurnNoJoin[MAXPLAYERS+1];			// 由"反复被搬去旁观"自动判定（身份验证失败时的兜底）
 int g_iSpecBounce[MAXPLAYERS+1];			// 10 秒窗口内被搬去旁观的次数
@@ -373,9 +388,9 @@ public void OnPluginStart()
 	InfectedLimit = CreateConVar("l4d_infected_limit", "12", "特感最大人数（不影响 AI 特感）", CVAR_FLAGS, true, 4.00, true, 24.00);
 	cvar_minsurvivor = CreateConVar("l4d_static_minimum_survivor", "12", "生还者队最低人数（不足时自动补 AI bot）", CVAR_FLAGS, true, 4.00, true, 24.00);
 
-	// Remove limits for survivor/infected
-	SetConVarBounds(L4DSurvivorLimit, ConVarBound_Upper, true, 24.0);
-	SetConVarBounds(L4DInfectedLimit, ConVarBound_Upper, true, 24.0);
+	// Remove limits for survivor/infected. The bounds are restored on unload.
+	SnapshotAndRaiseUpperBound(L4DSurvivorLimit, g_bSurvivorUpperHad, g_fSurvivorUpper, g_bSurvivorUpperChanged);
+	SnapshotAndRaiseUpperBound(L4DInfectedLimit, g_bInfectedUpperHad, g_fInfectedUpper, g_bInfectedUpperChanged);
 	HookConVarChange(InfectedLimit, OnInfectedChanged);	HookConVarChange(L4DInfectedLimit, OnInfectedChanged);
 	HookConVarChange(SurvivorLimit, OnSurvivorChanged);	HookConVarChange(L4DSurvivorLimit, OnSurvivorChanged);
 
@@ -431,23 +446,14 @@ public void OnPluginStart()
 	//   0 = 关闭本功能；1 = 释放托管（默认，身体交回 AI，人转成真旁观）；2 = 连身体一起移出并回收。
 	IdleToSpec = CreateConVar("l4d_superversus_idle_to_spec", "1", "闲置(挂机托管)玩家处理: 0=关闭; 1=释放托管链接并转旁观(默认); 2=连托管的身体一起移出生还者队并回收.", FCVAR_NOTIFY, true, 0.0, true, 2.0);
 	IdleToSpecDelay = CreateConVar("l4d_superversus_idle_to_spec_delay", "1.0", "玩家进入闲置(托管身体)后等多少秒才处理（默认 1.0，避开接管瞬间的正常短暂托管）.", FCVAR_NOTIFY, true, 0.0, true, 60.0);
-	// 2.5.20：禁止自动入队名单（暖服客户端等）。默认值就是暖服机器人账号，可由 cfg 覆盖成空来关闭。
-	NoJoinSteamIds = CreateConVar("l4d_superversus_nojoin_steamids", "76561198760610101",
-		"名单内的玩家不会被本插件自动加入任何队伍（连接后自动入队 / 平衡补位 / Join_Wait 每秒重试 全部跳过）。SteamID64 / STEAM_X:Y:Z / [U:1:x]，逗号分隔；留空=关闭。",
+	// 2.5.20：禁止自动入队名单（暖服客户端等）。默认留空=关闭，由服务器 cfg 按需配置。
+	NoJoinSteamIds = CreateConVar("l4d_superversus_nojoin_steamids", "",
+		"名单内的玩家不会被本插件自动加入任何队伍（连接后自动入队 / 平衡补位 / Join_Wait 每秒重试 全部跳过）。只认 SteamID64，逗号分隔；留空=关闭。",
 		FCVAR_NOTIFY);
 	NoJoinBlockJoinTeam = CreateConVar("l4d_superversus_nojoin_block_jointeam", "0",
 		"1=名单内玩家自己发的 jointeam(2/3) 也一并拦掉（只能留旁观）；0=只拦本插件的自动入队（默认）。",
 		FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	// 身份兜底：SteamID 未验证/NoSteam 客户端时按 IP 与显示名识别（AFK 插件同款思路）
-	NoJoinIps = CreateConVar("l4d_superversus_nojoin_ips", "",
-		"按 IP 识别禁止自动入队的玩家（逗号分隔，支持前缀如 202.189.15.）。给 SteamID 取不到的暖服客户端兜底；留空=不用。",
-		FCVAR_NOTIFY);
-	NoJoinNames = CreateConVar("l4d_superversus_nojoin_names", "",
-		"按显示名识别禁止自动入队的玩家（逗号分隔，精确匹配）。最后一层兜底：名字玩家可改，安全性低于 SteamID/IP；留空=不用。",
-		FCVAR_NOTIFY);
 	NoJoinSteamIds.AddChangeHook(OnNoJoinListChanged);
-	NoJoinIps.AddChangeHook(OnNoJoinListChanged);
-	NoJoinNames.AddChangeHook(OnNoJoinListChanged);
 	AddCommandListener(Cmd_NoJoinTeam, "jointeam");
 	ReloadNoJoinList();
 	// 2.5.17：引擎会把新玩家先放进生还者队（活着、拿着手枪），随后平衡器才把他换到感染者；
@@ -465,7 +471,7 @@ public void OnPluginStart()
 	SiHudForceShow = CreateConVar("sm_sihud_force_show", "1", "生还者每回合首次离开安全区域时，是否给所有能看面板的玩家连续强制显示特感辅助面板 2 秒. 1=强制显示(默认); 0=不强制，只刷新已经开着面板的人.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	SiHudForceKeep = CreateConVar("sm_sihud_force_keep", "1", "强制显示（离开安全区 / 坦克刷出与接管）2 秒结束后，面板是否保持开启. 1=保持开启(默认，玩家自己 !sihud 才关); 0=旧行为（2 秒后自动收起，玩家得自己再输入一次 !sihud）.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	SiHudAutoOpen = CreateConVar("sm_sihud_auto_open", "1", "玩家进入感染者队伍（含中途进服时已经在感染者队）时，是否自动替他打开特感辅助面板. 1=自动打开(默认); 0=不自动打开，必须自己输入 !sihud.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	SiHudTankDelay = CreateConVar("sm_sihud_tank_delay", "6", "坦克玩家刷出/接管后，多少秒后才关掉他的坦克面板(克面板/tankhud)并把特感辅助面板交给他. 默认 6 = 克面板显示总时间 5 秒 + 1 秒（先让他看完自己的克面板）; 0=立刻交接（立刻关克面板、立刻显示本面板）. 大于 0 时这 N 秒里本面板让位; spechud 不在场/他的克面板已被关掉时永远立刻交接.", FCVAR_NOTIFY, true, 0.0, true, 60.0);
+	SiHudTankDelay = CreateConVar("sm_sihud_tank_delay", "9", "坦克玩家刷出/接管后，多少秒后才关掉他的坦克面板(克面板/tankhud)并把特感辅助面板交给他. 默认 9 = 克面板显示总时间 7 秒 + 2 秒余量（先让他看完自己的克面板）; 0=立刻交接（立刻关克面板、立刻显示本面板）. 大于 0 时这 N 秒里本面板让位; spechud 不在场/他的克面板已被关掉时永远立刻交接.", FCVAR_NOTIFY, true, 0.0, true, 60.0);
 	SiHudDebug = CreateConVar("sm_sihud_debug", "0", "1=在服务端日志里打印特感辅助面板的诊断信息（自动开启、强制显示与保持、坦克事件与面板交接、按键不算关面板等）.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	RegConsoleCmd("sm_sihud", Cmd_SiHud, "开关特感辅助面板（聊天 !sihud；也可 sm_sihud on|off）");
 	// 2.6.0：单独的开关入口（用户口径里的 infhud = 特感辅助面板），语义与 sm_sihud 完全一致
@@ -527,6 +533,47 @@ public void OnPluginStart()
 	// SDKCall 必须在本函数末尾的容量连锁反应之前准备好。
 	InitSurvivorBotSDKCalls();
 	Initialize12v12Capacity();
+}
+
+public void OnPluginEnd()
+{
+	RestoreUpperBound(L4DSurvivorLimit, g_bSurvivorUpperHad, g_fSurvivorUpper, g_bSurvivorUpperChanged);
+	RestoreUpperBound(L4DInfectedLimit, g_bInfectedUpperHad, g_fInfectedUpper, g_bInfectedUpperChanged);
+}
+
+void SnapshotAndRaiseUpperBound(ConVar convar, bool &bHadUpper, float &fOldUpper, bool &bChanged)
+{
+	bHadUpper = false;
+	fOldUpper = 0.0;
+	bChanged = false;
+
+	if (convar == null)
+		return;
+
+	float fCurrent = 0.0;
+	bHadUpper = convar.GetBounds(ConVarBound_Upper, fCurrent);
+	fOldUpper = fCurrent;
+
+	// Already wide enough: do not claim a change (and do not restore it later).
+	if (bHadUpper && fCurrent >= 24.0)
+		return;
+
+	convar.SetBounds(ConVarBound_Upper, true, 24.0);
+	bChanged = true;
+}
+
+void RestoreUpperBound(ConVar convar, bool bHadUpper, float fOldUpper, bool bChanged)
+{
+	if (convar == null || !bChanged)
+		return;
+
+	// A shared ConVar may have been re-bounded by another plugin after us.
+	// Restore only while our 24.0 bound is still the active one.
+	float fCurrent = 0.0;
+	if (!convar.GetBounds(ConVarBound_Upper, fCurrent) || fCurrent != 24.0)
+		return;
+
+	convar.SetBounds(ConVarBound_Upper, bHadUpper, fOldUpper);
 }
 
 public void OnInfectedChanged (Handle c, const char[] o, const char[] n)  {L4DInfectedLimit.IntValue = InfectedLimit.IntValue;}
@@ -624,9 +671,12 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	// spechud_appledmod 的坦克HUD 关闭接口：该插件未加载时该 native 保持未绑定
 	// （tankhud 关不掉而已，面板其它功能不受影响，调用处用 GetFeatureStatus 探过再调）
 	MarkNativeAsOptional("SpecHud_TankHudDisable");
+	MarkNativeAsOptional("SpecHud_TankHudEnable");
 	// builtinvotes 扩展：投票界面在场时面板让位（扩展未装时这条分支自动跳过）
 	MarkNativeAsOptional("IsBuiltinVoteInProgress");
 	MarkNativeAsOptional("IsClientInBuiltinVotePool");
+	// l4d2_si_respawn 的当前复活秒数：插件未加载时 native 保持未绑定，sihud 那一行自动不画
+	MarkNativeAsOptional("L4D2_SIRespawn_GetCurrentDelay");
 	return APLRes_Success;
 }
 
@@ -2448,8 +2498,8 @@ bool AnySurvivorLeftSafeArea()
 //            每次刷坦克都弹一次、还顺手关掉他的坦克HUD，两条都不符合他的选择。
 //          · 关掉**sihud 开着的玩家**的坦克HUD（tankhud 由 spechud_appledmod 画，走 SpecHud_TankHudDisable）；
 //          · 除坦克玩家外的其它玩家：同一时刻起连续 2 秒强制显示本面板；
-//          · 坦克玩家：sm_sihud_tank_delay=6（2.6.0 默认 = 克面板显示总时间 5 秒 + 1 秒）→
-//            先让他看完自己的克面板（坦克面板），6 秒到点再关掉它并把面板交给他（面板里的坦克行
+//          · 坦克玩家：sm_sihud_tank_delay=9（默认 = 克面板显示总时间 7 秒 + 2 秒余量）→
+//            先让他看完自己的克面板（坦克面板），9 秒到点再关掉它并把面板交给他（面板里的坦克行
 //            已经显示 名称/血量/一控二控，之后就不需要 tankhud 了）；
 //            tank_delay=0 → 立刻关 tankhud、立刻把面板交给他；
 //            **没有 tankhud（原生不在场/已被关掉）时永远立刻交棒** —— 否则这 N 秒里他既没有
@@ -2538,7 +2588,7 @@ public Action Cmd_SiHud(int client, int args)
 	{
 		// D：坦克玩家在 tank_delay 窗口里（sm_sihud_tank_delay>0 且他的 tankhud 还在场）
 		//    面板让位，到点由 Timer_SiHudTankRestore 自动交棒；tank_delay=0 时不会有这个窗口。
-		//    默认 6 秒 = 克面板显示总时间 5 秒 + 1 秒（见 SIHUD_DEFAULT_TANK_DELAY）。
+		//    默认 9 秒 = 克面板显示总时间 7 秒 + 2 秒余量（见 SIHUD_DEFAULT_TANK_DELAY）。
 		if (SiHud_IsTankLocked(client))
 		{
 			PrintToChat(client, "[SV] 你刚接管坦克，%d 秒后面板会随着坦克HUD关闭自动显示。",
@@ -2831,7 +2881,7 @@ public void Event_WitchKilled(Event event, const char[] name, bool dontBroadcast
 // ------------------------------------------------------------------------
 // 1 秒轮询坦克 / 女巫状态（Timer_SiHudRefresh 里调）
 //   · 坦克：事件没覆盖到的"刷出"（插件晚加载、事件丢失）与**接管**（同一只坦克换了控制者）
-//     都在这里兜住。接管 = 二控，需求要求按新的坦克玩家重新计时（tank_delay，默认 6 秒）；
+//     都在这里兜住。接管 = 二控，需求要求按新的坦克玩家重新计时（tank_delay，默认 9 秒）；
 //   · 女巫：主线靠 witch_spawn 事件，这里只兜"实体已经在场却没收到事件"的情况。
 // ------------------------------------------------------------------------
 void SiHud_PollBossState()
@@ -3148,8 +3198,8 @@ void SiHud_ResetTankSegment(int tank)
 //      玩家既然把面板关了，就不该再被弹面板；此时顺手关掉他的坦克HUD 等于两头都拿走。
 //      只有 sihud 开着的玩家才继续走下面 1)~4) 的「关 tankhud + 强开 2 秒」；
 //   1) 除坦克玩家外的所有玩家：立刻关掉 tankhud（需求第 2 条）；
-//   3) 坦克玩家：克面板先留着（sm_sihud_tank_delay，默认 6 秒 = 克面板 5 秒 + 1 秒，让他看自己的坦克血量），
-//      到点由 Timer_SiHudTankRestore 关掉；这 6 秒里面板让位（g_fSiHudTankLockUntil），
+//   3) 坦克玩家：克面板先留着（sm_sihud_tank_delay，默认 9 秒 = 克面板 7 秒 + 2 秒余量，让他看自己的坦克血量），
+//      到点由 Timer_SiHudTankRestore 关掉；这 9 秒里面板让位（g_fSiHudTankLockUntil），
 //      但那 2 秒强制显示对他同样生效（需求第 4 条）。
 //   bTakeover=true 表示同一只坦克被另一名玩家接管（二控）：按新的坦克玩家重新计时。
 // ------------------------------------------------------------------------
@@ -3184,16 +3234,32 @@ void SiHud_OnTankEvent(int tank, bool bTakeover)
 	//    · 没有 tankhud（spechud_appledmod 不在场 / 已经被强制关掉 / tank_delay=0）：
 	//      **立刻**交棒 —— 旧版无条件先让他看 7 秒 tankhud，可 tankhud 万一已经被关掉，
 	//      那 7 秒里他既没有 tankhud 也没有面板 = 用户反馈的"坦克玩家什么 HUD 都看不到"；
-	//    · 有 tankhud 且 tank_delay>0：先让他看完自己的克面板（默认 6 秒 = 克面板 5 秒 + 1 秒，
+	//    · 有 tankhud 且 tank_delay>0：先让他看完自己的克面板（默认 9 秒 = 克面板 7 秒 + 2 秒余量，
 	//      面板让位），到点关 tankhud 并把面板交棒。
 	//    · 2.6.2：他的 sihud 本来就关着 → 整段跳过（tankhud 留着，面板不弹也不接管）。
+	bool bTankKeepsTankHud = false;
 	if (bHuman && !bTankPanelClosed)
 	{
 		g_bSiHudSent[tank] = false;
-		int iHandoverDelay = (SiHud_SpecHudReady() && delay > 0) ? delay : 0;
+
+		/* 他到底有没有克面板可看：
+		   · spechud 不在场 / 玩家自己 !tankhud 关过 → 没有，直接交棒给 sihud（不能让他干等 N 秒）；
+		   · 只是被 sihud 在上一次坦克事件里关掉 → 这里还原成开，让他看克面板。 */
+		bool bHasTankHud = SiHud_SpecHudReady() && SiHud_EnableTankHud(tank);
+		int iHandoverDelay = (bHasTankHud && delay > 0) ? delay : 0;
 		if (iHandoverDelay > 0)
 		{
+			bTankKeepsTankHud = true;
 			g_fSiHudTankLockUntil[tank] = GetGameTime() + float(iHandoverDelay);
+
+			/* 克面板优先（玩家反馈的"sihud 不关闭、克菜单显示不出来 / 直接不显示"的修法）：
+			   ① 他屏幕上可能还挂着上一拍发出去的 sihud 面板（Panel 只能靠再发一块顶掉）；
+			   ② 他可能还在"离开安全区 / 坦克刷出"的 2 秒强制显示窗口里，那个窗口每 0.25 秒
+			      重画一次，会把 spechud 每秒发一次的克面板直接压掉；
+			   ③ 他本回合可能以"非坦克"身份被关过坦克面板，不打开的话 spechud 不会再画。
+			   三件事都在这里一次做掉，保证这 N 秒里他屏幕上就是克面板。 */
+			SiHud_CancelForce(tank);
+			SiHud_ClosePanel(tank, SIHUD_TXT_BLANK);
 			/* 不保存 timer 句柄：二控 / 同一玩家连着刷两次坦克时多出来的那个 timer
 			   只会再关一次 tankhud、再刷一次面板，不会造成错乱；换图时由引擎统一回收。 */
 			CreateTimer(float(iHandoverDelay), Timer_SiHudTankRestore, GetClientUserId(tank), TIMER_FLAG_NO_MAPCHANGE);
@@ -3214,8 +3280,9 @@ void SiHud_OnTankEvent(int tank, bool bTakeover)
 		if (SiHud_PanelIsClosed(client)) continue;		// 2.6.2：sihud 关着 → 不弹面板
 		SiHud_ForceShowStart(client, SIHUD_FORCE_SECONDS);
 	}
-	// 4) 坦克玩家本人：同样强制显示 2 秒（让位窗口里也生效）；sihud 关着则不弹
-	if (bHuman && !bTankPanelClosed) SiHud_ForceShowStart(tank, SIHUD_FORCE_SECONDS);
+	// 4) 坦克玩家本人：只有"没有克面板可看"（sihud 本来关着 / 没有 tankhud / tank_delay=0）时才
+	//    强制显示 2 秒给他一块 HUD；他自己有克面板时**不再**强制 sihud，否则会盖掉克面板。
+	if (bHuman && !bTankPanelClosed && !bTankKeepsTankHud) SiHud_ForceShowStart(tank, SIHUD_FORCE_SECONDS);
 
 	// 立刻画一拍（强制窗口的 timer 下一拍会接着画）
 	SiHud_DrawFrame(true);
@@ -3232,6 +3299,16 @@ void SiHud_DisableTankHud(int client)
 	if (client <= 0 || client > MaxClients) return;
 	if (!SiHud_SpecHudReady()) return;
 	SpecHud_TankHudDisable(client);
+}
+
+// 重新打开某名玩家的 tankhud（同理，插件不在时什么也不做）。
+// 必须在"他成为坦克"那一刻调用：他在本回合更早的坦克事件里作为非坦克玩家被关过坦克面板，
+// 不重新打开的话 spechud 这一整回合都不会再给他画坦克面板。
+bool SiHud_EnableTankHud(int client)
+{
+	if (client <= 0 || client > MaxClients) return false;
+	if (GetFeatureStatus(FeatureType_Native, "SpecHud_TankHudEnable") != FeatureStatus_Available) return false;
+	return SpecHud_TankHudEnable(client);
 }
 
 // spechud_appledmod 的关闭接口在不在：缓存的是 OnConfigsExecuted 那一刻的探测结果，
@@ -3480,8 +3557,9 @@ void SiHud_DrawFrame(bool bForce)
 		// builtinvotes 投票界面正在这名玩家屏幕上（votes_applemod 的 !votes 投票）：
 		// 面板让位。引擎投票面板不是 SourceMod 菜单，GetClientMenu 探不到，只能问扩展。
 		if (bBuiltinVote && SiHud_ClientInBuiltinVote(client)) continue;
-		// D：坦克玩家的让位窗口内不显示（那 2 秒强制显示不受这里限制）
-		if (!bForced && SiHud_IsTankLocked(client)) continue;
+		// D：坦克玩家的让位窗口内一律不显示（克面板优先；强制窗口也不许画在他身上，
+		//    否则 0.25 秒一次的重画会把 spechud 每秒一次的克面板顶掉）
+		if (SiHud_IsTankLocked(client)) continue;
 		clients[count++] = client;
 	}
 	if (!count) return;
@@ -3759,7 +3837,25 @@ void SiHud_DrawInfectedSection(Panel panel)
 	SiHud_DrawText(panel, line);
 
 	SiHud_DrawClassLines(panel);
+	SiHud_DrawRespawnLine(panel);
 	SiHud_DrawBossLines(panel);
+}
+
+// 当前特感复活时间：画在六个特感职业行与"女巫/坦克"行之间。
+// 数据取 l4d2_si_respawn 的实时值（它按当前人数/倒地/死亡，或按生还者血量百分比算），
+// 该插件没加载时整行不画，不拿引擎 z_ghost_delay 冒充。
+void SiHud_DrawRespawnLine(Panel panel)
+{
+	if (GetFeatureStatus(FeatureType_Native, "L4D2_SIRespawn_GetCurrentDelay") != FeatureStatus_Available)
+		return;
+
+	int iDelay = L4D2_SIRespawn_GetCurrentDelay();
+	if (iDelay < 0)
+		return;
+
+	char line[64];
+	FormatEx(line, sizeof(line), "复活时间：%d", iDelay);
+	SiHud_DrawText(panel, line);
 }
 
 // ------------------------------------------------------------------------
@@ -5121,21 +5217,17 @@ public Action Timer_LoadoutCheck(Handle timer, any userid)
 	return Plugin_Stop;
 }
 
-// 临时去掉 give 的 cheat 标记并临时给 root 权限再执行（与 givewpn.sp 同款写法）
+// 只临时去掉 give 的 cheat 标记再执行；绝不修改玩家的 admin flags。
 void CheatGiveWeapon(int client, const char[] weapon)
 {
 	int flags = GetCommandFlags("give");
 	if (flags == -1) return;
 
-	int admin = GetUserFlagBits(client);
-
-	SetUserFlagBits(client, ADMFLAG_ROOT);
 	SetCommandFlags("give", flags & ~FCVAR_CHEAT);
 
 	FakeClientCommand(client, "give %s", weapon);
 
 	SetCommandFlags("give", flags);
-	SetUserFlagBits(client, admin);
 }
 
 void Respawn(int client)
@@ -5378,18 +5470,15 @@ void ReloadNoJoinList()
 		return;
 
 	NoJoinSteamIds.GetString(g_sNoJoinIds, sizeof(g_sNoJoinIds));
-	NoJoinIps.GetString(g_sNoJoinIps, sizeof(g_sNoJoinIps));
-	NoJoinNames.GetString(g_sNoJoinNames, sizeof(g_sNoJoinNames));
 
 	for (int i = 1; i <= MaxClients; i++)
 		RefreshNoJoinFlag(i);
 }
 
 /**
- * 在逗号分隔的名单里查找 value。
- * prefixOk = true 时同时接受"value 以该条目开头"（IP 段写法，如 202.189.15.）。
+ * 在逗号分隔的名单里查找 value（完全相等，忽略大小写）。
  */
-bool MatchAnyEntry(const char[] list, const char[] value, bool prefixOk)
+bool MatchAnyEntry(const char[] list, const char[] value)
 {
 	if (list[0] == '\0' || value[0] == '\0')
 		return false;
@@ -5404,9 +5493,6 @@ bool MatchAnyEntry(const char[] list, const char[] value, bool prefixOk)
 
 		if (StrEqual(entries[i], value, false))
 			return true;
-
-		if (prefixOk && StrContains(value, entries[i], false) == 0)
-			return true;
 	}
 
 	return false;
@@ -5414,7 +5500,7 @@ bool MatchAnyEntry(const char[] list, const char[] value, bool prefixOk)
 
 /**
  * 重新判定某玩家是否命中名单。
- * 同时比对 SteamID64 / STEAM_X:Y:Z / [U:1:accountid] 三种写法，方便直接照抄日志里的 auth 串。
+ * 只比对 SteamID64：Steam2/Steam3 可被重新生成、IP 会变、显示名由玩家自行修改，都不能作为豁免依据。
  */
 void RefreshNoJoinFlag(int client)
 {
@@ -5427,62 +5513,21 @@ void RefreshNoJoinFlag(int client)
 	if (!IsClientConnected(client) || IsFakeClient(client))
 		return;
 
-	// 第 1 层：SteamID64 / STEAM_X:Y:Z / [U:1:x] 三种写法
-	if (g_sNoJoinIds[0] != '\0')
+	if (g_sNoJoinIds[0] == '\0')
+		return;
+
+	char auth64[32];
+	if (GetClientAuthId(client, AuthId_SteamID64, auth64, sizeof(auth64), false)
+		&& MatchAnyEntry(g_sNoJoinIds, auth64))
 	{
-		char auth64[32], auth2[32], authU[32];
-
-		if (GetClientAuthId(client, AuthId_SteamID64, auth64, sizeof(auth64), false)
-			&& MatchAnyEntry(g_sNoJoinIds, auth64, false))
-		{
-			g_bNoJoinClient[client] = true;
-			return;
-		}
-
-		if (GetClientAuthId(client, AuthId_Steam2, auth2, sizeof(auth2), false)
-			&& MatchAnyEntry(g_sNoJoinIds, auth2, false))
-		{
-			g_bNoJoinClient[client] = true;
-			return;
-		}
-
-		if (GetClientAuthId(client, AuthId_Steam3, authU, sizeof(authU), false)
-			&& MatchAnyEntry(g_sNoJoinIds, authU, false))
-		{
-			g_bNoJoinClient[client] = true;
-			return;
-		}
-	}
-
-	// 第 2 层：IP（SteamID 还没验证完 / NoSteam 客户端时的兜底；支持前缀）
-	if (g_sNoJoinIps[0] != '\0')
-	{
-		char ip[64];
-		GetClientIP(client, ip, sizeof(ip), true);
-		if (MatchAnyEntry(g_sNoJoinIps, ip, true))
-		{
-			g_bNoJoinClient[client] = true;
-			return;
-		}
-	}
-
-	// 第 3 层：显示名（最后一层兜底；玩家可改名，安全性最低）
-	if (g_sNoJoinNames[0] != '\0')
-	{
-		char name[MAX_NAME_LENGTH];
-		GetClientName(client, name, sizeof(name));
-		if (MatchAnyEntry(g_sNoJoinNames, name, false))
-		{
-			g_bNoJoinClient[client] = true;
-			return;
-		}
+		g_bNoJoinClient[client] = true;
 	}
 }
 
 /**
  * 认证到达后重算一次名单。
  * 引擎的 auth 可能晚到（或验证失败后又回填），只靠 OnClientPostAdminCheck 那一次会漏，
- * 这里补一次；SteamID 始终取不到时还有 IP / 名字 / 行为三层兜底。
+ * 这里补一次；SteamID 始终取不到时只剩"反复被搬去旁观"的行为兜底。
  */
 public void OnClientAuthorized(int client, const char[] auth)
 {

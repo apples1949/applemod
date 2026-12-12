@@ -113,9 +113,12 @@ native void WitchTargetOverride_IgnoreWitch(int witch, bool ignore);
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
 #define ZC_TANK 8
+#define ZC_BOOMER 2
+#define ZC_SPITTER 4
 
 #define MAXSIZE (MAXPLAYERS + 1)
 #define MAX_WITCH_ENTS 2049   // 实体索引 0..2048
+#define HINT_SLOTS 3          // 教学提示槽位: Attack / Skill / Lose (Duck 提示已由工作区移除)
 
 /* ==================================================================
  * 女巫模型序列（anim_witch.mdl 表索引，0 基）
@@ -149,6 +152,13 @@ Handle g_hScanTimer;
 int   g_iScanClient = -1;
 int   g_iScanTo;
 int   g_iScanStep;
+
+// 教学提示按"接管会话"隔离：generation 让旧回调失效，句柄用于主动清理。
+Handle g_hHintShowTimer[MAXSIZE][HINT_SLOTS];
+Handle g_hHintStopTimer[MAXSIZE];
+int    g_iHintEntRef[MAXSIZE] = { INVALID_ENT_REFERENCE, ... };
+int    g_iHintGen[MAXSIZE];
+bool   g_bHintSessionOn[MAXSIZE];
 
 bool  g_bControl[MAXSIZE];
 bool  g_bMoving[MAXSIZE];
@@ -389,6 +399,11 @@ public void OnPluginStart()
 
 public void OnPluginEnd()
 {
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        CleanupHintSession(client);
+    }
+
     int restored = 0;
     for (int client = 1; client <= MaxClients; client++)
     {
@@ -417,8 +432,20 @@ public void OnPluginEnd()
     CloseDebugLog();
 }
 
+public void OnMapEnd()
+{
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        // 这些 timer 都带 TIMER_FLAG_NO_MAPCHANGE, 换图时已由 SourceMod 销毁.
+        // 这里只清状态/句柄, 不 delete timer, 不删实体, 不下发 ClientCommand.
+        CleanupHintSession(client, false);
+    }
+}
+
 public void OnClientDisconnect(int client)
 {
+    CleanupHintSession(client);
+
     if (!g_bControl[client])
         return;
 
@@ -662,7 +689,11 @@ public Action OnPlayerRunCmd(int client, int &buttons, int &impulse, float veloc
             g_iButtons[client] = raw;
             return Plugin_Continue;
         }
+        // 女巫是被打死的（血量到 0）才处死操控者；实体被别的原因移除则不追罚
+        bool bWitchDied = IsValidEntity(witch) && GetEntProp(witch, Prop_Data, "m_iHealth") <= 0;
         ReleaseControl(client, "女巫消失或死亡");
+        if (bWitchDied)
+            KillWitchControllerInfected(client);
         g_iButtons[client] = raw;
         return Plugin_Continue;
     }
@@ -854,6 +885,7 @@ void ReleaseControl(int client, const char[] reason)
     TestMessage(client, client, "解除控制：%s（接管 %.1f 秒）", reason,
         g_fControlStart[client] > 0.0 ? GetGameTime() - g_fControlStart[client] : 0.0);
 
+    CleanupHintSession(client);
     ClearState(client);
 }
 
@@ -1206,6 +1238,15 @@ public void OnWitchDamagedPost(int witch, int attacker, int inflictor, float dam
     if (owner == -1 || damage <= 0.0)
         return;
 
+    // 这一下把女巫打死了：立刻解除接管，并按需求处死操控者的特感
+    // （不等玩家跑命令里那 0.4 秒的丢失宽限，免得死了的女巫还能再被操作几帧）
+    if (IsValidEntity(witch) && GetEntProp(witch, Prop_Data, "m_iHealth") <= 0)
+    {
+        ReleaseControl(owner, "女巫死亡");
+        KillWitchControllerInfected(owner);
+        return;
+    }
+
     if (attacker < 1 || attacker > MaxClients || !IsClientInGame(attacker) || GetClientTeam(attacker) != TEAM_SURVIVOR)
         return;
 
@@ -1227,6 +1268,39 @@ public void OnWitchDamagedPost(int witch, int attacker, int inflictor, float dam
 
     LogDebug(owner, 1, 0.0, "受生还者#%d伤害 %.0f → 激怒 %.1f 秒（速度 %.0f）",
         attacker, damage, g_fEnrageTime, GetWalkSpeed(owner));
+}
+
+// ------------------------------------------------------------------
+// 受控女巫死亡后处死操控者的特感（需求：
+//   "操控的witch死亡后 处死玩家特感，注意处死 boomer 和 spitter 时
+//    不要炸到生还者 / 口水酸液不要造成伤害"）。
+// boomer 死亡会在尸体处自爆喷吐、spitter 死亡会在尸体处留下酸液，
+// 所以这两类先把（已还原可见的）特感本体抬到生还者绝对够不到的高处再处死：
+// 自爆半径与酸液范围都以尸体为中心，离开地面 4096 单位后不会命中任何生还者。
+// 其它特感直接原地处死。
+// ------------------------------------------------------------------
+void KillWitchControllerInfected(int client)
+{
+    if (client <= 0 || client > MaxClients)
+        return;
+    if (!IsClientInGame(client) || IsFakeClient(client))
+        return;
+    if (GetClientTeam(client) != TEAM_INFECTED)
+        return;
+    if (!IsPlayerAlive(client))
+        return;
+
+    int iClass = GetEntProp(client, Prop_Send, "m_zombieClass");
+    if (iClass == ZC_BOOMER || iClass == ZC_SPITTER)
+    {
+        float pos[3];
+        GetClientAbsOrigin(client, pos);
+        pos[2] += 4096.0;
+        TeleportEntity(client, pos, NULL_VECTOR, NULL_VECTOR);
+    }
+
+    LogDebug(client, 1, 0.0, "受控女巫死亡，处死操控者特感（职业 %d）", iClass);
+    ForcePlayerSuicide(client);
 }
 
 // NextBot 的落地判定用 GetGroundEntity()（m_hGroundEntity），FL_ONGROUND 只作兜底
@@ -2107,46 +2181,145 @@ void ScanExistingWitches()
 
 void ShowControlHints(int client)
 {
+    // GetClientUserId 前先做完整守卫；无效客户端不创建任何会话。
+    if (client <= 0 || client > MaxClients || !IsClientConnected(client) || !IsClientInGame(client))
+        return;
+
+    int userid = GetClientUserId(client);
+    if (userid == 0)
+        return;
+
+    // 新接管会话：先清掉上一会话残留的 hint/timer，再递增 generation，
+    // 使任何已经排队的旧回调都失效。
+    CleanupHintSession(client);
+    int generation = ++g_iHintGen[client];
+    g_bHintSessionOn[client] = true;
+
     ClientCommand(client, "gameinstructor_enable 1");
 
-    char msgs[3][32] = { "WitchAttack", "WitchSkill", "WitchLose" };
-    char binds[3][16] = { "+attack", "+attack2", "+use" };
-    float delays[3] = { 0.1, 4.1, 8.1 };
+    static const char msgs[HINT_SLOTS][32] = { "WitchAttack", "WitchSkill", "WitchLose" };
+    static const char binds[HINT_SLOTS][16] = { "+attack", "+attack2", "+use" };
+    float delays[HINT_SLOTS] = { 0.1, 4.1, 8.1 };
 
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < HINT_SLOTS; i++)
     {
-        DataPack data = new DataPack();
-        data.WriteCell(client);
+        DataPack data;
+        g_hHintShowTimer[client][i] = CreateDataTimer(delays[i], Timer_ShowHint, data, TIMER_FLAG_NO_MAPCHANGE);
+        if (g_hHintShowTimer[client][i] == null)
+        {
+            delete data;
+            continue;
+        }
+        data.WriteCell(client);   // 仅用于清理 timer 句柄（身份仍以 userid 为准）
+        data.WriteCell(userid);
+        data.WriteCell(generation);
+        data.WriteCell(i);
         data.WriteString(msgs[i]);
         data.WriteString(binds[i]);
-        data.WriteCell(i == 2);   // 最后一个提示结束时关掉 gameinstructor
-        CreateTimer(delays[i], Timer_ShowHint, data, TIMER_FLAG_NO_MAPCHANGE);
+        data.WriteCell(i == HINT_SLOTS - 1);   // 最后一个提示结束时关掉 gameinstructor
     }
+}
+
+void KillActiveHint(int client)
+{
+    if (client <= 0 || client > MaxClients)
+        return;
+
+    if (g_hHintStopTimer[client] != null)
+    {
+        delete g_hHintStopTimer[client];
+        g_hHintStopTimer[client] = null;
+    }
+
+    int hint = EntRefToEntIndex(g_iHintEntRef[client]);
+    if (hint != INVALID_ENT_REFERENCE && hint > 0 && IsValidEntity(hint))
+        RemoveEntity(hint);
+
+    g_iHintEntRef[client] = INVALID_ENT_REFERENCE;
+}
+
+// 清理某个客户端当前会话的所有 hint 实体和 timer。可在 ReleaseControl /
+// OnClientDisconnect / OnMapEnd / OnPluginEnd 中安全重复调用。
+// killTimers=false 仅供 OnMapEnd 使用: NO_MAPCHANGE timer 已由 SourceMod 销毁,
+// 此时只能清空句柄/状态, 不能 delete 或删实体.
+void CleanupHintSession(int client, bool killTimers = true)
+{
+    if (client <= 0 || client > MaxClients)
+        return;
+
+    // 先让旧回调失效，再拆句柄，避免回调在清理过程中重新挂上状态。
+    g_iHintGen[client]++;
+
+    for (int i = 0; i < HINT_SLOTS; i++)
+    {
+        if (killTimers && g_hHintShowTimer[client][i] != null)
+            delete g_hHintShowTimer[client][i];
+
+        g_hHintShowTimer[client][i] = null;
+    }
+
+    if (killTimers)
+    {
+        KillActiveHint(client);
+
+        if (g_bHintSessionOn[client] && IsValidClient(client))
+            ClientCommand(client, "gameinstructor_enable 0");
+    }
+    else
+    {
+        // 换图拆毁期间不碰已自动销毁的 handle, 也不操作正在消失的实体.
+        g_hHintStopTimer[client] = null;
+        g_iHintEntRef[client] = INVALID_ENT_REFERENCE;
+    }
+
+    g_bHintSessionOn[client] = false;
 }
 
 Action Timer_ShowHint(Handle timer, DataPack data)
 {
     data.Reset(false);
-    int client = data.ReadCell();
-    if (!IsValidClient(client))
-    {
-        delete data;
-        return Plugin_Stop;
-    }
-
+    int ownerIndex = data.ReadCell();
+    int userid = data.ReadCell();
+    int generation = data.ReadCell();
+    int slot = data.ReadCell();
     char msg[64], bind[64];
     data.ReadString(msg, sizeof(msg));
     data.ReadString(bind, sizeof(bind));
     bool final = data.ReadCell();
+
+    // 无论后续检查是否通过，先把本 timer 的句柄从记录里摘掉；否则已触发的
+    // timer 会被当成仍可 delete 的句柄，清理时可能报 Invalid timer handle。
+    if (ownerIndex > 0 && ownerIndex <= MaxClients && slot >= 0 && slot < HINT_SLOTS
+        && g_hHintShowTimer[ownerIndex][slot] == timer)
+        g_hHintShowTimer[ownerIndex][slot] = null;
+
+    int client = GetClientOfUserId(userid);
+    if (client <= 0 || client > MaxClients || client != ownerIndex
+        || !IsClientConnected(client) || !IsClientInGame(client))
+        return Plugin_Stop;
+
+    if (generation != g_iHintGen[client] || slot < 0 || slot >= HINT_SLOTS)
+        return Plugin_Stop;
+
+    // 前一个 hint 可能还差一拍才到期（4.2 秒寿命 vs 4.1 秒间隔），先拆掉。
+    KillActiveHint(client);
+
     Format(msg, sizeof(msg), "%T", msg, client);
-
     int hint = ShowInstructorHint(client, msg, bind);
+    g_iHintEntRef[client] = (hint > 0) ? EntIndexToEntRef(hint) : INVALID_ENT_REFERENCE;
 
-    data.Reset();
-    data.WriteCell(hint);
-    data.WriteCell(client);
-    data.WriteCell(final);
-    CreateTimer(3.9, Timer_StopHint, data, TIMER_FLAG_NO_MAPCHANGE);
+    DataPack stopData;
+    g_hHintStopTimer[client] = CreateDataTimer(3.9, Timer_StopHint, stopData, TIMER_FLAG_NO_MAPCHANGE);
+    if (g_hHintStopTimer[client] == null)
+    {
+        delete stopData;
+        return Plugin_Stop;
+    }
+    stopData.WriteCell(client);
+    stopData.WriteCell(userid);
+    stopData.WriteCell(generation);
+    stopData.WriteCell(g_iHintEntRef[client]);
+    stopData.WriteCell(final);
 
     return Plugin_Stop;
 }
@@ -2154,18 +2327,38 @@ Action Timer_ShowHint(Handle timer, DataPack data)
 Action Timer_StopHint(Handle timer, DataPack data)
 {
     data.Reset(false);
-    int hint = data.ReadCell();
-    int client = data.ReadCell();
+    int ownerIndex = data.ReadCell();
+    int userid = data.ReadCell();
+    int generation = data.ReadCell();
+    int hintRef = data.ReadCell();
     bool final = data.ReadCell();
-    delete data;
 
-    if (IsValidEntity(hint))
+    // 同 Timer_ShowHint：句柄一触发就摘掉，避免后续清理 delete 已关闭的 timer。
+    if (ownerIndex > 0 && ownerIndex <= MaxClients && g_hHintStopTimer[ownerIndex] == timer)
+        g_hHintStopTimer[ownerIndex] = null;
+
+    int client = GetClientOfUserId(userid);
+    bool current = client > 0 && client <= MaxClients && client == ownerIndex
+        && IsClientConnected(client) && IsClientInGame(client)
+        && generation == g_iHintGen[client];
+
+    // EntRef 带实体序列号：即使客户端 index/实体 index 被复用，也不会误删新 hint。
+    int hint = EntRefToEntIndex(hintRef);
+    if (hint != INVALID_ENT_REFERENCE && hint > 0 && IsValidEntity(hint))
         RemoveEntity(hint);
 
-    if (!IsValidClient(client) || !final)
+    if (!current)
         return Plugin_Stop;
 
-    ClientCommand(client, "gameinstructor_enable 0");
+    if (g_iHintEntRef[client] == hintRef)
+        g_iHintEntRef[client] = INVALID_ENT_REFERENCE;
+
+    if (final)
+    {
+        ClientCommand(client, "gameinstructor_enable 0");
+        g_bHintSessionOn[client] = false;
+    }
+
     return Plugin_Stop;
 }
 

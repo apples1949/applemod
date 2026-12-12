@@ -99,7 +99,7 @@ Action Command_SetScores(int client, int args)
 	
 	//Determine whether the user is admin and what action to take
 	//client 0 is the server console/RCON, which is always authorized and sets the scores directly
-	if (!client || GetUserAdmin(client) != INVALID_ADMIN_ID) {
+	if (!client || CheckCommandAccess(client, "sm_setscores", ADMFLAG_GENERIC)) {
 		//If we are forcing admins to start votes, start a vote
 		if (!client || !forceAdminsToVote.BoolValue) {
 			SetScores(tempSurvivorScore, tempInfectedScore, client);

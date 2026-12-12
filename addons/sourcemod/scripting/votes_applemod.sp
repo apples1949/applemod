@@ -7,6 +7,9 @@
 #include <multicolors>
 #include <builtinvotes>
 
+// 可选 native: l4d2_fix_team_shuffle_edi 导出, 用于在锁队 + novotes 期间拦截玩家投票
+native bool L4D2_FixTeamShuffle_IsVoteBlocked();
+
 #define MaxHealth               100
 #define MENU_TIME               20
 #define VOTE_TIME               20
@@ -94,6 +97,10 @@ bool g_bSpectateAttempted[MAXPLAYERS + 1];
 int g_iSpectatePenaltyCounter[MAXPLAYERS + 1];
 int g_votedelay;
 
+// "设置谁玩坦克"投票选中的玩家: 他自己再发起 votessettank 时不用等投票冷却(见 TestVoteDelay)
+int g_iVotedTankUserId = 0;
+int g_iVotedTankClient = 0;	// 断线清理用的玩家索引(OnClientDisconnect 里 userid 可能已失效)
+
 // 踢出/旁观 处罚菜单流程状态(每个玩家独立, 多人同时开菜单不会互相覆盖)
 int	   g_iPunishAction[MAXPLAYERS + 1];			// 2级菜单选的处罚方式 PUNISH_*
 int	   g_iPunishTargetUserId[MAXPLAYERS + 1];	// 3级菜单选的玩家 userid
@@ -178,6 +185,8 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 		strcopy(error, err_max, "Plugin only supports Left 4 Dead 1 & 2.");
 		return APLRes_SilentFailure;
 	}
+
+	MarkNativeAsOptional("L4D2_FixTeamShuffle_IsVoteBlocked");
 
 	return APLRes_Success;
 }
@@ -321,6 +330,9 @@ public void event_Round_Start(Event event, const char[] name, bool dontBroadcast
 	g_fRoundStartTime	= GetGameTime();
 	isMapTransitioning	= false;	// 新回合开始, 上一回合的过关标记失效
 
+	// 新回合开始: 清掉上一回合"被选中坦克"的冷却豁免
+	ClearVotedTankExempt();
+
 	// 回合开始后重置强制旁观计时器
 	for (int i = 1; i <= MaxClients; i++)
 	{
@@ -415,6 +427,7 @@ public void OnMapStart()
 {
 	g_bMapEnding = false;
 	ClearVoteExecution();
+	ClearVotedTankExempt();	// 换图后清掉"被选中坦克"的冷却豁免, 避免状态残留
 	isMapRestartPending = false;
 	isMapTransitioning	 = false;
 	g_fRoundStartTime	 = GetGameTime();
@@ -441,6 +454,8 @@ public void OnClientDisconnect(int client)
 {
     ClearSpectatePenalty(client);
     ClearPunishState(client);
+    // 被选为"下一辆坦克"的玩家断线: 清掉冷却豁免, 避免状态残留
+    if (g_iVotedTankClient == client) ClearVotedTankExempt();
 }
 
 public void OnMapEnd()
@@ -504,6 +519,11 @@ public Action Command_Votes(int client, int args)
 	if (!g_bEnable)
 	{
 		CPrintToChat(client, "[{olive}VOTE{default}]投票菜单插件已关闭!");
+		return Plugin_Handled;
+	}
+	if (IsTeamShuffleVoteBlocked())
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]队伍正在还原并被锁定，期间禁止发起投票，请等待还原完成");
 		return Plugin_Handled;
 	}
 
@@ -697,7 +717,9 @@ void EscapeAndFormat(char[] buffer, int maxlength, const char[] format, const ch
 
 bool StartVote(int client, voteType type, const char[] argument, const char[] passText, VoteBroadcast broadcast, BuiltinVoteType builtinType = BuiltinVoteType_Custom_YesNo, int targetUserId = 0, const char[] targetName = "", const char[] targetSteamId = "", const char[] mapName = "", VoteScope scope = VoteScope_Public, int eligibleTeam = 0, float requiredQuorum = 0.0, float requiredApproval = 0.0)
 {
-    if (!TestVoteDelay(client) || !CanStartVotes(client)) return false;
+    // 冷却豁免: 刚被"设置谁玩坦克"投票选中的玩家再次发起 settank 投票时, TestVoteDelay 跳过冷却判定
+    bool bSkipVoteDelay = (type == settank && IsVotedTankCooldownExempt(client));
+    if (!TestVoteDelay(client, bSkipVoteDelay) || !CanStartVotes(client)) return false;
 
 	if (IsBuiltinVoteInProgress())
 	{
@@ -1072,7 +1094,8 @@ public Action Command_VotesSetTank(int client, int args)
 		return Plugin_Handled;
 	}
 
-	if (!TestVoteDelay(client)) return Plugin_Handled;
+	// 冷却豁免: 刚被本投票选为下一辆坦克的玩家再次发起时不需要等投票冷却(仍需过 CanStartVotes)
+	if (!TestVoteDelay(client, IsVotedTankCooldownExempt(client))) return Plugin_Handled;
 	if (!CanStartVotes(client)) return Plugin_Handled;
 
 	CreateVoteSetTankTargetMenu(client);
@@ -1085,8 +1108,12 @@ void CreateVoteSetTankTargetMenu(int client)
 	Menu menu = new Menu(Menu_VoteSetTankTarget);
 	menu.SetTitle("请选择要让谁玩坦克");
 
+	// 随机选项放在第一位: 不指定玩家, 投票通过后再从当前感染者里随机挑 1 人
+	menu.AddItem("random", "随机选一名感染者");
+
 	char sUserId[32];
 	char sName[MAX_NAME_LENGTH];
+	int  iPlayers = 0;
 	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (!IsClientInGame(i) || IsFakeClient(i)) continue;
@@ -1094,11 +1121,14 @@ void CreateVoteSetTankTargetMenu(int client)
 
 		Format(sUserId, sizeof(sUserId), "%d", GetClientUserId(i));
 		if (GetClientName(i, sName, sizeof(sName)))
+		{
 			menu.AddItem(sUserId, sName);
+			iPlayers++;
+		}
 	}
 
-	// 没有可选目标时给提示, 不显示空菜单
-	if (menu.ItemCount == 0)
+	// 没有可选目标时给提示, 不显示只剩"随机"的空菜单
+	if (iPlayers == 0)
 	{
 		delete menu;
 		CPrintToChat(client, "[{olive}VOTE{default}]没有可选择的感染者玩家");
@@ -1118,6 +1148,13 @@ public int Menu_VoteSetTankTarget(Menu menu, MenuAction action, int client, int 
 
 		char sInfo[32];
 		if (!menu.GetItem(param2, sInfo, sizeof(sInfo))) return 0;
+
+		// 随机选项: 不指定玩家, 直接发起"随机"投票(通过后由 ApplySetTankVote 随机选人)
+		if (StrEqual(sInfo, "random"))
+		{
+			StartSetTankRandomVote(client);
+			return 0;
+		}
 
 		int player = GetClientOfUserId(StringToInt(sInfo));
 		if (player <= 0 || !IsClientInGame(player) || IsFakeClient(player))
@@ -1162,7 +1199,8 @@ void StartSetTankVote(int client, int target)
 		return;
 	}
 
-	if (!TestVoteDelay(client)) return;
+	// 冷却豁免: 同上, 刚被本投票选中的人再次发起时跳过投票冷却
+	if (!TestVoteDelay(client, IsVotedTankCooldownExempt(client))) return;
 	if (!CanStartVotes(client)) return;
 
 	char sTargetName[MAX_NAME_LENGTH];
@@ -1186,6 +1224,32 @@ void StartSetTankVote(int client, int target)
 	StartVote(client, settank, sArgument, sPassText, VoteBroadcast_Team, BuiltinVoteType_Custom_YesNo, GetClientUserId(target), sTargetName);
 }
 
+// 发起投票: 随机选一名感染者玩坦克 (投票类型/参与范围/门槛与指定玩家模式完全一致)
+void StartSetTankRandomVote(int client)
+{
+	if (!IsClientInGame(client) || GetClientTeam(client) != L4D_TEAM_INFECTED) return;
+
+	// 菜单打开期间 cvar 可能被关掉
+	if (!g_bVotensSetTankED)
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]设置谁玩坦克已被服务器禁用");
+		return;
+	}
+
+	// 冷却豁免与指定玩家模式一致: 刚被选中的人再发起时不用等投票冷却
+	if (!TestVoteDelay(client, IsVotedTankCooldownExempt(client))) return;
+	if (!CanStartVotes(client)) return;
+
+	char sSteamId[35];
+	GetClientAuthId(client, AuthId_Steam2, sSteamId, sizeof(sSteamId));
+
+	LogMessage("%N(%s) 发起投票: 随机设置一名感染者玩坦克", client, sSteamId);
+	CPrintToChatAll("[{olive}VOTE{default}]{olive} %N {default}发起投票: {blue}随机选一名感染者玩坦克{default}, 只有感染者可以参与投票", client);
+
+	// targetUserId 传 0 = 随机模式标记: 投票通过后由 ApplySetTankVote 再从当前感染者里随机挑人
+	StartVote(client, settank, "是否随机选一名感染者玩坦克?", "设置下一辆坦克: 随机", VoteBroadcast_Team, BuiltinVoteType_Custom_YesNo, 0, "随机");
+}
+
 // 投票通过后: 通过 sm_givetank 设置"接下来由谁玩坦克"
 // (不再直接 L4D_ReplaceTank 抢走当前坦克 —— 直接换人会打乱坦克控制插件的排队/传递次数记录)
 void ApplySetTankVote()
@@ -1200,21 +1264,81 @@ void ApplySetTankVote()
 		return;
 	}
 
-	// 投票期间目标可能已离线/换队
-	int target = GetClientOfUserId(g_ActiveVote.targetUserId);
-	if (target <= 0 || !IsClientInGame(target) || IsFakeClient(target) || GetClientTeam(target) != L4D_TEAM_INFECTED)
+	// 随机模式在发起时把 targetUserId 记为 0(指定玩家模式的 userid 必 > 0), 通过后才真正选人
+	bool bRandom = (g_ActiveVote.targetUserId == 0);
+	int  target;
+	if (bRandom)
 	{
-		CPrintToChatAll("[{olive}VOTE{default}]目标玩家已离线或不再是感染者, 设置坦克已取消");
-		LogMessage("设置坦克投票失败: 目标玩家 %s 无效", g_ActiveVote.targetName);
-		return;
+		target = PickRandomInfectedForTank();
+		if (target <= 0)
+		{
+			CPrintToChatAll("[{olive}VOTE{default}]当前没有符合条件的感染者, 随机设置坦克已取消");
+			LogMessage("设置坦克投票失败(随机): 当前没有符合条件的感染者");
+			return;
+		}
+	}
+	else
+	{
+		// 投票期间目标可能已离线/换队
+		target = GetClientOfUserId(g_ActiveVote.targetUserId);
+		if (target <= 0 || !IsClientInGame(target) || IsFakeClient(target) || GetClientTeam(target) != L4D_TEAM_INFECTED)
+		{
+			CPrintToChatAll("[{olive}VOTE{default}]目标玩家已离线或不再是感染者, 设置坦克已取消");
+			LogMessage("设置坦克投票失败: 目标玩家 %s 无效", g_ActiveVote.targetName);
+			return;
+		}
 	}
 
 	// 交给坦克控制插件排队: 服务器控制台执行 sm_givetank, 由它设置"将要玩的坦克"并广播.
 	// 传 #userid 而不是昵称: 昵称含空格/特殊字符时 FindTarget 也不会认错人.
 	ServerCommand("sm_givetank #%d", GetClientUserId(target));
 
-	CPrintToChatAll("[{olive}VOTE{default}]已将 {olive}%N{default} 设置为下一辆坦克的操控者(由坦克控制插件安排)", target);
-	LogMessage("设置坦克投票通过: 下一辆坦克 -> %N", target);
+	// 记下这位玩家(随机模式记的是实际随机到的人): 他自己再发起 votessettank 时不用等投票冷却,
+	// 断线/换图/新回合时清理(见 OnClientDisconnect / OnMapStart / event_Round_Start).
+	g_iVotedTankUserId = GetClientUserId(target);
+	g_iVotedTankClient = target;
+
+	if (bRandom)
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]随机选中 {olive}%N{default} 成为下一辆坦克的操控者(由坦克控制插件安排)", target);
+		LogMessage("设置坦克投票通过(随机): 下一辆坦克 -> %N", target);
+	}
+	else
+	{
+		CPrintToChatAll("[{olive}VOTE{default}]已将 {olive}%N{default} 设置为下一辆坦克的操控者(由坦克控制插件安排)", target);
+		LogMessage("设置坦克投票通过: 下一辆坦克 -> %N", target);
+	}
+}
+
+// 随机模式: 从当前所有符合条件的感染者(真人 / 在游戏中 / team 3)里随机挑 1 人.
+// 返回 0 表示当前没有可选目标, 调用方按"目标无效"提示并取消, 不报错.
+int PickRandomInfectedForTank()
+{
+	int[] iCandidates = new int[MaxClients];
+	int  iCount;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || IsFakeClient(i)) continue;
+		if (GetClientTeam(i) != L4D_TEAM_INFECTED) continue;
+		iCandidates[iCount++] = i;
+	}
+	if (iCount == 0) return 0;
+	return iCandidates[GetRandomInt(0, iCount - 1)];
+}
+
+// 冷却豁免: 刚被"设置谁玩坦克"投票选中的玩家, 自己再次发起同种投票时不需要等投票冷却.
+// 只作用在这条链路(TestVoteDelay 的 bIgnoreCooldown 参数), 其它投票命令的冷却逻辑不变.
+bool IsVotedTankCooldownExempt(int client)
+{
+	if (g_iVotedTankUserId == 0 || client < 1 || client > MaxClients) return false;
+	if (!IsClientInGame(client)) return false;
+	return GetClientUserId(client) == g_iVotedTankUserId;
+}
+
+void ClearVotedTankExempt()
+{
+	g_iVotedTankUserId = 0;
+	g_iVotedTankClient = 0;
 }
 
 public Action Command_VoteHud(int client, int args)
@@ -2339,18 +2463,10 @@ public Action COLD_DOWN(Handle timer, int generation)
 		{
 			if (!IsGameLive())
 			{
-				int fsgclient = GetClientOfUserId(g_ActiveVote.initiatorUserId);
-				if (fsgclient <= 0 || !IsClientInGame(fsgclient))
-				{
-					CPrintToChatAll("[{olive}VOTE{default}]发起投票的玩家已断开连接，无法强制开始游戏!");
-					LogMessage("强制开始游戏失败: 发起玩家已断开连接");
-				}
-				else
-				{
-					CPrintToChatAll("[{olive}VOTE{default}]注意是给投票发起玩家临时提升权限来强制开始游戏!但他不一定是管理员哦.");
-					CheatCommandEx(fsgclient);
-					LogMessage("强制开始游戏通过");
-				}
+				// 服务端控制台执行, 不依赖发起投票的玩家是否还在线.
+				CPrintToChatAll("[{olive}VOTE{default}]强制开始游戏通过，由服务器执行 sm_fs（不会提升任何玩家的权限）。");
+				ServerCommand("sm_fs");
+				LogMessage("强制开始游戏通过");
 			}
 			else
 			{
@@ -2427,22 +2543,29 @@ void AnyHp()
 	SetCommandFlags("give", flags);
 }
 
-// 临时提升权限执行 sm_fs (强制开始游戏, 由服务器上其他插件提供该命令)
-void CheatCommandEx(int client)
+// 锁队 + novotes 期间由队伍还原插件决定是否禁止发起投票。
+// native 是可选依赖: 插件不存在或尚未加载时必须安全返回 false。
+bool IsTeamShuffleVoteBlocked()
 {
-	int bits = GetUserFlagBits(client);
-	SetUserFlagBits(client, ADMFLAG_ROOT);
-	FakeClientCommand(client, "sm_fs");
-	SetUserFlagBits(client, bits);
+	return GetFeatureStatus(FeatureType_Native, "L4D2_FixTeamShuffle_IsVoteBlocked") == FeatureStatus_Available
+		&& L4D2_FixTeamShuffle_IsVoteBlocked();
 }
 
 // ====================================================
 // 投票延迟
 // ====================================================
-bool TestVoteDelay(int client)
+// bIgnoreCooldown: 冷却豁免(目前只给"设置谁玩坦克"选中的人用), 跳过冷却判定,
+// 但前面的锁队/旁观等合法性检查照旧.
+bool TestVoteDelay(int client, bool bIgnoreCooldown = false)
 {
 	if (client <= 0 || client > MaxClients || !IsClientInGame(client) || IsFakeClient(client)) return false;
+	if (IsTeamShuffleVoteBlocked())
+	{
+		CPrintToChat(client, "[{olive}VOTE{default}]队伍正在还原并被锁定，期间禁止发起投票，请等待还原完成");
+		return false;
+	}
 	if (GetClientTeam(client) < 2) { CPrintToChat(client, "[{olive}VOTE{default}]旁观无法发起投票"); return false; }
+	if (bIgnoreCooldown) return true;
 	int delay = CheckVoteDelay();
 	if (delay > 0)
 	{

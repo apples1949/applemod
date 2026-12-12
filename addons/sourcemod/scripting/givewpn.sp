@@ -50,6 +50,8 @@ public Action cmdwpn(int client, int args)
 #if DEBUG
 	PrintToChatAll("IsFakeClient:%d GetClientTeam:%d PlayerHaveWpn:%d InSafeArea:%d", IsFakeClient(client), GetClientTeam(client), PlayerHaveWpn[client], IsClientInSafeArea(client));
 #endif
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client))
+		return Plugin_Handled;
 	if (IsFakeClient(client) || GetClientTeam(client) != 2) return Plugin_Handled;
 	if (!IsPlayerAlive(client))
 	{
@@ -81,7 +83,11 @@ public int givewpn(Menu menu, MenuAction action, int client, int param2)
 	{
 		case MenuAction_Select:
 		{
-			// 菜单可能已打开很久, 期间玩家可能已死亡/离开安全区域, 再次校验
+			// 菜单可能已打开很久, 期间玩家可能已死亡/离开安全区域/换队/断线, 再次校验
+			if (client <= 0 || client > MaxClients || !IsClientInGame(client) || GetClientTeam(client) != 2)
+			{
+				return 0;
+			}
 			if (!IsPlayerAlive(client))
 			{
 				CPrintToChat(client, "%s你已死亡,无法获取武器!", TAG);
@@ -131,18 +137,16 @@ public void Give(int client)
 
 stock void CheatCommand(int client, const char[] command, const char[] arguments)
 {
-	if (!client) return;
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client)) return;
 	int flags = GetCommandFlags(command);
 	if (flags == -1) return;
-	int admin = GetUserFlagBits(client);
 
-	SetUserFlagBits(client, ADMFLAG_ROOT);
+	// 只临时去掉命令的 FCVAR_CHEAT 标志, 绝不修改玩家 admin flags
 	SetCommandFlags(command, flags & ~FCVAR_CHEAT);
 
 	FakeClientCommand(client, "%s %s", command, arguments);
 
 	SetCommandFlags(command, flags);
-	SetUserFlagBits(client, admin);
 }
 
 void Reset(int client)

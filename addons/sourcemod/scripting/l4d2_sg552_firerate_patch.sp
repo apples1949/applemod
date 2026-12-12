@@ -27,53 +27,90 @@ public void OnPluginStart()
 	
 	int os = gc.GetOffset("OS");
 	if (os == -1)
+	{
+		delete gc;
 		SetFailState("Missing offset \"OS\"");
+	}
 	
 	Address pflFireRate = gc.GetMemSig("0.13500001");
 	if (pflFireRate == Address_Null)
+	{
+		delete gc;
 		SetFailState("Missing signature \"0.13500001\"");
+	}
 	
 	char sPath[PLATFORM_MAX_PATH];
 	BuildPath(Path_SM, sPath, sizeof(sPath), "gamedata/"...GAMEDATA_TEMP_FILE...".txt");
 	
-	File f = OpenFile(sPath, "w");
-	
+	/* 每次启动都重新取运行时签名: ASLR 会让上一次文件里的地址失效.
+	   先算好本次地址, 再无条件覆盖临时 gamedata; 绝不能复用残留文件. */
 	char buffer[128];
 	if (!gc.GetKeyValue("temp_sig_pattern", buffer, sizeof(buffer)))
+	{
+		delete gc;
 		SetFailState("Missing key \"temp_sig_pattern\"");
+	}
 	
 	int len = strlen(buffer);
 	AddressToSignature(pflFireRate, buffer[len], sizeof(buffer) - len);
 	
-	f.WriteLine("\"Games\"");
-	f.WriteLine("{");
-	f.WriteLine("	\"left4dead2\"");
-	f.WriteLine("	{");
-	f.WriteLine("		\"Signatures\"");
-	f.WriteLine("		{");
-	f.WriteLine("			\"temp_sig\"");	
-	f.WriteLine("			{");
-	f.WriteLine("				\"library\"		\"server\"");	
-	f.WriteLine("				\"%s\"		\"%s\"", os ? "linux" : "windows", buffer);
-	f.WriteLine("			}");
-	f.WriteLine("		}");
-	f.WriteLine("	}");
-	f.WriteLine("}");
-	f.Flush();
+	File f = OpenFile(sPath, "w");
+	if (f == null)
+	{
+		delete gc;
+		LogError("Failed to open temporary gamedata \"%s\" for writing (read-only mount?)", sPath);
+		SetFailState("Failed to open temporary gamedata \"%s\" for writing (read-only mount?)", sPath);
+	}
 	
+	bool writeOk = f.WriteLine("\"Games\"");
+	writeOk = f.WriteLine("{") && writeOk;
+	writeOk = f.WriteLine("	\"left4dead2\"") && writeOk;
+	writeOk = f.WriteLine("	{") && writeOk;
+	writeOk = f.WriteLine("		\"Signatures\"") && writeOk;
+	writeOk = f.WriteLine("		{") && writeOk;
+	writeOk = f.WriteLine("			\"temp_sig\"") && writeOk;
+	writeOk = f.WriteLine("			{") && writeOk;
+	writeOk = f.WriteLine("				\"library\"		\"server\"") && writeOk;
+	writeOk = f.WriteLine("				\"%s\"		\"%s\"", os ? "linux" : "windows", buffer) && writeOk;
+	writeOk = f.WriteLine("			}") && writeOk;
+	writeOk = f.WriteLine("		}") && writeOk;
+	writeOk = f.WriteLine("	}") && writeOk;
+	writeOk = f.WriteLine("}") && writeOk;
+	
+	if (!writeOk)
+	{
+		delete f;
+		delete gc;
+		SetFailState("Failed to write temporary gamedata \"%s\"", sPath);
+	}
+	
+	if (!f.Flush())
+	{
+		delete f;
+		delete gc;
+		SetFailState("Failed to flush temporary gamedata \"%s\"", sPath);
+	}
+	
+	/* delete 关闭文件句柄; 上面的写入已经做过成功检查 */
 	delete f;
 	delete gc;
 	
 	gc = new GameData(GAMEDATA_TEMP_FILE);
+	if (!gc)
+		SetFailState("Failed to load temporary gamedata \"%s\"", sPath);
 	
 	g_pfnGetRateOfFire = gc.GetMemSig("temp_sig");
 	if (g_pfnGetRateOfFire == Address_Null)
+	{
+		delete gc;
 		SetFailState("Failed to get function address from temp sig");
+	}
 	
 	delete gc;
 	
+	/* 删除失败不阻止插件运行; 下次启动会重新生成并覆盖该临时文件 */
 	if (!DeleteFile(sPath))
-		SetFailState("Failed to delete file (%s)", sPath);
+		LogError("Failed to delete temporary gamedata file (%s); the next load will overwrite it.", sPath);
 	
 	TogglePatchJump(true);
 }

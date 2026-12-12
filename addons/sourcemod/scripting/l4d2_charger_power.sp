@@ -170,12 +170,21 @@ Action Events(Event event, char[] name, bool dontBroadcast)
 
         Handle h_Trace = TR_TraceRayFilterEx(plugin.f_Origin, plugin.f_Angles, MASK_ALL, RayType_Infinite, TraceFilterClients, i_Client);
 
-        if (TR_DidHit(h_Trace))
-        {
-            int i_Target = TR_GetEntityIndex(h_Trace);
-            TR_GetEndPosition(plugin.f_EndOrigin, h_Trace);
-            delete h_Trace;
+        // 命中与未命中都只关闭一次: 先把需要的数据取出来, 再立即释放 trace handle,
+        // 后面的所有提前 return 都不会漏关, 也不会重复关闭.
+        bool b_Hit = TR_DidHit(h_Trace);
+        int i_Target = 0;
 
+        if (b_Hit)
+        {
+            i_Target = TR_GetEntityIndex(h_Trace);
+            TR_GetEndPosition(plugin.f_EndOrigin, h_Trace);
+        }
+
+        delete h_Trace;
+
+        if (b_Hit)
+        {
             if (i_Target > 0 && IsValidEdict(i_Target) && GetVectorDistance(plugin.f_Origin, plugin.f_EndOrigin) <= 100.0)
             {
                 if (GetEntityMoveType(i_Target) != MOVETYPE_VPHYSICS)
@@ -247,7 +256,6 @@ Action Events(Event event, char[] name, bool dontBroadcast)
                 }
             }
         }
-        delete h_Trace;
     }
     return Plugin_Continue;
 }

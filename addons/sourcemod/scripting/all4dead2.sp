@@ -201,7 +201,7 @@ Action Timer_GetMeleeTable(Handle timer)
 }
 
 public void OnPluginEnd() {
-	CloseHandle(refresh_timer);
+	delete refresh_timer;
 }
 
 /// Register our menus with SourceMod

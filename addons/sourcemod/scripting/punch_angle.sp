@@ -39,13 +39,13 @@ public void OnPluginStart() {
 	delete hGameData;
 }
 
-MRESReturn DD_CBasePlayer_SetPunchAngle_Pre(int pThis, DHookReturn hReturn, DHookParam hParams) {
-	/*if (pThis < 1 || pThis > MaxClients || !IsClientInGame(pThis))
-		return MRES_Ignored;*/
+MRESReturn DD_CBasePlayer_SetPunchAngle_Pre(int pThis, DHookParam hParams) {
+	/* CBasePlayer::SetPunchAngle(QAngle const&) 返回 void, 所以回调不能带 DHookReturn */
+	if (pThis < 1 || pThis > MaxClients || !IsClientInGame(pThis))
+		return MRES_Ignored;
 
 	if (GetClientTeam(pThis) != 2 || !IsPlayerAlive(pThis))
 		return MRES_Ignored;
 
-	hReturn.Value = 0;
 	return MRES_Supercede;
 }

@@ -124,9 +124,11 @@ float
 	g_fFakeChargeGodframeEnd[MAXPLAYERS + 1] = {0.0, ...};
 
 Handle
-	g_hTimer[MAXPLAYERS + 1] = {null, ...};
+	g_hTimer[MAXPLAYERS + 1] = {null, ...},
+	g_hCarryTimer[MAXPLAYERS + 1] = {null, ...};		// Charger 携带结束后延迟 1 秒解除免伤
 
 int
+	g_iCarryGeneration[MAXPLAYERS + 1] = {0, ...},		// 每次新携带/断线/换图递增, 旧计时器即使漏杀也不会误清新保护
 	g_iLastSI[MAXPLAYERS + 1] = {0, ...},
 	g_iPelletsShot[MAXPLAYERS + 1][MAXPLAYERS + 1],			//shotgun ff
 	g_iFrustrationOffset[MAXPLAYERS + 1] = {0, ...};			//frustration
@@ -321,6 +323,13 @@ public void OnClientDisconnect(int iClient)
 	g_iHealSubject[iClient] = 0;
 	g_iTargetTempHealth[iClient] = 0;
 	g_bChargerCarryNoFF[iClient] = false;
+
+	if (g_hCarryTimer[iClient] != null) {
+		delete g_hCarryTimer[iClient];
+		g_hCarryTimer[iClient] = null;
+	}
+	g_iCarryGeneration[iClient]++;
+
 	g_bStupidGuiltyBots[iClient] = false;
 	g_bBuckshot[iClient] = false;
 	g_iLastSI[iClient] = 0;
@@ -599,6 +608,28 @@ public void OnMapStart()
 	}
 }
 
+public void OnMapEnd()
+{
+	// TIMER_FLAG_NO_MAPCHANGE 计时器已被 SourceMod 在换图时自动销毁:
+	// 这里只清空句柄并让旧 generation 失效, 不能 delete 句柄 (Invalid timer handle).
+	for (int i = 1; i <= MaxClients; i++) {
+		g_hCarryTimer[i] = null;
+		g_iCarryGeneration[i]++;
+		g_bChargerCarryNoFF[i] = false;
+	}
+}
+
+public void OnPluginEnd()
+{
+	// 仅 mid-map unload 时这里还有活计时器; 换图后 OnMapEnd 已置 null.
+	for (int i = 1; i <= MaxClients; i++) {
+		if (g_hCarryTimer[i] != null) {
+			delete g_hCarryTimer[i];
+			g_hCarryTimer[i] = null;
+		}
+	}
+}
+
 /* //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //																												   //
 //																												   //
@@ -748,7 +779,17 @@ Action Event_ChargerCarryStart(Event hEvent, const char[] sEventName, bool bDont
 	}
 	
 	int iClient = GetClientOfUserId(hEvent.GetInt("victim"));
+	if (!IsClientAndInGame(iClient) || !IsClientConnected(iClient)) {
+		return Plugin_Continue;
+	}
 
+	// 新的一次 carry 开始: 之前 carry_end 排队的延迟解除必须作废,
+	// 否则它会在 1 秒后把这一次携带的免伤提前清掉.
+	if (g_hCarryTimer[iClient] != null) {
+		delete g_hCarryTimer[iClient];
+		g_hCarryTimer[iClient] = null;
+	}
+	g_iCarryGeneration[iClient]++;
 	g_bChargerCarryNoFF[iClient] = true;
 
 	return Plugin_Continue;
@@ -761,14 +802,57 @@ Action Event_ChargerCarryStart(Event hEvent, const char[] sEventName, bool bDont
 Action Event_ChargerCarryEnd(Event hEvent, const char[] sEventName, bool bDontBroadcast)
 {
 	int iClient = GetClientOfUserId(hEvent.GetInt("victim"));
-	CreateTimer(1.0, ChargerCarryFFDelay, iClient, TIMER_FLAG_NO_MAPCHANGE);
+	if (!IsClientAndInGame(iClient) || !IsClientConnected(iClient)) {
+		return Plugin_Continue;
+	}
+
+	// 同一玩家上一次的解除计时器先杀掉; generation 用于防止任何竞态下漏网的旧回调解锁新 carry
+	if (g_hCarryTimer[iClient] != null) {
+		delete g_hCarryTimer[iClient];
+		g_hCarryTimer[iClient] = null;
+	}
+	g_iCarryGeneration[iClient]++;
+
+	// CreateDataTimer 的 datapack 参数是 by-ref: 先创建计时器, 再写入内容
+	DataPack pack;
+	g_hCarryTimer[iClient] = CreateDataTimer(1.0, ChargerCarryFFDelay, pack, TIMER_FLAG_NO_MAPCHANGE);
+	if (g_hCarryTimer[iClient] == null) {
+		// 创建失败时不要让保护永久卡住
+		delete pack;
+		g_bChargerCarryNoFF[iClient] = false;
+	} else {
+		// 显式满足 GetClientUserId 的前置条件: 索引有效且仍处于连接状态
+		int iUserId = 0;
+		if (iClient > 0 && iClient <= MaxClients && IsClientConnected(iClient)) {
+			iUserId = GetClientUserId(iClient);
+		}
+
+		pack.WriteCell(iUserId);
+		pack.WriteCell(g_iCarryGeneration[iClient]);
+	}
 
 	return Plugin_Continue;
 }
 
-Action ChargerCarryFFDelay(Handle hTimer, any iClient)
+Action ChargerCarryFFDelay(Handle hTimer, DataPack pack)
 {
+	pack.Reset();
+	int iUserId = pack.ReadCell();
+	int iGeneration = pack.ReadCell();
+
+	int iClient = GetClientOfUserId(iUserId);
+	if (!IsClientAndInGame(iClient) || !IsClientConnected(iClient)) {
+		return Plugin_Stop;
+	}
+
+	// 句柄或 generation 任一不匹配都说明这是上一轮 carry / 上一任玩家的残留计时器.
+	// 此时绝不能清掉当前玩家(可能是新 carry)的 g_bChargerCarryNoFF.
+	if (hTimer != g_hCarryTimer[iClient] || iGeneration != g_iCarryGeneration[iClient]) {
+		return Plugin_Stop;
+	}
+
 	g_bChargerCarryNoFF[iClient] = false;
+	g_hCarryTimer[iClient] = null;
 
 	return Plugin_Stop;
 }

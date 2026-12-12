@@ -2134,7 +2134,7 @@ void ReloadAmmo(int client) {
 }
 
 void CheatCommand(int client, const char[] command) {
-	if (!client || !IsClientInGame(client))
+	if (!client || client > MaxClients || !IsClientInGame(client))
 		return;
 
 	char cmd[32];
@@ -2149,12 +2149,10 @@ void CheatCommand(int client, const char[] command) {
 		}
 	}
 
-	int bits = GetUserFlagBits(client);
+	// 只临时去掉 FCVAR_CHEAT, 不修改任何玩家的 admin flags
 	int flags = GetCommandFlags(cmd);
-	SetUserFlagBits(client, ADMFLAG_ROOT);
 	SetCommandFlags(cmd, flags & ~FCVAR_CHEAT);
 	FakeClientCommand(client, command);
-	SetUserFlagBits(client, bits);
 	SetCommandFlags(cmd, flags);
 	
 	if (strcmp(cmd, "give") == 0) {

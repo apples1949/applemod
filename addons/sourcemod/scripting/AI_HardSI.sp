@@ -177,8 +177,51 @@ public void OnConfigsExecuted()
 
 	if(g_bCvarEnable)
 	{
+		if (!IsValidAggressiveCfgName(g_sCvarExecAggressiveCfg))
+		{
+			LogError("AI_HardSI: 拒绝执行非法 AI_HardSI_aggressive_cfg \"%s\" (只允许 [A-Za-z0-9._-] 基名, 不能为空/../含路径分隔符或引号)", g_sCvarExecAggressiveCfg);
+			PrintToServer("[AI_HardSI] Invalid AI_HardSI_aggressive_cfg \"%s\": only basename characters A-Z a-z 0-9 . _ - are allowed.", g_sCvarExecAggressiveCfg);
+			return;
+		}
+
 		ServerCommand("exec AI_HardSI/%s", g_sCvarExecAggressiveCfg);
 	}
+}
+
+/**
+ * 只允许 cfg/AI_HardSI 下的纯文件名, 从根上阻断 ../ 或绝对路径/控制字符注入 exec 命令.
+ * 允许 [A-Za-z0-9._-]; 拒绝空名、"."、".." 以及任何其他字符.
+ */
+bool IsValidAggressiveCfgName(const char[] name)
+{
+	int len = strlen(name);
+	if (len <= 0 || len >= 64)
+	{
+		return false;
+	}
+
+	if (StrEqual(name, ".") || StrEqual(name, ".."))
+	{
+		return false;
+	}
+
+	for (int i = 0; i < len; i++)
+	{
+		char c = name[i];
+		if ((c >= 'A' && c <= 'Z')
+			|| (c >= 'a' && c <= 'z')
+			|| (c >= '0' && c <= '9')
+			|| c == '.'
+			|| c == '_'
+			|| c == '-')
+		{
+			continue;
+		}
+
+		return false;
+	}
+
+	return true;
 }
 
 /***********************************************************************************************************************************************************************************

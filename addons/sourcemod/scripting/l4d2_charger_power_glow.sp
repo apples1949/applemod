@@ -78,6 +78,7 @@
 
 #define CVAR_FLAGS			FCVAR_NOTIFY
 #define MAX_ALLOWED			64
+#define AIM_TRACE_INTERVAL	0.075
 
 #define PROP_CAR (1<<0)
 #define PROP_CAR_ALARM (1<<1)
@@ -88,8 +89,15 @@
 Handle g_hTimerStart;
 ConVar g_hCvarAllow, g_hCvarColor, g_hCvarLimit, g_hCvarMPGameMode, g_hCvarObjects, g_hCvarRange;
 int g_iCount, g_iCvarColor, g_iCvarLimit, g_iCvarRange, g_iEntities[MAX_ALLOWED], g_iTarget[MAX_ALLOWED];
+int g_iTargetToSlot[2049];	// 原物体 entity 索引 -> 槽位+1 (0=没有), 用于 O(1) 命中查询
+int g_iGlowToSlot[2049];	// 发光代理 entity 索引 -> 槽位+1 (0=没有), 用于 O(1) 命中查询
 int g_iAimGlow[MAXPLAYERS+1], g_iAimTick[MAXPLAYERS+1];
+float g_fNextAim[MAXPLAYERS+1];	// 每个 Charger 下一次强制射线判定的时刻
 bool g_bLoaded, g_bMapStarted, g_bCanGlow[MAXPLAYERS+1];
+
+// 延迟删除队列(OnPluginEnd 也需要访问, 所以放在文件前部)
+static int g_iKillPending[64];
+static int g_iKillPendingCount;
 
 
 
@@ -133,7 +141,35 @@ public void OnPluginStart()
 
 public void OnPluginEnd()
 {
-	ResetPlugin(false);
+	/* 插件卸载后 RequestFrame 回调不会再执行, 这里必须同步删除所有发光代理,
+	   否则代理实体会留在地图上; 同步 Kill 不依赖下一帧。 */
+	for( int i = 0; i < MAX_ALLOWED; i++ )
+	{
+		int ref = g_iEntities[i];
+		int idx = EntRefToEntIndex(ref);
+		if( idx > MaxClients && IsValidEntity(idx) )
+		{
+			AcceptEntityInput(idx, "Kill");
+		}
+		g_iEntities[i] = 0;
+		g_iTarget[i] = 0;
+	}
+
+	/* 已经排进延迟删除队列的实体同样没机会等到 Frame 回调, 一并同步清掉 */
+	for( int i = 0; i < g_iKillPendingCount; i++ )
+	{
+		int idx = EntRefToEntIndex(g_iKillPending[i]);
+		if( idx > MaxClients && IsValidEntity(idx) )
+		{
+			AcceptEntityInput(idx, "Kill");
+		}
+	}
+	g_iKillPendingCount = 0;
+
+	ResetEntityMaps();
+	ClearClientAim();
+	g_iCount = 0;
+	g_bLoaded = false;
 }
 
 public void OnAllPluginsLoaded()
@@ -155,6 +191,30 @@ public void OnClientDisconnect(int client)
 	g_bCanGlow[client] = false;
 	g_iAimGlow[client] = 0;
 	g_iAimTick[client] = 0;
+	g_fNextAim[client] = 0.0;
+}
+
+/* 所有玩家重新做一次准星判定: 目标被删除/重建或映射变化时立即丢掉旧的所有权,
+   避免 g_iAimGlow 指向已被复用的实体索引。 */
+void ClearClientAim()
+{
+	for( int i = 0; i <= MAXPLAYERS; i++ )
+	{
+		g_bCanGlow[i] = false;
+		g_iAimGlow[i] = 0;
+		g_iAimTick[i] = 0;
+		g_fNextAim[i] = 0.0;
+	}
+}
+
+/* entity 索引最多 2048; 清空目标/代理 -> 槽位映射 */
+void ResetEntityMaps()
+{
+	for( int i = 0; i < 2049; i++ )
+	{
+		g_iTargetToSlot[i] = 0;
+		g_iGlowToSlot[i] = 0;
+	}
 }
 
 void LateLoad()
@@ -173,18 +233,15 @@ void ResetPlugin(bool all)
 			KillEntNextFrame(g_iEntities[i]);
 		}
 		g_iEntities[i] = 0;
+		g_iTarget[i] = 0;
 	}
+
+	ResetEntityMaps();
 
 	if( all == true )
 	{
 		g_iCount = 0;
-
-		for( int i = 0; i <= MAXPLAYERS; i++ )
-		{
-			g_bCanGlow[i] = false;
-			g_iAimGlow[i] = 0;
-			g_iAimTick[i] = 0;
-		}
+		ClearClientAim();
 
 		delete g_hTimerStart;
 	}
@@ -359,6 +416,7 @@ void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 	{
 		// 不等下一帧: 死亡 / 换阵营 / 变 Tank 后立刻重新判定, 马上熄灭残留的光圈
 		g_iAimTick[client] = 0;
+		g_fNextAim[client] = 0.0;
 		UpdateGlow(client);
 	}
 }
@@ -384,12 +442,29 @@ void UpdateGlow(int client)
 		// 从"看得见发光"变成"看不见": 强制客户端丢掉已经渲染出来的光圈
 		g_bCanGlow[client] = false;
 		g_iAimGlow[client] = 0;
+		g_fNextAim[client] = 0.0;
 		RefreshGlow();
 		return;
 	}
 
-	g_bCanGlow[client] = bCharger;
-	g_iAimGlow[client] = bCharger ? GetAimGlow(client) : 0;
+	if( !bCharger )
+	{
+		g_bCanGlow[client] = false;
+		g_iAimGlow[client] = 0;
+		g_fNextAim[client] = 0.0;
+		return;
+	}
+
+	// 每个 Charger 的准星射线限流: 0.075 秒一次, 不需要每帧扫描/追踪目标。
+	bool bFirst = !g_bCanGlow[client];
+	g_bCanGlow[client] = true;
+
+	float fNow = GetGameTime();
+	if( bFirst || fNow >= g_fNextAim[client] )
+	{
+		g_iAimGlow[client] = GetAimGlow(client);
+		g_fNextAim[client] = fNow + AIM_TRACE_INTERVAL;
+	}
 }
 
 bool IsGlowCharger(int client)
@@ -428,24 +503,35 @@ int GetAimGlow(int client)
 	if( hit <= 0 || GetVectorDistance(vPos, vEnd) > float(g_iCvarRange) )
 		return 0;
 
-	int entity;
-
-	// 命中的是原物体
-	for( int i = 0; i < g_iCount; i++ )
+	// 命中的是原物体: 通过 entity -> 槽位映射 O(1) 找到它对应的发光代理
+	if( hit < sizeof g_iTargetToSlot )
 	{
-		if( (entity = EntRefToEntIndex(g_iTarget[i])) != INVALID_ENT_REFERENCE && entity == hit )
+		int slot = g_iTargetToSlot[hit];
+		if( slot > 0 )
 		{
-			entity = EntRefToEntIndex(g_iEntities[i]);
-			return (entity == INVALID_ENT_REFERENCE) ? 0 : entity;
+			slot--;
+
+			// 校验映射仍然有效, 防止实体索引被复用后拿到过期所有权
+			if( slot < MAX_ALLOWED && g_iTarget[slot] == EntIndexToEntRef(hit) )
+			{
+				int entity = EntRefToEntIndex(g_iEntities[slot]);
+				return (entity == INVALID_ENT_REFERENCE) ? 0 : entity;
+			}
 		}
 	}
 
-	// 命中的是发光克隆体本身
-	for( int i = 0; i < g_iCount; i++ )
+	// 命中的是发光克隆体本身: 同样走 O(1) 映射
+	if( hit < sizeof g_iGlowToSlot )
 	{
-		if( (entity = EntRefToEntIndex(g_iEntities[i])) != INVALID_ENT_REFERENCE && entity == hit )
+		int slot = g_iGlowToSlot[hit];
+		if( slot > 0 )
 		{
-			return entity;
+			slot--;
+
+			if( slot < MAX_ALLOWED && EntRefToEntIndex(g_iEntities[slot]) == hit )
+			{
+				return hit;
+			}
 		}
 	}
 
@@ -514,6 +600,7 @@ void Event_PlayerSpawn(Event event, const char[] name, bool dontBroadcast)
 	{
 		// 换职业(Charger 换成其他特感)时立刻重新判定, 不依赖事件里 m_zombieClass 的取值
 		g_iAimTick[client] = 0;
+		g_fNextAim[client] = 0.0;
 		UpdateGlow(client);
 	}
 }
@@ -553,7 +640,7 @@ Action TimerStart(Handle timer)
 
 	char sClassName[64], sModelName[64];
 	int iType = g_hCvarObjects.IntValue;
-	int ents = GetEntityCount();
+	int ents = GetMaxEntities();
 
 	int iEntities[MAX_ALLOWED];
 
@@ -626,7 +713,21 @@ Action TimerStart(Handle timer)
 		GetEntPropString(target, Prop_Data, "m_ModelName", sModelName, sizeof(sModelName));
 
 		int entity = CreateEntityByName("prop_physics_override");
+		if( entity == -1 )
+		{
+			/* 创建失败: 不要拿 -1 去 SetEntityModel/DispatchSpawn, 也不要留下映射 */
+			g_iEntities[i] = 0;
+			g_iTarget[i] = 0;
+			continue;
+		}
+
 		g_iEntities[i] = EntIndexToEntRef(entity);
+		g_iTarget[i] = EntIndexToEntRef(target);
+
+		if( target > 0 && target < sizeof g_iTargetToSlot )
+			g_iTargetToSlot[target] = i + 1;
+		if( entity > 0 && entity < sizeof g_iGlowToSlot )
+			g_iGlowToSlot[entity] = i + 1;
 
 		SetEntityModel(entity, sModelName);
 		DispatchSpawn(entity);
@@ -654,10 +755,12 @@ Action TimerStart(Handle timer)
 
 		if( g_iCvarLimit != 0 )
 			HookSingleEntityOutput(target, "OnHealthChanged", OnHealthChanged);
-		g_iTarget[i] = EntIndexToEntRef(target);
 
 		SDKHook(entity, SDKHook_SetTransmit, OnTransmit);
 	}
+
+	/* 新建的代理/映射是全新的所有权, 丢弃所有玩家上一轮的准星结果 */
+	ClearClientAim();
 
 	return Plugin_Continue;
 }
@@ -674,21 +777,34 @@ void OnHealthChanged(const char[] output, int caller, int activator, float delay
 	{
 		UnhookSingleEntityOutput(caller, "OnHealthChanged", OnHealthChanged);
 
-		caller = EntIndexToEntRef(caller);
-		for( int i = 0; i < MAX_ALLOWED; i++ )
-		{
-			if( caller == g_iTarget[i] )
-			{
-				if( IsValidEntRef(g_iEntities[i]) )
-				{
-					KillEntNextFrame(g_iEntities[i]);
-				}
+		if( caller <= 0 || caller >= sizeof g_iTargetToSlot )
+			return;
 
-				g_iTarget[i] = 0;
-				g_iEntities[i] = 0;
-				break;
-			}
-		}
+		int slot = g_iTargetToSlot[caller];
+		if( slot <= 0 )
+			return;
+
+		slot--;
+
+		// 目标索引可能已被复用: 只接受仍然属于这个槽位的映射
+		if( slot >= MAX_ALLOWED || g_iTarget[slot] != EntIndexToEntRef(caller) )
+			return;
+
+		int ref = g_iEntities[slot];
+		int idx = EntRefToEntIndex(ref);
+
+		g_iTargetToSlot[caller] = 0;
+		if( idx > MaxClients && idx < sizeof g_iGlowToSlot )
+			g_iGlowToSlot[idx] = 0;
+
+		g_iTarget[slot] = 0;
+		g_iEntities[slot] = 0;
+
+		if( idx > MaxClients && IsValidEntity(idx) )
+			KillEntNextFrame(ref);
+
+		// 所有权已经消失, 所有玩家立刻重新判定准星, 不保留旧的发光代理索引
+		ClearClientAim();
 	}
 }
 
@@ -713,15 +829,14 @@ bool IsValidEntRef(int entity)
 //  目的：避免在引擎回调/实体遍历中途删实体；同时避免同一帧把同一实体重复入队
 //  （引擎 release 版的入队去重被编掉了，重复入队会在 CleanupDeleteList 里二次 delete）。
 // ===========================================================================
-static int g_iKillPending[64];
-static int g_iKillPendingCount;
-
-void KillEntNextFrame(int entity)
+void KillEntNextFrame(int ref)
 {
-	if (entity <= 0 || !IsValidEntity(entity))
+	// 必须先解析 EntRef: SM 1.12 的 EntRef 负号位表示高 entity 索引,
+	// 直接对 ref 做 <= 0 判断会把大量合法实体当成无效而漏删。
+	int entity = EntRefToEntIndex(ref);
+	if (entity <= MaxClients || !IsValidEntity(entity))
 		return;
 
-	int ref = EntIndexToEntRef(entity);
 	for (int i = 0; i < g_iKillPendingCount; i++)
 	{
 		if (g_iKillPending[i] == ref)
@@ -743,7 +858,7 @@ public void Frame_KillEntNextFrame()
 	for (int i = 0; i < g_iKillPendingCount; i++)
 	{
 		int ent = EntRefToEntIndex(g_iKillPending[i]);
-		if (ent != INVALID_ENT_REFERENCE && ent > 0 && IsValidEntity(ent))
+		if (ent > MaxClients && IsValidEntity(ent))
 			AcceptEntityInput(ent, "Kill");
 	}
 	g_iKillPendingCount = 0;

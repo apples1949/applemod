@@ -344,10 +344,16 @@ void VehicleLeaving(Event event, const char[] name, bool dontBroadcast)
 public Action L4D2_OnEndVersusModeRound(bool countSurvivors)
 {
     if (!g_Prepared || g_Final[g_Side] || g_Finalizing) return Plugin_Continue;
+    // The re-entrancy guard must be set even when the optional native is absent:
+    // UpdateRoute() / ForcePlayerSuicide() below can re-enter settlement callbacks.
     g_Finalizing = true;
-    // Explicitly invoke the upstream exception before taking the final route
-    // snapshot; this does not depend on forward/plugin load order.
-    G14_PrepareTankScoreSettlement();
+    // The upstream native is optional: invoke it only when a provider is loaded.
+    if (GetFeatureStatus(FeatureType_Native, "G14_PrepareTankScoreSettlement") == FeatureStatus_Available)
+    {
+        // Explicitly invoke the upstream exception before taking the final route
+        // snapshot; this does not depend on forward/plugin load order.
+        G14_PrepareTankScoreSettlement();
+    }
     UpdateRoute();
     bool finale = L4D_IsMissionFinalMap();
     if (finale)

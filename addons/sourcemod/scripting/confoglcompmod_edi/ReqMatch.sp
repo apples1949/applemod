@@ -345,7 +345,7 @@ static void RM_Match_Load()
 		// Restore the overflow fallback before any plugin CFG. The 12v12 CFGs are
 		// also chained in bounded chunks: retrying after overflow alone cannot
 		// guarantee ordering against commands already in the engine queue.
-		ServerCommand("sm plugins load fixes/command_buffer.smx");
+		ServerCommand("sm plugins load fixes/command_buffer_edi.smx");
 
 		// Loading Plugins.
 		for (int i = 0; i < iNumPieces; i++)

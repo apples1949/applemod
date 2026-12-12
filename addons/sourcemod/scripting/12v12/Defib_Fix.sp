@@ -75,28 +75,48 @@ public void OnPluginStart()
 	if(hOnStartAction == null)
 		SetFailState("Failed to make hook for 'CItemDefibrillator::OnStartAction'");
 	
-	Handle hDetour;
-	hDetour = DHookCreateFromConf(hGamedata, "CTerrorPlayer::GetPlayerByCharacter");
-	if(!hDetour)
+	Handle hGetPlayerByCharacterDetour;
+	hGetPlayerByCharacterDetour = DHookCreateFromConf(hGamedata, "CTerrorPlayer::GetPlayerByCharacter");
+	if(!hGetPlayerByCharacterDetour)
 		SetFailState("Failed to find 'CTerrorPlayer::GetPlayerByCharacter' signature");
 	
-	if(!DHookEnableDetour(hDetour, false, GetPlayerByCharacter))
+	if(!DHookEnableDetour(hGetPlayerByCharacterDetour, false, GetPlayerByCharacter))
 		SetFailState("Failed to detour 'CTerrorPlayer::GetPlayerByCharacter'");
 	
-	hDetour = DHookCreateFromConf(hGamedata, "CSurvivorDeathModel::Create");
-	if(!hDetour)
+	Handle hDeathModelDetour;
+	hDeathModelDetour = DHookCreateFromConf(hGamedata, "CSurvivorDeathModel::Create");
+	if(!hDeathModelDetour)
 		SetFailState("Failed to find 'CSurvivorDeathModel::Create' signature");
 	
-	if(!DHookEnableDetour(hDetour, false, DeathModelCreatePre))
+	if(!DHookEnableDetour(hDeathModelDetour, false, DeathModelCreatePre))
 		SetFailState("Failed to detour 'CSurvivorDeathModel::Create'");
 	
-	if(!DHookEnableDetour(hDetour, true, DeathModelCreatePost))
+	if(!DHookEnableDetour(hDeathModelDetour, true, DeathModelCreatePost))
 		SetFailState("Failed to detour 'CSurvivorDeathModel::Create'");
 	
-	delete hDetour;      // PR#9：hDetour 是局部变量，启用完必须释放，否则每张图/每次换图重载都漏一个句柄
+	// 两个 detour 句柄必须分别释放，否则每张图/每次换图重载都会漏句柄。
+	delete hGetPlayerByCharacterDetour;
+	delete hDeathModelDetour;
 	delete hGamedata;
 	
 	CreateConVar("defib_fix_version", PLUGIN_VERSION, "", FCVAR_NOTIFY|FCVAR_DONTRECORD);
+
+	// 晚加载 / 重载时 OnEntityCreated 不会补发，扫描已存在的除颤器补挂 hook。
+	int entity = -1;
+	while((entity = FindEntityByClassname(entity, "weapon_defibrillator")) != -1)
+	{
+		HookDefibEntity(entity);
+	}
+}
+
+void HookDefibEntity(int iEntity)
+{
+	if(iEntity <= 0 || !IsValidEntity(iEntity))
+		return;
+
+	DHookEntity(hOnActionComplete, false, iEntity, _, OnActionCompletePre);
+	DHookEntity(hOnActionComplete, true, iEntity, _, OnActionCompletePost);
+	DHookEntity(hOnStartAction, false, iEntity, _, OnStartActionPre);
 }
 
 public void OnEntityCreated(int iEntity, const char[] sClassname)
@@ -104,9 +124,7 @@ public void OnEntityCreated(int iEntity, const char[] sClassname)
 	if(sClassname[0] != 'w' || !StrEqual(sClassname, "weapon_defibrillator", false))
 	 	return;
 	
-	DHookEntity(hOnActionComplete, false, iEntity, _, OnActionCompletePre);
-	DHookEntity(hOnActionComplete, true, iEntity, _, OnActionCompletePost);
-	DHookEntity(hOnStartAction, false, iEntity, _, OnStartActionPre);
+	HookDefibEntity(iEntity);
 }
 
 public MRESReturn OnActionCompletePre(Handle hReturn, Handle hParams)

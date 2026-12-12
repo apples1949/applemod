@@ -295,6 +295,7 @@ Action Event_PlayerSpawn(Handle event, const char[] name, bool dontBroadcast)
 		{
 			g_bBoomerHitSomebody[client] = false;
 			g_iBoomerGotShoved[client]	 = 0;
+			g_iBoomerVomitHits[client]	 = 0;	// 新一任玩家/新一轮喷吐, 不继承上一任的计数
 		}
 		case ZC_SMOKER:
 		{
@@ -1228,8 +1229,39 @@ public void OnEntityDestroyed(int entity)
 	int rock_array[3];
 	if (GetTrieArray(g_hRockTrie, witch_key, rock_array, sizeof(rock_array)))
 	{
-		// tank rock
-		CreateTimer(ROCK_CHECK_TIME, Timer_CheckRockSkeet, entity);
+		// tank rock: 快照当时的数据, 计时器只用 entref + userid, 不再碰原始实体/玩家索引
+		DataPack pack;
+		Handle timer = CreateDataTimer(ROCK_CHECK_TIME, Timer_CheckRockSkeet, pack, TIMER_FLAG_NO_MAPCHANGE);
+		if (timer != null)
+		{
+			pack.WriteCell(EntIndexToEntRef(entity));
+
+			int tankUserId = 0;
+			int tank = rock_array[rckTank];
+			if (tank > 0 && tank <= MaxClients && IsClientConnected(tank))
+				tankUserId = GetClientUserId(tank);
+			pack.WriteCell(tankUserId);
+
+			int skeeterUserId = 0;
+			int skeeter = rock_array[rckSkeeter];
+			if (skeeter > 0 && skeeter <= MaxClients && IsClientConnected(skeeter))
+				skeeterUserId = GetClientUserId(skeeter);
+			pack.WriteCell(skeeterUserId);
+
+			pack.WriteCell(rock_array[rckDamage]);
+		}
+		else
+		{
+			delete pack;
+		}
+
+		RemoveFromTrie(g_hRockTrie, witch_key);
+		for (int i = 1; i <= MaxClients; i++)
+		{
+			if (g_iTankRock[i] == entity)
+				g_iTankRock[i] = 0;
+		}
+
 		SDKUnhook(entity, SDKHook_TraceAttack, TraceAttack_Rock);
 		return;
 	}
@@ -1239,34 +1271,84 @@ public void OnEntityDestroyed(int entity)
 	{
 		// witch
 		//  delayed deletion, to avoid potential problems with crowns not detecting
-		CreateTimer(WITCH_DELETE_TIME, Timer_WitchKeyDelete, entity);
+		//  延迟任务只保存 key 字符串快照, 不再把可能被复用的实体索引交给回调
+		DataPack pack;
+		Handle timer = CreateDataTimer(WITCH_DELETE_TIME, Timer_WitchKeyDelete, pack, TIMER_FLAG_NO_MAPCHANGE);
+		if (timer != null)
+		{
+			pack.WriteString(witch_key);
+			// 同时快照 trie 内容: 若 0.15 秒内实体槽位被新实体复用并写入同 key,
+			// 数组不同就不删除, 避免误删新女巫/新实体的追踪数据
+			pack.WriteCellArray(witch_array, MAXPLAYERS + DMGARRAYEXT);
+		}
+		else
+		{
+			delete pack;
+		}
+
 		SDKUnhook(entity, SDKHook_OnTakeDamagePost, OnTakeDamagePost_Witch);
 		return;
 	}
 }
 
-Action Timer_WitchKeyDelete(Handle timer, any witch)
+Action Timer_WitchKeyDelete(Handle timer, DataPack pack)
 {
 	char witch_key[10];
-	FormatEx(witch_key, sizeof(witch_key), "%x", witch);
+	int	 snapshot[MAXPLAYERS + DMGARRAYEXT];
+	int	 current[MAXPLAYERS + DMGARRAYEXT];
+
+	// CreateDataTimer 留下的写游标在 DataPack 末尾, 读取前必须复位.
+	pack.Reset();
+	pack.ReadString(witch_key, sizeof(witch_key));
+	pack.ReadCellArray(snapshot, sizeof(snapshot));
+
+	if (!GetTrieArray(g_hWitchTrie, witch_key, current, sizeof(current)))
+	{
+		return Plugin_Continue;
+	}
+
+	// 内容被改动过 => 该 key 已被新实体重新使用, 不能删除
+	for (int i = 0; i < sizeof(snapshot); i++)
+	{
+		if (snapshot[i] != current[i])
+		{
+			return Plugin_Continue;
+		}
+	}
+
 	RemoveFromTrie(g_hWitchTrie, witch_key);
 	return Plugin_Continue;
 }
 
-Action Timer_CheckRockSkeet(Handle timer, any rock)
+Action Timer_CheckRockSkeet(Handle timer, DataPack pack)
 {
-	int	 rock_array[3];
-	char rock_key[10];
-	FormatEx(rock_key, sizeof(rock_key), "%x", rock);
+	pack.Reset();
+	int rockRef = pack.ReadCell();
+	int tankUserId = pack.ReadCell();
+	int skeeterUserId = pack.ReadCell();
+	int damage = pack.ReadCell();
 
-	if (!GetTrieArray(g_hRockTrie, rock_key, rock_array, sizeof(rock_array)))
+	// 快照对应的 rock 已经销毁; 只有该槽位确实被一个存活实体占用时才放弃处理
+	int rock = EntRefToEntIndex(rockRef);
+	if (rock > 0 && IsValidEntity(rock))
+	{
 		return Plugin_Continue;
+	}
 
-	RemoveFromTrie(g_hRockTrie, rock_key);
+	int skeeter = GetClientOfUserId(skeeterUserId);
+	if (damage <= 0 || skeeter <= 0 || skeeter > MaxClients || !IsClientConnected(skeeter) || !IsClientInGame(skeeter))
+	{
+		return Plugin_Continue;
+	}
+
+	int tank = GetClientOfUserId(tankUserId);
+	if (tank <= 0 || tank > MaxClients || !IsClientConnected(tank) || !IsClientInGame(tank))
+	{
+		tank = 0;
+	}
 
 	// if rock didn't hit anyone / didn't touch anything, it was shot
-	if (rock_array[rckDamage] > 0)
-		HandleRockSkeeted(rock_array[rckSkeeter], rock_array[rckTank]);
+	HandleRockSkeeted(skeeter, tank);
 
 	return Plugin_Continue;
 }
@@ -1287,8 +1369,13 @@ Action Event_PlayerBoomed(Handle event, const char[] name, bool dontBroadcast)
 		{
 			// count amount of booms
 			if (!g_iBoomerVomitHits[attacker])
-				// check for boom count later
-				CreateTimer(VOMIT_DURATION_TIME, Timer_BoomVomitCheck, attacker, TIMER_FLAG_NO_MAPCHANGE);
+			{
+				// check for boom count later; 只传 userid, 断线/换人后回调会自行放弃
+				if (attacker > 0 && attacker <= MaxClients && IsClientConnected(attacker))
+				{
+					CreateTimer(VOMIT_DURATION_TIME, Timer_BoomVomitCheck, GetClientUserId(attacker), TIMER_FLAG_NO_MAPCHANGE);
+				}
+			}
 
 			g_iBoomerVomitHits[attacker]++;
 		}
@@ -1297,8 +1384,14 @@ Action Event_PlayerBoomed(Handle event, const char[] name, bool dontBroadcast)
 }
 
 // check how many booms landed
-Action Timer_BoomVomitCheck(Handle timer, any client)
+Action Timer_BoomVomitCheck(Handle timer, any userId)
 {
+	int client = GetClientOfUserId(userId);
+	if (client <= 0 || client > MaxClients || !IsClientConnected(client) || !IsClientInGame(client))
+	{
+		return Plugin_Continue;
+	}
+
 	HandleVomitLanded(client, g_iBoomerVomitHits[client]);
 	g_iBoomerVomitHits[client] = 0;
 	return Plugin_Continue;
@@ -1342,14 +1435,41 @@ Action Event_WitchKilled(Handle event, const char[] name, bool dontBroadcast)
 	if (!IsValidSurvivor(attacker))
 		return Plugin_Continue;
 
+	// 关键: 不把 attacker / witch 的原始索引交给延迟回调
+	int attackerUserId = 0;
+	if (attacker > 0 && attacker <= MaxClients && IsClientConnected(attacker))
+	{
+		attackerUserId = GetClientUserId(attacker);
+	}
+	else
+	{
+		return Plugin_Continue;
+	}
+
 	bool   bOneShot = GetEventBool(event, "oneshot");
 
+	char witch_key[10];
+	FormatEx(witch_key, sizeof(witch_key), "%x", witch);
+	int witch_dmg_array[MAXPLAYERS + DMGARRAYEXT];
+	if (!GetTrieArray(g_hWitchTrie, witch_key, witch_dmg_array, MAXPLAYERS + DMGARRAYEXT))
+	{
+		// 没有追踪数据时不做无意义的延迟检查
+		return Plugin_Continue;
+	}
+
 	// is it a crown / drawcrown?
-	Handle pack		= CreateDataPack();
-	WritePackCell(pack, attacker);
-	WritePackCell(pack, witch);
-	WritePackCell(pack, (bOneShot) ? 1 : 0);
-	CreateTimer(WITCH_CHECK_TIME, Timer_CheckWitchCrown, pack);
+	DataPack pack;
+	Handle timer = CreateDataTimer(WITCH_CHECK_TIME, Timer_CheckWitchCrown, pack, TIMER_FLAG_NO_MAPCHANGE);
+	if (timer == null)
+	{
+		delete pack;
+		return Plugin_Continue;
+	}
+
+	pack.WriteCell(attackerUserId);
+	pack.WriteCell((bOneShot) ? 1 : 0);
+	pack.WriteCell(EntIndexToEntRef(witch));
+	pack.WriteCellArray(witch_dmg_array, MAXPLAYERS + DMGARRAYEXT);
 
 	return Plugin_Continue;
 }
@@ -1460,29 +1580,34 @@ void OnTakeDamagePost_Witch(int victim, int attacker, int inflictor, float damag
 	}
 }
 
-Action Timer_CheckWitchCrown(Handle timer, Handle pack)
+Action Timer_CheckWitchCrown(Handle timer, DataPack pack)
 {
-	ResetPack(pack);
-	int	 attacker = ReadPackCell(pack);
-	int	 witch	  = ReadPackCell(pack);
-	bool bOneShot = view_as<bool>(ReadPackCell(pack));
-	CloseHandle(pack);
+	pack.Reset();
+	int	 attackerUserId = pack.ReadCell();
+	bool bOneShot		= pack.ReadCell() != 0;
+	int	 witchRef		= pack.ReadCell();
+	int	 witch_dmg_array[MAXPLAYERS + DMGARRAYEXT];
+	pack.ReadCellArray(witch_dmg_array, sizeof(witch_dmg_array));
 
-	CheckWitchCrown(witch, attacker, bOneShot);
+	int attacker = GetClientOfUserId(attackerUserId);
+	if (attacker <= 0 || attacker > MaxClients || !IsClientConnected(attacker) || !IsClientInGame(attacker) || !IsValidSurvivor(attacker))
+	{
+		return Plugin_Continue;
+	}
+
+	// 实体已销毁时 EntRefToEntIndex 返回 INVALID_ENT_REFERENCE; 仅用于调试输出
+	int witch = EntRefToEntIndex(witchRef);
+	if (witch == INVALID_ENT_REFERENCE)
+	{
+		witch = 0;
+	}
+
+	CheckWitchCrown(attacker, witch_dmg_array, bOneShot, witch);
 	return Plugin_Continue;
 }
 
-void CheckWitchCrown(int witch, int attacker, bool bOneShot = false)
+void CheckWitchCrown(int attacker, int[] witch_dmg_array, bool bOneShot = false, int witch = 0)
 {
-	char witch_key[10];
-	FormatEx(witch_key, sizeof(witch_key), "%x", witch);
-	int witch_dmg_array[MAXPLAYERS + DMGARRAYEXT];
-	if (!GetTrieArray(g_hWitchTrie, witch_key, witch_dmg_array, MAXPLAYERS + DMGARRAYEXT))
-	{
-		PrintDebug("Witch Crown Check: Error: Trie entry missing (entity: %i, oneshot: %i)", witch, bOneShot);
-		return;
-	}
-
 	int chipDamage	 = 0;
 	int iWitchHealth = g_cvarWitchHealth.IntValue;
 
@@ -1600,7 +1725,13 @@ Action TraceAttack_Rock(int victim, int& attacker, int& inflictor, float& damage
 		char rock_key[10];
 		int	 rock_array[3];
 		FormatEx(rock_key, sizeof(rock_key), "%x", victim);
-		GetTrieArray(g_hRockTrie, rock_key, rock_array, sizeof(rock_array));
+
+		// 岩石销毁时已经取走快照并移除了 trie 项; 不要再凭空写回一条垃圾数据
+		if (!GetTrieArray(g_hRockTrie, rock_key, rock_array, sizeof(rock_array)))
+		{
+			return Plugin_Continue;
+		}
+
 		rock_array[rckDamage] += RoundToFloor(damage);
 		rock_array[rckSkeeter] = attacker;
 		SetTrieArray(g_hRockTrie, rock_key, rock_array, sizeof(rock_array), true);
@@ -1614,6 +1745,14 @@ void OnTouch_Rock(int entity)
 	char rock_key[10];
 	FormatEx(rock_key, sizeof(rock_key), "%x", entity);
 	int rock_array[3];
+
+	// trie 项已被销毁流程取走时不要重新创建
+	if (!GetTrieArray(g_hRockTrie, rock_key, rock_array, sizeof(rock_array)))
+	{
+		SDKUnhook(entity, SDKHook_Touch, OnTouch_Rock);
+		return;
+	}
+
 	rock_array[rckDamage] = -1;
 	SetTrieArray(g_hRockTrie, rock_key, rock_array, sizeof(rock_array), true);
 

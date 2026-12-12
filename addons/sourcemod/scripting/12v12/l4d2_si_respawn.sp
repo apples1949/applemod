@@ -29,6 +29,15 @@
  *	  5) 进 ghost / 复活 / 掉线 / 换队 / 换图 / 回合起止 都清理状态
  *
  *	l4d2_sirespawn_debug 默认 0 = 完全静默；设 1 才用 LogMessage 记日志。
+ *
+ *	v1.2.0 新增 l4d2_sirespawn_mode：
+ *	  1 = 旧口径（基准 + 缺人/倒地/死亡加减），默认；
+ *	  2 = 按"所有生还者血量百分比"算：每名存活生还者取 min(实血+虚血, 100)/100，
+ *	      倒地与死亡计 0，总百分比 = 合计 / (生还者人数上限 × 100)；
+ *	      时长 = base_min + (1 - 百分比) × (人数上限×2 - base_min)，
+ *	      即全满血 = base_min，全灭 = 人数上限×2（8v8/12v12 分别 16/24 秒）。
+ *	  同时导出 native int L4D2_SIRespawn_GetCurrentDelay()，供 sihud 显示当前复活秒数
+ *	  （四舍五入到整秒；插件未启用/被禁用时返回 -1）。
  */
 
 #pragma semicolon 1
@@ -37,12 +46,15 @@
 #include <sourcemod>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION "1.1.0"
+#define PLUGIN_VERSION "1.2.0"
 
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
 
 #define SAFETY_MAX_RETRY 10
+
+#define RESPAWN_MODE_CLASSIC 1
+#define RESPAWN_MODE_HEALTH  2
 
 ConVar g_hEnable;
 ConVar g_hBaseMin;
@@ -54,6 +66,7 @@ ConVar g_hPerDead;
 ConVar g_hCountAI;
 ConVar g_hMinValue;
 ConVar g_hDebug;
+ConVar g_hMode;
 
 int    g_iBase;
 float  g_fGhostAt[MAXPLAYERS + 1];
@@ -79,7 +92,22 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	if (GetEngineVersion() != Engine_Left4Dead2)
 		return APLRes_SilentFailure;
 
+	CreateNative("L4D2_SIRespawn_GetCurrentDelay", Native_GetCurrentDelay);
+
 	return APLRes_Success;
+}
+
+/**
+ * native int L4D2_SIRespawn_GetCurrentDelay()
+ * 返回按当前场上状态算出的特感复活秒数（四舍五入到整秒）；插件被禁用时返回 -1。
+ * 只读，不改变任何计时器，供 sihud 之类的面板显示用。
+ */
+public any Native_GetCurrentDelay(Handle plugin, int numParams)
+{
+	if (g_hEnable == null || !g_hEnable.BoolValue)
+		return -1;
+
+	return RoundToNearest(ComputeDelay());
 }
 
 public void OnPluginStart()
@@ -94,6 +122,7 @@ public void OnPluginStart()
 	g_hCountAI     = CreateConVar("l4d2_sirespawn_count_ai", "0", "0=只统计真人玩家（AI 不计入人数、也不接管 AI 的复活）；1=AI 一起统计并一并接管", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hMinValue    = CreateConVar("l4d2_sirespawn_min", "5.0", "计算结果下限（秒）。无论如何调整都不会低于这个值", FCVAR_NOTIFY, true, 0.0, true, 120.0);
 	g_hDebug       = CreateConVar("l4d2_sirespawn_debug", "0", "0=不输出日志（默认）；1=用 LogMessage 记录基准重算/计时启动/实际放行/被跳过及原因", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hMode        = CreateConVar("l4d2_sirespawn_mode", "1", "复活时长算法: 1=按人数/倒地/死亡调整(默认); 2=按生还者血量百分比(倒地与死亡计0, 时长在 base_min 到 生还者人数上限×2 之间线性变化)", FCVAR_NOTIFY, true, 1.0, true, 2.0);
 
 	// ghost_spawn_time 才是引擎真正设定鬼魂倒计时的时机，必须挂 Pre 才能改写 spawntime
 	HookEvent("ghost_spawn_time", Event_GhostSpawnTime, EventHookMode_Pre);
@@ -291,6 +320,9 @@ void ApplyGhostDelay(int client, float fDelay, const char[] source)
 
 float ComputeDelay()
 {
+	if (g_hMode != null && g_hMode.IntValue == RESPAWN_MODE_HEALTH)
+		return ComputeHealthDelay();
+
 	bool bAI = g_hCountAI.BoolValue;
 
 	int iInfected = 0;
@@ -343,6 +375,81 @@ float ComputeDelay()
 		fValue, bClamped ? "（已截到下限）" : "");
 
 	return fValue;
+}
+
+/**
+ * 模式 2：按所有生还者的血量百分比算复活时长。
+ *   每名存活生还者计 min(实血 + 虚血, 100) / 100；倒地、死亡、空缺名额都计 0。
+ *   总百分比 = 合计 / (生还者人数上限 × 100)，夹到 [0, 1]。
+ *   时长 = base_min + (1 - 百分比) × (人数上限×2 - base_min)
+ *        = 满血 base_min 秒，全灭 人数上限×2 秒；人数上限×2 不大于 base_min 时恒为 base_min。
+ */
+float ComputeHealthDelay()
+{
+	int iLimit = GetSurvivorLimit();
+	float fInit = float(g_hBaseMin.IntValue);
+	float fMax  = float(iLimit) * 2.0;
+	if (fMax < fInit)
+		fMax = fInit;
+
+	float fSum = 0.0;
+	int iCounted = 0;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_SURVIVOR)
+			continue;
+
+		// 倒地 / 死亡都不算血量（倒地的人还活着但血量口径按 0）
+		if (!IsPlayerAlive(i) || GetEntProp(i, Prop_Send, "m_isIncapacitated") != 0)
+			continue;
+
+		float fHp = float(GetClientHealth(i));
+		if (HasEntProp(i, Prop_Send, "m_healthBuffer"))
+			fHp += GetEntPropFloat(i, Prop_Send, "m_healthBuffer");
+		if (fHp > 100.0)
+			fHp = 100.0;
+		if (fHp < 0.0)
+			fHp = 0.0;
+
+		fSum += fHp;
+		iCounted++;
+	}
+
+	float fPercent = 0.0;
+	if (iLimit > 0)
+		fPercent = fSum / (float(iLimit) * 100.0);
+	if (fPercent > 1.0)
+		fPercent = 1.0;
+	if (fPercent < 0.0)
+		fPercent = 0.0;
+
+	float fValue = fInit + (1.0 - fPercent) * (fMax - fInit);
+	if (fValue < fInit)
+		fValue = fInit;
+	if (fValue > fMax)
+		fValue = fMax;
+
+	LogDbg("血量模式算时长：生还者 %d 人合计 %.0f / 上限 %d×100 = %.1f%% → %.1f 秒（[%.0f, %.0f]）",
+		iCounted, fSum, iLimit, fPercent * 100.0, fValue, fInit, fMax);
+
+	return fValue;
+}
+
+/**
+ * 生还者人数上限：优先读本服配置的 l4d_survivor_limit（superversus 会创建/同步它），
+ * 读不到时退回引擎的 survivor_limit，再退不到就用 4。
+ */
+int GetSurvivorLimit()
+{
+	ConVar cv = FindConVar("l4d_survivor_limit");
+	if (cv != null && cv.IntValue > 0)
+		return cv.IntValue;
+
+	cv = FindConVar("survivor_limit");
+	if (cv != null && cv.IntValue > 0)
+		return cv.IntValue;
+
+	return 4;
 }
 
 void PickBase()

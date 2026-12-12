@@ -112,6 +112,11 @@ bool bSpecHudHintShown[MAXPLAYERS+1], bTankHudHintShown[MAXPLAYERS+1];
 // 本回合坦克事件（刷出 / 接管）已经把 tankhud 强制关掉了：只用于"掉线把槽位重置回开"那一处，
 // 见 Event_PlayerTeam / Native_TankHudDisable。每回合开始清掉。
 bool g_bTankHudForceOff = false;
+// 逐人标记：这个人的 tankhud 是"被 sihud 插件关掉的"（不是玩家自己 !tankhud 关的）。
+//   · Native_TankHudEnable（他成为坦克时）只还原这类，玩家自己的选择不动；
+//   · 每回合开始把这类还原成开，否则上一回合被关掉的人这一整局都看不到坦克面板
+//     （玩家反馈的"克菜单直接显示不出来"）。
+bool bTankHudForceDisabled[MAXPLAYERS+1];
 
 // Tank real-time alive tracking
 float g_fTankAliveTimestamp = 0.0;	// game time when that tank became alive
@@ -130,6 +135,7 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 {
 	RegPluginLibrary("spechud_appledmod");
 	CreateNative("SpecHud_TankHudDisable", Native_TankHudDisable);
+	CreateNative("SpecHud_TankHudEnable", Native_TankHudEnable);
 	return APLRes_Success;
 }
 
@@ -486,6 +492,16 @@ void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 
 	// 新回合：坦克事件带下来的"tankhud 已强制关闭"标记作废（见 Native_TankHudDisable）
 	g_bTankHudForceOff = false;
+
+	// 上一回合被 sihud 关掉 tankhud 的人在这里还原；玩家自己 !tankhud 关掉的不动
+	for (int i = 1; i <= MaxClients; ++i)
+	{
+		if (bTankHudForceDisabled[i])
+		{
+			bTankHudActive[i] = true;
+			bTankHudForceDisabled[i] = false;
+		}
+	}
 }
 
 void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
@@ -609,6 +625,7 @@ Action ToggleTankHudCmd(int client, int args)
 		return Plugin_Handled;
 	
 	bTankHudActive[client] = !bTankHudActive[client];
+	bTankHudForceDisabled[client] = false;	// 玩家自己切过 = 之后按他的选择，不再算"插件关的"
 
 	if (bTankHudActive[client])
 		CPrintToChat(client, "<{olive}HUD{default}> 坦克HUD现在为 {blue}开启{default}");
@@ -649,12 +666,52 @@ any Native_TankHudDisable(Handle plugin, int numParams)
 	return 0;
 }
 
+// 重新打开 tankhud：client = 0 → 所有玩家；client > 0 → 指定玩家。
+//   sihud 只在"坦克刷出 / 被接管"时关掉其他人的坦克面板，而同一个人可能先以"非坦克"身份
+//   被关掉，本回合又成为坦克 —— 那时必须把这个面板重新打开，否则他整局都看不到坦克面板
+//   （玩家反馈："克菜单直接显示不出来"）。这里只把开关置回"开"，玩家自己的 !tankhud 语义不变。
+//   g_bTankHudForceOff 只是"掉线重置槽位"用的标记，显式点名开某人不看它。
+any Native_TankHudEnable(Handle plugin, int numParams)
+{
+	int client = GetNativeCell(1);
+
+	if (client <= 0)
+	{
+		for (int i = 1; i <= MaxClients; ++i)
+		{
+			TankHud_EnableOne(i);
+		}
+		return 0;
+	}
+
+	return TankHud_EnableOne(client);
+}
+
+// 把"被插件关掉的"tankhud 还原成开；玩家自己 !tankhud 关掉的不动（尊重玩家选择）。
+// 返回这名玩家此刻坦克面板是不是开着的（spechud 的 HudDrawTimer 会给他发坦克面板）。
+bool TankHud_EnableOne(int client)
+{
+	if (client <= 0 || client > MaxClients) return false;
+	if (!IsClientInGame(client) || IsFakeClient(client)) return false;
+
+	if (bTankHudForceDisabled[client])
+	{
+		bTankHudActive[client] = true;
+		bTankHudForceDisabled[client] = false;
+	}
+
+	return bTankHudActive[client];
+}
+
 void TankHud_Disable(int client)
 {
 	if (client <= 0 || client > MaxClients || !IsClientInGame(client)) return;
 
 	bool bWasActive = bTankHudActive[client];
 	bTankHudActive[client] = false;
+	// 只有"本来是开着的、被我们关掉"才记成插件关的：本来就是他 !tankhud 关掉的，
+	// 不能算在我们头上，否则他成为坦克 / 新回合时会被强行打开（覆盖玩家自己的选择）。
+	if (bWasActive) bTankHudForceDisabled[client] = true;
 	if (!bWasActive) return;						// 本来就没开，屏幕上不会有坦克面板
 
 	// 只有"屏幕上那块确实是坦克面板"的人才顶屏（同一块聊天面板位置，顶错会打掉别的面板）：

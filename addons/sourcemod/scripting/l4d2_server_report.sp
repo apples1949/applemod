@@ -55,6 +55,8 @@
 #define FMT_INFO    "\x04[server]\x01 %s"
 #define MAX_SERVERS         32
 #define HOSTNAME_CONFIG     "configs/hostname/l4d2_hostname.txt"
+#define SERVERS_COOLDOWN    15.0    // !servers 每名玩家的查询冷却(秒)；服务器控制台不受限
+#define SERVERS_GLOBAL_COOLDOWN 10.0 // 玩家触发的 !servers 全局冷却(秒)，防止多人轮流刷 32 路 UDP 查询
 
 // ---- A2S_INFO 相关常量 ----
 #define A2S_INFO_QUERY      "\xFF\xFF\xFF\xFFTSource Engine Query\0"
@@ -128,6 +130,10 @@ bool g_bConfigParseLogged;
 
 char g_sConfigPath[PLATFORM_MAX_PATH];
 
+// ---------------- !servers 冷却 ----------------
+float g_fServersLastUse[MAXPLAYERS+1];  // 每客户端冷却
+float g_fServersGlobalLastUse;           // 玩家触发的全局冷却(服务器控制台/定时播报不受限)
+
 public Plugin myinfo =
 {
 	name = "L4D2 Server Report",
@@ -171,7 +177,18 @@ public void OnPluginStart()
 
 public void OnMapStart()
 {
+	// 换图后清空 !servers 冷却，避免沿用上一张图的最后查询时间.
+	for (int i = 1; i <= MaxClients; i++)
+		g_fServersLastUse[i] = 0.0;
+	g_fServersGlobalLastUse = 0.0;
+
 	RestartReportTimer();
+}
+
+public void OnClientDisconnect(int client)
+{
+	// 槽位会被复用：断开时清掉，防止下一个玩家继承冷却.
+	g_fServersLastUse[client] = 0.0;
 }
 
 public void OnMapEnd()
@@ -233,9 +250,39 @@ public Action Timer_Round(Handle timer)
 public Action Cmd_Servers(int client, int args)
 {
 	if (client == 0)
+	{
+		// 服务器控制台/RCON 不受冷却限制.
 		StartBatch(BATCH_CONSOLE, 0);
-	else
-		StartBatch(BATCH_CLIENT, GetClientUserId(client));
+		return Plugin_Handled;
+	}
+
+	// 已经有一轮查询在跑(定时播报/控制台/别的玩家触发)：提示等待，且不消耗玩家冷却.
+	if (g_bBatchActive)
+	{
+		PrintToChat(client, "\x04[server]\x01 正在查询中，请稍候.");
+		return Plugin_Handled;
+	}
+
+	float fNow = GetEngineTime();
+
+	// 玩家触发的全局冷却：防止 12v12 里多人轮流按 !servers，每 2 秒刷一轮 32 路 UDP 查询.
+	if (g_fServersGlobalLastUse != 0.0 && fNow - g_fServersGlobalLastUse < SERVERS_GLOBAL_COOLDOWN)
+	{
+		int iWait = RoundToCeil(SERVERS_GLOBAL_COOLDOWN - (fNow - g_fServersGlobalLastUse));
+		PrintToChat(client, "\x04[server]\x01 服务器查询刚执行过，请等待 \x03%d\x01 秒后再试.", iWait);
+		return Plugin_Handled;
+	}
+
+	if (g_fServersLastUse[client] != 0.0 && fNow - g_fServersLastUse[client] < SERVERS_COOLDOWN)
+	{
+		int iWait = RoundToCeil(SERVERS_COOLDOWN - (fNow - g_fServersLastUse[client]));
+		PrintToChat(client, "\x04[server]\x01 查询太频繁，请等待 \x03%d\x01 秒后再试.", iWait);
+		return Plugin_Handled;
+	}
+
+	g_fServersLastUse[client] = fNow;
+	g_fServersGlobalLastUse = fNow;
+	StartBatch(BATCH_CLIENT, GetClientUserId(client));
 
 	return Plugin_Handled;
 }

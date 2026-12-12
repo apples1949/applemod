@@ -9,11 +9,36 @@ public Plugin myinfo =
 
 
 ConVar kickloadstuckers_duration;
+ConVar kickloadstuckers_exempt_steamids;
 Handle playertimers[MAXPLAYERS+1];
 
-// 豁免：同名（暖服机器人）或同 SteamID64 的玩家不会被因连接超时自动踢出
-#define KICKLOADING_EXEMPT_NAME "暖服机器人"
-#define KICKLOADING_EXEMPT_STEAMID64 "76561198760610101"
+// 豁免：只有认证后的 SteamID64 匹配 kickloadstuckers_exempt_steamids 的玩家
+// 才不会因连接超时被自动踢出。显示名称可被任意玩家伪造，因此不再按名称豁免。
+bool IsExemptSteamId(int client)
+{
+	char sList[1024];
+	kickloadstuckers_exempt_steamids.GetString(sList, sizeof(sList));
+	TrimString(sList);
+
+	if (sList[0] == '\0')
+		return false;
+
+	char sSteamId[32];
+	if (!GetClientAuthId(client, AuthId_SteamID64, sSteamId, sizeof(sSteamId), true))
+		return false;
+
+	char sEntries[64][32];
+	int iCount = ExplodeString(sList, ",", sEntries, sizeof(sEntries), sizeof(sEntries[]));
+
+	for (int i = 0; i < iCount; i++)
+	{
+		TrimString(sEntries[i]);
+		if (sEntries[i][0] != '\0' && StrEqual(sEntries[i], sSteamId, false))
+			return true;
+	}
+
+	return false;
+}
 
 public void OnPluginStart()
 {
@@ -21,6 +46,7 @@ public void OnPluginStart()
 
 	RegAdminCmd("sm_kickloading", kickloading, ADMFLAG_KICK, "Kick all players who are connecting into server but are not yet in game.");
 	kickloadstuckers_duration = CreateConVar("kickloadstuckers_duration", "60.0", "Kick player after this many second if they still connecting to server", _, true, 60.0);
+	kickloadstuckers_exempt_steamids = CreateConVar("kickloadstuckers_exempt_steamids", "", "Comma-separated SteamID64s that never get kicked for loading too long (empty = no exemption)", FCVAR_NONE);
 }
 
 
@@ -87,18 +113,9 @@ public void OnClientConnected(int client)
 			return;
 	}
 
-	// 豁免：同名（暖服机器人）或同 SteamID64 的玩家（不会因连接超时被踢出）
-	char name[64];
-	GetClientName(client, name, sizeof(name));
-
-	if(strcmp(name, KICKLOADING_EXEMPT_NAME) == 0)
+	// 豁免：只按认证后的 SteamID64 匹配配置名单（显示名称可伪造，绝不参与豁免判断）
+	if(IsExemptSteamId(client))
 		return;
-
-	if(GetClientAuthId(client, AuthId_SteamID64, steamid, sizeof(steamid)))
-	{
-		if(strcmp(steamid, KICKLOADING_EXEMPT_STEAMID64) == 0)
-			return;
-	}
 
 
 	DataPack pack;
@@ -111,6 +128,17 @@ public void OnClientConnected(int client)
 	//PrintToServer(" - TimerKick created %N", client);
 }
 
+
+public void OnClientAuthorized(int client, const char[] auth)
+{
+	// OnClientConnected 时 SteamID64 可能还没认证完成；授权通过后再查一次名单，
+	// 命中就取消已创建的连接超时计时器（名单只认认证后的 SteamID64）。
+	if(playertimers[client] != null && IsExemptSteamId(client))
+	{
+		delete playertimers[client];
+		playertimers[client] = null;
+	}
+}
 
 public Action TimerKick(Handle timer, DataPack pack)
 {

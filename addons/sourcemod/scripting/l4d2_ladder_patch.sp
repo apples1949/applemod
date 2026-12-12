@@ -71,6 +71,11 @@
 // int g_iOffset;
 // int g_iOS;
 
+Address g_aPatchAddress[2];
+int g_iPatchOffset[2];
+int g_iOriginalBytes[2][5];
+bool g_bPatchApplied[2];
+
 public Plugin myinfo =
 {
 	name = "[L4D2] Ladder Server Crash - Patch Fix",
@@ -91,40 +96,73 @@ public void OnPluginStart()
 	GameData hGameData = LoadGameConfigFile(GAMEDATA);
 	if( hGameData == null ) SetFailState("Failed to load \"%s.txt\" gamedata.", GAMEDATA);
 
-	int byte;
-	int offset;
-	Address patch;
+	char sName[2][32] = { "ChaseVictim::Update", "InfectedFlee::Update" };
+	char sOffset[2][32] = { "Patch_ChaseVictim", "Patch_InfectedFlee" };
+	Address aAddress[2];
+	int iOffset[2];
+	int iBytes[2][5];
+	bool bNeedPatch[2];
 
-	// Patch 1
-	offset = GameConfGetOffset(hGameData, "Patch_ChaseVictim");
-	patch = GameConfGetAddress(hGameData, "ChaseVictim::Update");
-	if( !patch ) SetFailState("Error finding the \"ChaseVictim::Update\" signature.");
-
-	byte = LoadFromAddress(patch + view_as<Address>(offset), NumberType_Int8);
-	if( byte == 0xE8 )
+	// Validate both patch sites before writing either one. A failure here must
+	// leave the server binary untouched (no half-applied patch).
+	for( int site = 0; site < 2; site++ )
 	{
+		iOffset[site] = GameConfGetOffset(hGameData, sOffset[site]);
+		if( iOffset[site] < 0 )
+		{
+			delete hGameData;
+			SetFailState("Error finding the \"%s\" offset.", sOffset[site]);
+		}
+
+		aAddress[site] = GameConfGetAddress(hGameData, sName[site]);
+		if( !aAddress[site] )
+		{
+			delete hGameData;
+			SetFailState("Error finding the \"%s\" signature.", sName[site]);
+		}
+
+		bool bAlreadyPatched = true;
+
 		for( int i = 0; i < 5; i++ )
-			StoreToAddress(patch + view_as<Address>(offset + i), 0x90, NumberType_Int8);
-	}
-	else if( byte != 0x90 )
-	{
-		SetFailState("Error: the \"Patch_ChaseVictim\" offset %d is incorrect.", offset);
+		{
+			iBytes[site][i] = LoadFromAddress(aAddress[site] + view_as<Address>(iOffset[site] + i), NumberType_Int8);
+			if( iBytes[site][i] != 0x90 )
+				bAlreadyPatched = false;
+		}
+
+		if( bAlreadyPatched )
+		{
+			// Some other copy of this patch is already active; do not write and
+			// do not claim ownership of the site (so OnPluginEnd leaves it alone).
+			bNeedPatch[site] = false;
+			continue;
+		}
+
+		if( iBytes[site][0] != 0xE8 )
+		{
+			delete hGameData;
+			SetFailState("Error: the \"%s\" offset %d is incorrect.", sOffset[site], iOffset[site]);
+		}
+
+		bNeedPatch[site] = true;
 	}
 
-	// Patch 2
-	offset = GameConfGetOffset(hGameData, "Patch_InfectedFlee");
-	patch = GameConfGetAddress(hGameData, "InfectedFlee::Update");
-	if( !patch ) SetFailState("Error finding the \"InfectedFlee::Update\" signature.");
-
-	byte = LoadFromAddress(patch + view_as<Address>(offset), NumberType_Int8);
-	if( byte == 0xE8 )
+	// Both sites are valid: save the original bytes and patch them.
+	for( int site = 0; site < 2; site++ )
 	{
+		if( !bNeedPatch[site] )
+			continue;
+
+		g_aPatchAddress[site] = aAddress[site];
+		g_iPatchOffset[site] = iOffset[site];
+
 		for( int i = 0; i < 5; i++ )
-			StoreToAddress(patch + view_as<Address>(offset + i), 0x90, NumberType_Int8);
-	}
-	else if( byte != 0x90 )
-	{
-		SetFailState("Error: the \"Patch_InfectedFlee\" offset %d is incorrect.", offset);
+		{
+			g_iOriginalBytes[site][i] = iBytes[site][i];
+			StoreToAddress(aAddress[site] + view_as<Address>(iOffset[site] + i), 0x90, NumberType_Int8);
+		}
+
+		g_bPatchApplied[site] = true;
 	}
 
 	delete hGameData;
@@ -152,6 +190,23 @@ public void OnPluginStart()
 
 	CheckInitPEB();
 	// */
+}
+
+public void OnPluginEnd()
+{
+	// Restore only the sites this plugin actually wrote to.
+	for( int site = 0; site < 2; site++ )
+	{
+		if( !g_bPatchApplied[site] || !g_aPatchAddress[site] )
+			continue;
+
+		for( int i = 0; i < 5; i++ )
+		{
+			StoreToAddress(g_aPatchAddress[site] + view_as<Address>(g_iPatchOffset[site] + i), g_iOriginalBytes[site][i], NumberType_Int8);
+		}
+
+		g_bPatchApplied[site] = false;
+	}
 }
 
 

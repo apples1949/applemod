@@ -103,6 +103,7 @@ int     g_iMeleeNameCount;
 bool    g_bTableWarned;
 int     g_iRemoved;
 int     g_iWouldRemove;
+Handle  g_hValidateTimer;
 
 public Plugin myinfo =
 {
@@ -129,7 +130,7 @@ public void OnPluginStart()
 
 	BuildMeleeNameList();
 
-	CreateTimer(1.0, Timer_ValidateClients, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+	StartValidateTimer();
 
 	LogMessage("[melee_guard] 已加载 v%s，本图已注册近战脚本 %d 个（容量 %d）",
 		PLUGIN_VERSION, g_iMeleeNameCount, MELEE_NAME_CAP);
@@ -141,6 +142,39 @@ public void OnMapStart()
 	g_iWouldRemove = 0;
 	g_bTableWarned = false;
 	BuildMeleeNameList();
+
+	// TIMER_FLAG_NO_MAPCHANGE 的 timer 在换图时会被清掉；必须在新地图重新启动，
+	// 否则周期校验只跑第一张图。OnMapEnd 已把句柄置 null，这里直接启动。
+	StartValidateTimer();
+}
+
+public void OnMapEnd()
+{
+	// 该 timer 带 TIMER_FLAG_NO_MAPCHANGE，换图时已由 SourceMod 自动销毁。
+	// 这里只能清空句柄，不能 delete (会报 Invalid timer handle)。
+	g_hValidateTimer = null;
+}
+
+public void OnPluginEnd()
+{
+	StopValidateTimer();
+}
+
+void StartValidateTimer()
+{
+	if (g_hValidateTimer != null)
+		return;
+
+	g_hValidateTimer = CreateTimer(1.0, Timer_ValidateClients, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+void StopValidateTimer()
+{
+	if (g_hValidateTimer == null)
+		return;
+
+	delete g_hValidateTimer;
+	g_hValidateTimer = null;
 }
 
 public void OnConfigsExecuted()

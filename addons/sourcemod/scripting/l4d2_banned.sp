@@ -145,6 +145,7 @@ TopMenuObject hOtherFeatures = INVALID_TOPMENUOBJECT;
 #define RECONNECT_INTERVAL	30.0
 Handle g_hReconnectTimer = null;
 StringMap g_hPendingBans = null;			// auth -> "分钟|时间戳|原因"
+StringMap g_hPendingInFlight = null;		// pending key -> "1"：已提交异步写库、尚未回调，禁止重复提交
 char g_sPendingPath[PLATFORM_MAX_PATH];
 
 /* banned_user.cfg 几百条 banid 一次性 exec 会触发 Cbuf_AddText: buffer overflow，改成分批下发 */
@@ -243,7 +244,8 @@ public Action Command_BanList(int client, int args)
 	return Plugin_Handled;
 }
 
-/* sm_banlist 的 rcon 版本：按 timestamp 倒序列出前 100 条。 */
+/* sm_banlist 的 rcon 版本：按 timestamp 倒序列出前 100 条。
+ * g_dbSQL 是线程化连接：这里全部使用异步 Query，绝不混用 SQL_Query/SQL_FastQuery。 */
 void PrintBanListToServer()
 {
 	if (g_dbSQL == null)
@@ -252,38 +254,58 @@ void PrintBanListToServer()
 		return;
 	}
 
-	/* 先查总数再查列表：不在同一个连接上同时开着两个未取完的结果集
-	 * （MySQL 驱动下 CALL/多结果集必须先处理完才能发下一条）。 */
-	int iNow = GetTime();
-	int iTotal = -1;
+	g_dbSQL.Query(SQL_PrintBanListCountCallback, "SELECT COUNT(*) FROM l4d2_banned;");
+}
 
-	DBResultSet rsCount = SQL_Query(g_dbSQL, "SELECT COUNT(*) FROM l4d2_banned;");
-	if (rsCount != null && rsCount.FetchRow())
-		iTotal = rsCount.FetchInt(0);
-	delete rsCount;
-
-	DBResultSet rs = SQL_Query(g_dbSQL, "SELECT SteamID, banreason, bantime, timestamp FROM l4d2_banned ORDER BY timestamp DESC LIMIT 100;");
-	if (rs == null)
+void SQL_PrintBanListCountCallback(Database db, DBResultSet results, const char[] error, any data)
+{
+	if (db == null)
 	{
-		char error[1024];
-		SQL_GetError(g_dbSQL, error, sizeof(error));
 		PrintToServer("[l4d2_banned] 查询封禁列表失败: %s", error);
 		return;
 	}
 
-	int iFetched = rs.RowCount;
+	int iTotal = -1;
+	if (results != null && results.FetchRow())
+		iTotal = results.FetchInt(0);
+	else if (results == null)
+		PrintToServer("[l4d2_banned] 查询封禁总数失败: %s", error);
+
+	DataPack hPack = new DataPack();
+	hPack.WriteCell(iTotal);
+	db.Query(SQL_PrintBanListCallback, "SELECT SteamID, banreason, bantime, timestamp FROM l4d2_banned ORDER BY timestamp DESC LIMIT 100;", hPack);
+}
+
+void SQL_PrintBanListCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	int iTotal = -1;
+	if (hPack != null)
+	{
+		hPack.Reset();
+		iTotal = hPack.ReadCell();
+		delete hPack;
+	}
+
+	if (db == null || results == null)
+	{
+		PrintToServer("[l4d2_banned] 查询封禁列表失败: %s", error);
+		return;
+	}
+
+	int iNow = GetTime();
+	int iFetched = results.RowCount;
 	int iShown = 0, iActive = 0;
 
 	PrintToServer("[l4d2_banned] ===== 封禁列表（本页 %d 条，库内共 %d 条）=====",
 		iFetched, (iTotal >= 0) ? iTotal : iFetched);
 
-	while (rs.FetchRow())
+	while (results.FetchRow())
 	{
 		char sAuth[64], sReason[128];
-		rs.FetchString(0, sAuth, sizeof(sAuth));
-		rs.FetchString(1, sReason, sizeof(sReason));
-		int iBanTime = rs.FetchInt(2);
-		int iStamp = rs.FetchInt(3);
+		results.FetchString(0, sAuth, sizeof(sAuth));
+		results.FetchString(1, sReason, sizeof(sReason));
+		int iBanTime = results.FetchInt(2);
+		int iStamp = results.FetchInt(3);
 
 		bool bActive = (iBanTime <= 0) || (iBanTime * 60 + iStamp > iNow);
 		if (bActive)
@@ -299,7 +321,6 @@ void PrintBanListToServer()
 		if (++iShown >= 100)
 			break;
 	}
-	delete rs;
 
 	PrintToServer("[l4d2_banned] ===== 其中仍生效 %d 条 =====", iActive);
 }
@@ -313,9 +334,6 @@ public Action Command_BanDb(int client, int args)
 {
 	char sDriver[32] = "未连接", sProduct[32] = "-", sDbName[128] = "-";
 	float fConnectCost = 0.0;
-	bool bTableOK = true;
-	int iTotal = -1, iLastStamp = 0;
-	char sLastAuth[64] = "", sLastReason[128] = "";
 
 	ReplyBoth(client, "[l4d2_banned] ===== 数据库自检 =====");
 	ReplyBoth(client, "[l4d2_banned] 配置类型(configs/l4d2_banned.cfg): %s", g_bDatabaseType ? "MySQL" : "SQLite");
@@ -341,25 +359,6 @@ public Action Command_BanDb(int client, int args)
 		g_dbSQL = db;
 		ReplyBoth(client, "[l4d2_banned] 连接成功（耗时 %.3f 秒），已恢复全局连接。", fConnectCost);
 		FlushPendingBans();
-	}
-	else
-	{
-		/* 已有连接：发一条轻量查询测一下往返耗时，确认连接没半死。 */
-		float fStart = GetEngineTime();
-		DBResultSet rs = SQL_Query(g_dbSQL, "SELECT 1;");
-		fConnectCost = GetEngineTime() - fStart;
-
-		if (rs != null)
-		{
-			delete rs;
-			ReplyBoth(client, "[l4d2_banned] 连接存活（往返耗时 %.3f 秒）。", fConnectCost);
-		}
-		else
-		{
-			char error[1024];
-			SQL_GetError(g_dbSQL, error, sizeof(error));
-			ReplyBoth(client, "[l4d2_banned] 连接已失效：%s（下次查询起走暂存/重连）", error);
-		}
 	}
 
 	/* 驱动类型 / 库名（不打印账号密码）。 */
@@ -391,95 +390,189 @@ public Action Command_BanDb(int client, int args)
 
 	ReplyBoth(client, "[l4d2_banned] 驱动: %s (%s)；库: %s", sProduct, sDriver, sDbName);
 
-	/* 表结构 + 总条数 + 最近一条。 */
-	DBResultSet rs = SQL_Query(g_dbSQL, "SELECT COUNT(*) AS c FROM l4d2_banned;");
-	if (rs != null && rs.FetchRow())
+	/* 从这里开始全部是异步查询：g_dbSQL 是线程化连接，绝不能再执行同步 SQL_Query。 */
+	g_dbSQL.Query(SQL_BanDbAliveCallback, "SELECT 1;", CreateBanDbPack(client, -1));
+
+	return Plugin_Handled;
+}
+
+/* 自检链路在异步回调之间传递：客户端 UserID + 是否服务器控制台 + 已查到的总条数。
+ * client == 0 用额外一个 bool 标记，避免把 UserID 0 误判成"客户端已断开"。 */
+DataPack CreateBanDbPack(int client, int iTotal)
+{
+	/* 服务器控制台/RCON 的 client 是 0，GetClientUserId(0) 会抛
+	 * "Client index 0 is invalid"；只对真正连接中的客户端取 UserID。 */
+	int iUserId = (client > 0 && client <= MaxClients && IsClientConnected(client)) ? GetClientUserId(client) : 0;
+
+	DataPack hPack = new DataPack();
+	hPack.WriteCell(iUserId);
+	hPack.WriteCell(client == 0);
+	hPack.WriteCell(iTotal);
+	return hPack;
+}
+
+bool ReadBanDbPack(DataPack hPack, int &client, int &iTotal)
+{
+	client = 0;
+	iTotal = -1;
+
+	if (hPack == null)
+		return false;
+
+	hPack.Reset();
+	int iUserId = hPack.ReadCell();
+	bool bConsole = view_as<bool>(hPack.ReadCell());
+	iTotal = hPack.ReadCell();
+	delete hPack;
+
+	if (bConsole)
+		return true;
+
+	client = GetClientOfUserId(iUserId);
+	return (client > 0);
+}
+
+void FinishBanDbCheck(int client, bool bHealthy)
+{
+	ReplyBoth(client, "[l4d2_banned] ===== 自检结束（%s）=====", bHealthy ? "健康" : "异常");
+}
+
+void SQL_BanDbAliveCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	int client, iTotal;
+	if (!ReadBanDbPack(hPack, client, iTotal))
+		return;
+
+	if (db == null || results == null)
 	{
-		iTotal = rs.FetchInt(0);
+		ReplyBoth(client, "[l4d2_banned] 连接已失效：%s（下次查询起走暂存/重连）", error);
+		FinishBanDbCheck(client, false);
+		return;
+	}
+
+	ReplyBoth(client, "[l4d2_banned] 连接存活（异步检查通过）。");
+	db.Query(SQL_BanDbCountCallback, "SELECT COUNT(*) AS c FROM l4d2_banned;", CreateBanDbPack(client, -1));
+}
+
+void SQL_BanDbCountCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	int client, iTotal;
+	if (!ReadBanDbPack(hPack, client, iTotal))
+		return;
+
+	if (db == null || results == null || !results.FetchRow())
+	{
+		ReplyBoth(client, "[l4d2_banned] 表 l4d2_banned 不可用：%s", error);
+		FinishBanDbCheck(client, false);
+		return;
+	}
+
+	iTotal = results.FetchInt(0);
+	ReplyBoth(client, "[l4d2_banned] 总条数: %d", iTotal);
+	db.Query(SQL_BanDbLastCallback, "SELECT SteamID, banreason, bantime, timestamp FROM l4d2_banned ORDER BY timestamp DESC LIMIT 1;", CreateBanDbPack(client, iTotal));
+}
+
+void SQL_BanDbLastCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	int client, iTotal;
+	if (!ReadBanDbPack(hPack, client, iTotal))
+		return;
+
+	if (db == null)
+	{
+		ReplyBoth(client, "[l4d2_banned] 最近一条查询失败：%s", error);
+		FinishBanDbCheck(client, false);
+		return;
+	}
+
+	if (results != null && results.FetchRow())
+	{
+		char sLastAuth[64], sLastReason[128];
+		results.FetchString(0, sLastAuth, sizeof(sLastAuth));
+		results.FetchString(1, sLastReason, sizeof(sLastReason));
+		int iLastStamp = results.FetchInt(3);
+		ReplyBoth(client, "[l4d2_banned] 最近一条: %s | %s | 时长 %d 分钟 | %s",
+			sLastAuth, sLastReason, results.FetchInt(2), GetDateTime(iLastStamp));
 	}
 	else
 	{
-		char error[1024];
-		SQL_GetError(g_dbSQL, error, sizeof(error));
-		bTableOK = false;
-		ReplyBoth(client, "[l4d2_banned] 表 l4d2_banned 不可用：%s", error);
+		ReplyBoth(client, "[l4d2_banned] 最近一条: （表为空）");
+		if (results == null)
+			ReplyBoth(client, "[l4d2_banned] 最近一条查询失败：%s", error);
 	}
-	delete rs;
 
-	if (iTotal >= 0)
+	/* 表结构核对：SteamID / banreason / bantime / timestamp 四个字段都得在。 */
+	db.Query(SQL_BanDbSchemaCallback, "SELECT SteamID, banreason, bantime, timestamp FROM l4d2_banned LIMIT 0;", CreateBanDbPack(client, iTotal));
+}
+
+void SQL_BanDbSchemaCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	int client, iTotal;
+	if (!ReadBanDbPack(hPack, client, iTotal))
+		return;
+
+	bool bTableOK = true;
+
+	if (db == null || results == null)
 	{
-		ReplyBoth(client, "[l4d2_banned] 总条数: %d", iTotal);
+		bTableOK = false;
+		ReplyBoth(client, "[l4d2_banned] 表结构不匹配：%s", error);
+	}
+	else
+	{
+		char sWant[4][16];
+		strcopy(sWant[0], sizeof(sWant[]), "SteamID");
+		strcopy(sWant[1], sizeof(sWant[]), "banreason");
+		strcopy(sWant[2], sizeof(sWant[]), "bantime");
+		strcopy(sWant[3], sizeof(sWant[]), "timestamp");
 
-		rs = SQL_Query(g_dbSQL, "SELECT SteamID, banreason, bantime, timestamp FROM l4d2_banned ORDER BY timestamp DESC LIMIT 1;");
-		if (rs != null && rs.FetchRow())
+		for (int i = 0; i < 4; i++)
 		{
-			rs.FetchString(0, sLastAuth, sizeof(sLastAuth));
-			rs.FetchString(1, sLastReason, sizeof(sLastReason));
-			iLastStamp = rs.FetchInt(3);
-			ReplyBoth(client, "[l4d2_banned] 最近一条: %s | %s | 时长 %d 分钟 | %s",
-				sLastAuth, sLastReason, rs.FetchInt(2), GetDateTime(iLastStamp));
-		}
-		else
-		{
-			ReplyBoth(client, "[l4d2_banned] 最近一条: （表为空）");
-		}
-		delete rs;
-
-		/* 表结构核对：SteamID / banreason / bantime / timestamp 四个字段都得在。 */
-		rs = SQL_Query(g_dbSQL, "SELECT SteamID, banreason, bantime, timestamp FROM l4d2_banned LIMIT 0;");
-		if (rs == null)
-		{
-			bTableOK = false;
-			char error[1024];
-			SQL_GetError(g_dbSQL, error, sizeof(error));
-			ReplyBoth(client, "[l4d2_banned] 表结构不匹配：%s", error);
-		}
-		else
-		{
-			char sWant[4][16];
-			strcopy(sWant[0], sizeof(sWant[]), "SteamID");
-			strcopy(sWant[1], sizeof(sWant[]), "banreason");
-			strcopy(sWant[2], sizeof(sWant[]), "bantime");
-			strcopy(sWant[3], sizeof(sWant[]), "timestamp");
-
-			for (int i = 0; i < 4; i++)
+			int field;
+			if (!results.FieldNameToNum(sWant[i], field))
 			{
-				int field;
-				if (!rs.FieldNameToNum(sWant[i], field))
-				{
-					bTableOK = false;
-					ReplyBoth(client, "[l4d2_banned] 表结构缺少字段: %s", sWant[i]);
-				}
+				bTableOK = false;
+				ReplyBoth(client, "[l4d2_banned] 表结构缺少字段: %s", sWant[i]);
 			}
-			delete rs;
-		}
-
-		ReplyBoth(client, "[l4d2_banned] 表结构: %s（SteamID/banreason/bantime/timestamp）", bTableOK ? "匹配" : "不匹配");
-
-		/* SteamID 格式体检：v2.8.0 起只写 17 位 SteamID64；老格式还能被回退匹配，
-		 * 但建议按 私人文件/docs/封禁改SteamID64_迁移方案.md 换算掉。
-		 * 只有 MySQL 支持 REGEXP（SQLite 分支没有这个函数，直接跳过）。 */
-		if (g_bDatabaseType)
-		{
-			rs = SQL_Query(g_dbSQL, "SELECT COUNT(*) FROM l4d2_banned WHERE SteamID REGEXP '^[0-9]{17}$';");
-			if (rs != null && rs.FetchRow())
-			{
-				int iIs64 = rs.FetchInt(0);
-				ReplyBoth(client, "[l4d2_banned] SteamID64(17 位) 记录: %d / %d 条；其余为老 STEAM 格式或 IP 串", iIs64, iTotal);
-			}
-			else
-			{
-				char error2[256];
-				SQL_GetError(g_dbSQL, error2, sizeof(error2));
-				ReplyBoth(client, "[l4d2_banned] SteamID64 格式统计查询失败: %s", error2);
-			}
-			delete rs;
 		}
 	}
 
-	ReplyBoth(client, "[l4d2_banned] ===== 自检结束（%s）=====", (g_dbSQL != null && bTableOK) ? "健康" : "异常");
+	ReplyBoth(client, "[l4d2_banned] 表结构: %s（SteamID/banreason/bantime/timestamp）", bTableOK ? "匹配" : "不匹配");
 
-	return Plugin_Handled;
+	if (!bTableOK || db == null)
+	{
+		FinishBanDbCheck(client, false);
+		return;
+	}
+
+	/* SteamID 格式体检：v2.8.0 起只写 17 位 SteamID64；老格式还能被回退匹配，
+	 * 但建议按迁移方案换算掉。只有 MySQL 支持 REGEXP（SQLite 分支直接跳过）。 */
+	if (g_bDatabaseType)
+	{
+		db.Query(SQL_BanDbRegexpCallback, "SELECT COUNT(*) FROM l4d2_banned WHERE SteamID REGEXP '^[0-9]{17}$';", CreateBanDbPack(client, iTotal));
+		return;
+	}
+
+	FinishBanDbCheck(client, true);
+}
+
+void SQL_BanDbRegexpCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	int client, iTotal;
+	if (!ReadBanDbPack(hPack, client, iTotal))
+		return;
+
+	if (db == null || results == null || !results.FetchRow())
+	{
+		ReplyBoth(client, "[l4d2_banned] SteamID64 格式统计查询失败: %s", error);
+	}
+	else
+	{
+		int iIs64 = results.FetchInt(0);
+		ReplyBoth(client, "[l4d2_banned] SteamID64(17 位) 记录: %d / %d 条；其余为老 STEAM 格式或 IP 串", iIs64, iTotal);
+	}
+
+	FinishBanDbCheck(client, true);
 }
 public void OnLibraryRemoved(const char[] name)
 {
@@ -582,7 +675,10 @@ void StartReconnectTimer()
 	if (g_hReconnectTimer != null)
 		return;
 
-	g_hReconnectTimer = CreateTimer(RECONNECT_INTERVAL, Timer_Reconnect, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+	/* 不加 TIMER_FLAG_NO_MAPCHANGE：换图时 SourceMod 会杀掉带该标记的定时器，
+	 * 导致 MySQL 断线后重连计时器在第一次换图后就永久消失。这里让计时器跨图存活，
+	 * 只在重连成功（Timer_Reconnect 返回 Plugin_Stop）或 OnPluginEnd 时结束。 */
+	g_hReconnectTimer = CreateTimer(RECONNECT_INTERVAL, Timer_Reconnect, _, TIMER_REPEAT);
 }
 
 public Action Timer_Reconnect(Handle timer)
@@ -598,8 +694,9 @@ public Action Timer_Reconnect(Handle timer)
 	if (g_dbSQL == null)
 		return Plugin_Continue;
 
-	PrintToServer("[l4d2_banned] 数据库已重新连接，开始上传离线期间的封禁记录。");
-	FlushPendingBans();
+	/* IniSQLite() 成功时已经调用 FlushPendingBans()；这里不要再调一次，
+	 * 否则同一条暂存封禁会被并发提交两次（临时封禁会被重复追加时长）。 */
+	PrintToServer("[l4d2_banned] 数据库已重新连接，离线暂存正在由连接回调上传。");
 	SQL_LoadAll();
 	g_hReconnectTimer = null;
 
@@ -696,6 +793,12 @@ void LoadPendingBans()
 
 void FlushPendingBans()
 {
+	if (g_dbSQL == null)
+		return;
+
+	if (g_hPendingInFlight == null)
+		g_hPendingInFlight = new StringMap();
+
 	if (g_hPendingBans == null || g_hPendingBans.Size == 0)
 	{
 		if (FileExists(g_sPendingPath))
@@ -718,6 +821,22 @@ void FlushPendingBans()
 		if (ExplodeString(sValue, "|", sParts, 3, sizeof(sParts[])) != 3)
 			continue;
 
+		/* 已经在异步写库途中：重复 Flush（sm_bandb / 重连回调）不能再次提交，
+		 * 否则临时封禁会被重复追加时长。 */
+		char sInFlight[8];
+		if (g_hPendingInFlight.GetString(sKey, sInFlight, sizeof(sInFlight)))
+			continue;
+
+		/* IP 封禁由引擎 banned_ip.cfg 负责，不写进 l4d2_banned；老暂存里的 IP 键直接丢弃。 */
+		if (IsIPAddressLike(sKey))
+		{
+			g_hPendingBans.Remove(sKey);
+			g_hPendingInFlight.Remove(sKey);
+			SavePendingBans();
+			PrintToServer("[l4d2_banned] 丢弃暂存里的 IP 记录（IP 封禁由引擎 banned_ip.cfg 负责）: %s", sKey);
+			continue;
+		}
+
 		/* 暂存文件里可能还是老格式(STEAM_X:Y:Z)键：换算成 SteamID64 再上传，
 		 * 同时把老键作为回退身份传进去，避免库里已有老记录时插出重复行。 */
 		char sAuth[MAX_LENGTH];
@@ -731,18 +850,47 @@ void FlushPendingBans()
 				strcopy(sAuth, sizeof(sAuth), s64);
 		}
 
-		SQL_Load(StringToInt(sParts[0]), sAuth, sParts[2], true, sKey);
-		PrintToServer("[l4d2_banned] 上传离线封禁: %s（%s 分钟）", sKey, sParts[0]);
+		/* 关键：这里不删除暂存键/文件，只发异步写库请求。
+		 * 先登记 in-flight，防止重复 Flush 重复提交同一条暂存；
+		 * 只有数据库写入回调成功后才由 CommitPendingBan() 移除暂存 + in-flight。 */
+		g_hPendingInFlight.SetString(sKey, "1", true);
+		SQL_Load(StringToInt(sParts[0]), sAuth, sParts[2], true, sKey, 0, sKey);
+		PrintToServer("[l4d2_banned] 正在上传离线封禁: %s（%s 分钟）", sKey, sParts[0]);
 		sent++;
 	}
 
 	delete snap;
-	g_hPendingBans.Clear();
 
-	if (FileExists(g_sPendingPath))
-		DeleteFile(g_sPendingPath);
+	if (sent > 0)
+		PrintToServer("[l4d2_banned] 已提交 %d 条离线封禁，逐条写库成功后才从暂存文件移除。", sent);
+}
 
-	PrintToServer("[l4d2_banned] 离线封禁上传完成，共 %d 条。", sent);
+/* 离线暂存只有在对应数据库写入成功后才移除：删除键 + 重写文件都放在异步回调里，
+ * 保证"写库成功"与"清暂存"是同一个原子步骤，失败可安全重试。 */
+stock void CommitPendingBan(const char[] sPendingKey)
+{
+	if (sPendingKey[0] == '\0')
+		return;
+
+	bool bRemoved = false;
+	if (g_hPendingBans != null && g_hPendingBans.Remove(sPendingKey))
+		bRemoved = true;
+
+	if (g_hPendingInFlight != null)
+		g_hPendingInFlight.Remove(sPendingKey);
+
+	if (bRemoved)
+	{
+		SavePendingBans();
+		PrintToServer("[l4d2_banned] 离线封禁已成功写入数据库并从暂存移除: %s", sPendingKey);
+	}
+}
+
+/* 写库失败/放弃时只清 in-flight 标记，保留 g_hPendingBans 里的记录等待下次重试。 */
+stock void ClearPendingInFlight(const char[] sPendingKey)
+{
+	if (sPendingKey[0] != '\0' && g_hPendingInFlight != null)
+		g_hPendingInFlight.Remove(sPendingKey);
 }
 
 /* ======================================================================
@@ -848,6 +996,20 @@ public void OnMapEnd()
 		delete g_hBanFileLines;
 		g_hBanFileLines = null;
 	}
+
+	/* 重连计时器故意保留：它不带 TIMER_FLAG_NO_MAPCHANGE，换图后继续跑。 */
+}
+
+public void OnPluginEnd()
+{
+	if (g_hReconnectTimer != null)
+	{
+		KillTimer(g_hReconnectTimer);
+		g_hReconnectTimer = null;
+	}
+
+	delete g_hPendingInFlight;
+	g_hPendingInFlight = null;
 }
 
 void IniSQLite() 
@@ -871,6 +1033,9 @@ void IniSQLite()
 	}
 
 	g_dbSQL = db;
+
+	/* 初始连接成功后立刻补传离线期间暂存的封禁；写库成功一条才从暂存移除一条。 */
+	FlushPendingBans();
 }
 
 /* 只负责"连一次、必要时建表"，成功返回 Database，失败返回 null（不 SetFailState）。
@@ -996,7 +1161,7 @@ public void OnClientAuthorized(int client, const char[] auth)
 /* 读取/写入玩家数据（写入与进服校验共用）。
  * 查询策略：一条 SELECT 里用 IN 把「SteamID64」和「同一玩家的 legacy STEAM_X:Y:Z」一起查，
  * 64 位不存在时会命中老记录（迁移期兼容）；一条语句查完，不会出现"回退查询半途失败"的中间态。 */
-stock void SQL_Load(int time, const char[] auth, const char[] reason, bool write, const char[] sAlso = "", int iNotify = 0) 
+stock void SQL_Load(int time, const char[] auth, const char[] reason, bool write, const char[] sAlso = "", int iNotifyUserId = 0, const char[] sPendingKey = "") 
 {
 	if (!g_dbSQL)
 	{
@@ -1031,7 +1196,8 @@ stock void SQL_Load(int time, const char[] auth, const char[] reason, bool write
 	hPack.WriteCell(write);
 	hPack.WriteString(auth);
 	hPack.WriteString(reason);
-	hPack.WriteCell(iNotify);		// 发起这次写库的管理员槽位（0 = rcon/服务器控制台）：结果回显给他
+	hPack.WriteCell(iNotifyUserId);		// 发起这次写库的管理员 UserID（0 = rcon/服务器控制台）：结果回显给他
+	hPack.WriteString(sPendingKey);		// 非空表示这是离线暂存补传：写库成功后要从暂存里移除该键
 	g_dbSQL.Query(SQLQueryCallback, query, hPack);
 }
 //数据库查询回调（第一跳：SteamID64 + legacy 一起查，取"最严"的那一条）。
@@ -1047,14 +1213,17 @@ void SQLQueryCallback(Database db, DBResultSet results, const char[] error, Data
 	char reason[MAX_LENGTH];
 	hPack.ReadString(reason, sizeof(reason));
 
-	int iNotify = hPack.ReadCell();		// v2.8.1：写库结果要回显给发起命令的管理员
+	int iNotifyUserId = hPack.ReadCell();		// v2.8.1：写库结果要回显给发起命令的管理员
+
+	char sPendingKey[MAX_LENGTH];
+	hPack.ReadString(sPendingKey, sizeof(sPendingKey));
 
 	if (!db || !results) 
 	{
 		LogError("[l4d2_banned] 查询封禁记录失败: %s（身份:%s）", error, auth);
 
 		/* 查不清就一定不放行（进服路径），写入则转入离线暂存，避免"封了但没入库"。 */
-		BanCheckFailed(auth, time, write, reason);
+		BanCheckFailed(auth, time, write, reason, sPendingKey);
 		delete hPack;
 		return;
 	}
@@ -1108,7 +1277,7 @@ void SQLQueryCallback(Database db, DBResultSet results, const char[] error, Data
 	{
 		/* 64 位与老格式都没有记录 → 确实没被封。 */
 		if (write)
-			InsertNewBan(auth, time, reason, iNowTime, iNotify);
+			InsertNewBan(auth, time, reason, iNowTime, iNotifyUserId, sPendingKey);
 
 		delete hPack;
 		return;
@@ -1116,7 +1285,7 @@ void SQLQueryCallback(Database db, DBResultSet results, const char[] error, Data
 
 	bool bLegacyKey = !StrEqual(sBestKey, auth, false);
 
-	HandleBanHit(auth, sBestKey, time, write, reason, sBestReason, iBestBanTime, iBestStamp, iNotify);
+	HandleBanHit(auth, sBestKey, time, write, reason, sBestReason, iBestBanTime, iBestStamp, iNotifyUserId, sPendingKey);
 
 	/* 命中的是老格式主键 → 记录还在（永久/生效中/刚写入）就顺手把主键升级成 64 位。
 	 * 已过期且只读的情况上面已经把这行删掉了，不必再升级。 */
@@ -1174,22 +1343,44 @@ void SQL_UpgradeCheckCallback(Database db, DBResultSet results, const char[] err
 	else
 		FormatEx(query, sizeof(query), "UPDATE OR IGNORE l4d2_banned SET SteamID = '%s' WHERE SteamID = '%s';", auth, sLegacyKey);
 
-	if (SQL_FastQuery(g_dbSQL, query))
+	/* g_dbSQL 是线程化连接：这里必须用异步 Query，绝不能混用 SQL_FastQuery。 */
+	DataPack hApply = new DataPack();
+	hApply.WriteString(auth);
+	hApply.WriteString(sLegacyKey);
+	db.Query(SQL_UpgradeApplyCallback, query, hApply);
+}
+
+//老记录主键升级 UPDATE 的异步结果回调.
+void SQL_UpgradeApplyCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	hPack.Reset();
+	char auth[MAX_LENGTH];
+	hPack.ReadString(auth, sizeof(auth));
+	char sLegacyKey[MAX_LENGTH];
+	hPack.ReadString(sLegacyKey, sizeof(sLegacyKey));
+	delete hPack;
+
+	if (!db || !results)
 	{
-		PrintToServer("[l4d2_banned] 老封禁记录已升级为 SteamID64: %s → %s", sLegacyKey, auth);
+		LogError("[l4d2_banned] 升级主键失败(保留老记录，封禁照常生效): %s → %s，错误: %s", sLegacyKey, auth, error);
+		return;
 	}
-	else
-	{
-		char sErr[256];
-		SQL_GetError(g_dbSQL, sErr, sizeof(sErr));
-		LogError("[l4d2_banned] 升级主键失败(保留老记录，封禁照常生效): %s → %s，错误: %s", sLegacyKey, auth, sErr);
-	}
+
+	PrintToServer("[l4d2_banned] 老封禁记录已升级为 SteamID64: %s → %s", sLegacyKey, auth);
 }
 /* 查询链路走不通（连接掉了/语句报错）：写入走离线暂存，进服校验一律不放行。 */
-stock void BanCheckFailed(const char[] auth, int time, bool write, const char[] reason)
+stock void BanCheckFailed(const char[] auth, int time, bool write, const char[] reason, const char[] sPendingKey = "")
 {
 	if (write)
 	{
+		/* 离线暂存补传失败：清 in-flight，原来的键还留在 g_hPendingBans 里，不要覆盖/删除，等下次重试。 */
+		if (sPendingKey[0] != '\0')
+		{
+			ClearPendingInFlight(sPendingKey);
+			PrintToServer("[l4d2_banned] 离线暂存上传查询失败，保留暂存等待重试: %s", sPendingKey);
+			return;
+		}
+
 		QueuePendingBan(auth, time, reason);
 		PrintToServer("[l4d2_banned] 封禁写库失败，已转入离线暂存: %s", auth);
 		return;
@@ -1199,14 +1390,18 @@ stock void BanCheckFailed(const char[] auth, int time, bool write, const char[] 
 }
 /* 命中一条封禁记录：sHitAuth 是这条记录在库里的主键（64 位或迁移期的老格式），
  * auth 是本次查询用的身份（只用来找回玩家索引/踢人）。 */
-stock void HandleBanHit(const char[] auth, const char[] sHitAuth, int time, bool write, const char[] reason, const char[] sBanReason, int iBanTime, int iTimeStamp, int iNotify = 0)
+stock void HandleBanHit(const char[] auth, const char[] sHitAuth, int time, bool write, const char[] reason, const char[] sBanReason, int iBanTime, int iTimeStamp, int iNotifyUserId = 0, const char[] sPendingKey = "")
 {
 	int iNowTime = GetTime();
 
 	if (iBanTime <= 0)
 	{
 		if (write)
-			NotifyBanAction(iNotify, true, "该玩家已有永久封禁，本次未改动库记录: %s", sHitAuth);
+		{
+			/* 已有永久封禁：暂存记录的目的已经达到，可以安全地从暂存里移除。 */
+			CommitPendingBan(sPendingKey);
+			NotifyBanAction(iNotifyUserId, true, "该玩家已有永久封禁，本次未改动库记录: %s", sHitAuth);
+		}
 
 		KickEntity(auth, "你已被封禁.\n%s\n封禁时长:永久封禁.\n封禁时间:%s.\n封禁原因:%s", BAN_CONTACT_LINE, GetDateTime(iTimeStamp), sBanReason);
 		return;
@@ -1218,7 +1413,12 @@ stock void HandleBanHit(const char[] auth, const char[] sHitAuth, int time, bool
 
 		if (write)
 		{
-			SQL_Save(time + iBanTime, iTimeStamp, sHitAuth, reason, auth, iNotify);//已存在数据就追加时长.
+			/* 永久封禁(time <= 0)必须把已有的临时封禁升级成永久。
+			 * 不能写成 time + iBanTime：0 + iBanTime 会把永久封禁降级回临时封禁。 */
+			if (time <= 0)
+				SQL_Save(0, iNowTime, sHitAuth, reason, auth, iNotifyUserId, sPendingKey);
+			else
+				SQL_Save(time + iBanTime, iTimeStamp, sHitAuth, reason, auth, iNotifyUserId, sPendingKey);//已存在数据就追加时长.
 			return;
 		}
 
@@ -1231,11 +1431,11 @@ stock void HandleBanHit(const char[] auth, const char[] sHitAuth, int time, bool
 	/* 记录已过期 */
 	if (write)
 	{
-		SQL_Save(time, iNowTime, sHitAuth, reason, auth, iNotify);//重新封禁，重置时间.
+		SQL_Save(time, iNowTime, sHitAuth, reason, auth, iNotifyUserId, sPendingKey);//重新封禁，重置时间.
 		return;
 	}
 
-	SQL_Delete(sHitAuth, auth, iNotify);//删除过期记录(64 位与老主键一起删).
+	SQL_Delete(sHitAuth, auth, iNotifyUserId);//删除过期记录(64 位与老主键一起删).
 
 	int client = GetClientAuthIndex(auth);
 	if (client != 0)
@@ -1249,7 +1449,7 @@ stock void HandleBanHit(const char[] auth, const char[] sHitAuth, int time, bool
 }
 /* 库里没有记录 → 新增一条。主键用 auth（正常就是 17 位 SteamID64）；
  * 写库失败不静默吞：转入离线暂存，连上后自动补，避免"封了但没入库"。 */
-stock void InsertNewBan(const char[] auth, int time, const char[] reason, int iNowTime, int iNotify = 0)
+stock void InsertNewBan(const char[] auth, int time, const char[] reason, int iNowTime, int iNotifyUserId = 0, const char[] sPendingKey = "")
 {
 	char sReason[MAX_LENGTH];
 	if (reason[0] == '\0')
@@ -1262,49 +1462,98 @@ stock void InsertNewBan(const char[] auth, int time, const char[] reason, int iN
 	EscapeSql(auth, sAuthEsc, sizeof(sAuthEsc));
 	EscapeSql(sReason, sReasonEsc, sizeof(sReasonEsc));
 
+	/* g_dbSQL 是线程化连接：新增也走异步 Query。
+	 * 用 INSERT IGNORE / INSERT OR IGNORE 让离线暂存补传保持幂等：
+	 * 上次已经写成功、但还没清暂存就崩溃时，重试不会因为主键冲突而永远失败。 */
 	char query[1024];
-	FormatEx(query, sizeof query, "INSERT INTO l4d2_banned(SteamID, banreason, bantime, timestamp) VALUES ('%s', '%s', %d, %d);", sAuthEsc, sReasonEsc, time, iNowTime);
+	if (g_bDatabaseType)
+		FormatEx(query, sizeof query, "INSERT IGNORE INTO l4d2_banned(SteamID, banreason, bantime, timestamp) VALUES ('%s', '%s', %d, %d);", sAuthEsc, sReasonEsc, time, iNowTime);
+	else
+		FormatEx(query, sizeof query, "INSERT OR IGNORE INTO l4d2_banned(SteamID, banreason, bantime, timestamp) VALUES ('%s', '%s', %d, %d);", sAuthEsc, sReasonEsc, time, iNowTime);
 
-	if (!SQL_FastQuery(g_dbSQL, query))
+	DataPack hPack = new DataPack();
+	hPack.WriteString(auth);
+	hPack.WriteCell(time);
+	hPack.WriteString(reason);
+	hPack.WriteCell(iNowTime);
+	hPack.WriteCell(iNotifyUserId);
+	hPack.WriteString(sPendingKey);
+	g_dbSQL.Query(SQL_InsertNewBanCallback, query, hPack);
+}
+
+void SQL_InsertNewBanCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	hPack.Reset();
+	char auth[MAX_LENGTH];
+	hPack.ReadString(auth, sizeof(auth));
+	int time = hPack.ReadCell();
+	char reason[MAX_LENGTH];
+	hPack.ReadString(reason, sizeof(reason));
+	int iNowTime = hPack.ReadCell();
+	int iNotifyUserId = hPack.ReadCell();
+	char sPendingKey[MAX_LENGTH];
+	hPack.ReadString(sPendingKey, sizeof(sPendingKey));
+	delete hPack;
+
+	if (!db || !results)
 	{
-		char sErr[256];
-		SQL_GetError(g_dbSQL, sErr, sizeof(sErr));
-		PrintToServer("[l4d2_banned] 新增封禁记录失败: %s（%s），已转入离线暂存", auth, sErr);
-		NotifyBanAction(iNotify, false, "新增封禁记录失败: %s（%s）；已转入离线暂存，重连后自动补写", auth, sErr);
-		QueuePendingBan(auth, time, reason);
+		PrintToServer("[l4d2_banned] 新增封禁记录失败: %s（%s）", auth, error);
+
+		if (sPendingKey[0] != '\0')
+		{
+			/* 离线暂存补传失败：清 in-flight，保留原暂存键，等下次重试。 */
+			ClearPendingInFlight(sPendingKey);
+			NotifyBanAction(iNotifyUserId, false, "离线暂存上传失败: %s（%s）；保留暂存等待重试", auth, error);
+		}
+		else
+		{
+			NotifyBanAction(iNotifyUserId, false, "新增封禁记录失败: %s（%s）；已转入离线暂存，重连后自动补写", auth, error);
+			QueuePendingBan(auth, time, reason);
+		}
 		return;
 	}
 
+	/* 主键记录已经成功落库，此时才允许删除对应的离线暂存。 */
+	CommitPendingBan(sPendingKey);
+
+	char sReason[MAX_LENGTH];
+	strcopy(sReason, sizeof(sReason), reason[0] == '\0' ? "未填写封禁原因" : reason);
+
 	/* 迁移期双写：再补一条老格式镜像行，让还在跑 2.7.5 的服务器也查得到这条封禁。
-	 * 用 INSERT IGNORE —— 万一该玩家名下已有同名老行（阶段一留下的），不报错也不覆盖。 */
-	char sMirrorNote[96];
-	sMirrorNote[0] = '\0';
+	 * 同样必须异步写，并按数据库类型选择正确的 INSERT IGNORE 语法
+	 * （SQLite 不认 MySQL 的 INSERT IGNORE，会直接语法错误）。 */
+	bool bMirror = false;
+	char sSteam2[MAX_LENGTH];
+	sSteam2[0] = '\0';
 
-	if (g_bDualWriteLegacy && IsSteamID64Auth(auth))
+	if (g_bDualWriteLegacy && IsSteamID64Auth(auth) && Steam64ToSteam2(auth, sSteam2, sizeof(sSteam2)))
 	{
-		char sSteam2[MAX_LENGTH];
-		if (Steam64ToSteam2(auth, sSteam2, sizeof(sSteam2)))
-		{
-			char sMirrorEsc[MAX_LENGTH * 2];
-			EscapeSql(sSteam2, sMirrorEsc, sizeof(sMirrorEsc));
+		char sMirrorEsc[MAX_LENGTH * 2];
+		char sMirrorReasonEsc[MAX_LENGTH * 2];
+		SQL_EscapeString(db, sSteam2, sMirrorEsc, sizeof(sMirrorEsc));
+		SQL_EscapeString(db, sReason, sMirrorReasonEsc, sizeof(sMirrorReasonEsc));
 
-			char sMirrorQuery[1024];
+		char sMirrorQuery[1024];
+		if (g_bDatabaseType)
 			FormatEx(sMirrorQuery, sizeof(sMirrorQuery),
 				"INSERT IGNORE INTO l4d2_banned(SteamID, banreason, bantime, timestamp) VALUES ('%s', '%s', %d, %d);",
-				sMirrorEsc, sReasonEsc, time, iNowTime);
+				sMirrorEsc, sMirrorReasonEsc, time, iNowTime);
+		else
+			FormatEx(sMirrorQuery, sizeof(sMirrorQuery),
+				"INSERT OR IGNORE INTO l4d2_banned(SteamID, banreason, bantime, timestamp) VALUES ('%s', '%s', %d, %d);",
+				sMirrorEsc, sMirrorReasonEsc, time, iNowTime);
 
-			if (SQL_FastQuery(g_dbSQL, sMirrorQuery))
-				FormatEx(sMirrorNote, sizeof(sMirrorNote), "，并写入老格式镜像行 %s", sSteam2);
-			else
-			{
-				char sErr2[256];
-				SQL_GetError(g_dbSQL, sErr2, sizeof(sErr2));
-				LogError("[l4d2_banned] 写老格式镜像行失败(不影响 64 位主键): %s -> %s，错误: %s", auth, sSteam2, sErr2);
-			}
-		}
+		DataPack hMirror = new DataPack();
+		hMirror.WriteString(auth);
+		hMirror.WriteString(sSteam2);
+		db.Query(SQL_InsertMirrorCallback, sMirrorQuery, hMirror);
+		bMirror = true;
 	}
 
-	NotifyBanAction(iNotify, true, "已新增库记录: %s（%s）%s", auth, time <= 0 ? "永久" : StandardizeTime(time * 60), sMirrorNote);
+	if (bMirror)
+		NotifyBanAction(iNotifyUserId, true, "已新增库记录: %s（%s），并提交老格式镜像行 %s", auth, time <= 0 ? "永久" : StandardizeTime(time * 60), sSteam2);
+	else
+		NotifyBanAction(iNotifyUserId, true, "已新增库记录: %s（%s）", auth, time <= 0 ? "永久" : StandardizeTime(time * 60));
 
 	if (time <= 0)
 		KickEntity(auth, "你已被封禁.\n封禁时长:永久封禁.\n封禁时间:%s.\n封禁原因:%s", 
@@ -1312,6 +1561,25 @@ stock void InsertNewBan(const char[] auth, int time, const char[] reason, int iN
 	else
 		KickEntity(auth, "你已被封禁.\n封禁时长:%s.\n封禁时间:%s.\n解封时间:%s.\n封禁原因:%s", 
 			StandardizeTime(time * 60), GetDateTime(iNowTime), GetDateTime(time * 60 + iNowTime), sReason);
+}
+
+//老格式镜像行的异步写入结果（失败只记日志，不影响 64 位主键记录）。
+void SQL_InsertMirrorCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	hPack.Reset();
+	char auth[MAX_LENGTH];
+	hPack.ReadString(auth, sizeof(auth));
+	char sSteam2[MAX_LENGTH];
+	hPack.ReadString(sSteam2, sizeof(sSteam2));
+	delete hPack;
+
+	if (!db || !results)
+	{
+		LogError("[l4d2_banned] 写老格式镜像行失败(不影响 64 位主键): %s -> %s，错误: %s", auth, sSteam2, error);
+		return;
+	}
+
+	PrintToServer("[l4d2_banned] 已写入老格式镜像行: %s -> %s", auth, sSteam2);
 }
 stock char[] GetDateTime(int stamp = -1)
 {
@@ -1716,13 +1984,13 @@ stock int GetClientAuthIndex(const char[] auth)
 	return 0;
 }
 //删除指定的玩家数据(64 位与老 Steam2 主键一起删，迁移期不会漏删).
-stock void SQL_Delete(const char[] auth, const char[] sAlso = "", int iNotify = 0) 
+stock void SQL_Delete(const char[] auth, const char[] sAlso = "", int iNotifyUserId = 0) 
 {
 	if (g_dbSQL == null)
 	{
 		/* 断线期间 sm_unban 不能静默吞掉：明确告诉管理员这次没删库。 */
 		PrintToServer("[l4d2_banned] 数据库未连接，无法删除库记录: %s（本地封禁仍会移除）", auth);
-		NotifyBanAction(iNotify, false, "数据库未连接，没能删除库记录: %s（本地封禁已移除）", auth);
+		NotifyBanAction(iNotifyUserId, false, "数据库未连接，没能删除库记录: %s（本地封禁已移除）", auth);
 		return;
 	}
 
@@ -1738,20 +2006,20 @@ stock void SQL_Delete(const char[] auth, const char[] sAlso = "", int iNotify = 
 
 	DataPack hPack = new DataPack();
 	hPack.WriteString(auth);
-	hPack.WriteCell(iNotify);
+	hPack.WriteCell(iNotifyUserId);
 	g_dbSQL.Query(SQL_CallbackDelOld, query, hPack);
 }
 //删除数据回调.
 void SQL_CallbackDelOld(Database db, DBResultSet results, const char[] error, any data) 
 {
 	char auth[128];
-	int iNotify = 0;
+	int iNotifyUserId = 0;
 	DataPack hPack = view_as<DataPack>(data);
 	if (hPack != null)
 	{
 		hPack.Reset();
 		hPack.ReadString(auth, sizeof(auth));
-		iNotify = hPack.ReadCell();
+		iNotifyUserId = hPack.ReadCell();
 		delete hPack;
 	}
 
@@ -1759,7 +2027,7 @@ void SQL_CallbackDelOld(Database db, DBResultSet results, const char[] error, an
 	{
 		PrintToServer("[l4d2_banned] 删除库记录失败: %s（%s）", auth, error);
 		LogError("[l4d2_banned] 删除库记录失败: %s（%s）", auth, error);
-		NotifyBanAction(iNotify, false, "删除库记录失败: %s（%s）", auth, error);
+		NotifyBanAction(iNotifyUserId, false, "删除库记录失败: %s（%s）", auth, error);
 		return;
 	}
 
@@ -1768,21 +2036,21 @@ void SQL_CallbackDelOld(Database db, DBResultSet results, const char[] error, an
 	PrintToServer("[l4d2_banned] 已删除库记录: %s（影响 %d 行）", auth, results.AffectedRows);
 
 	if (results.AffectedRows > 0)
-		NotifyBanAction(iNotify, true, "已删除库记录: %s（影响 %d 行）", auth, results.AffectedRows);
+		NotifyBanAction(iNotifyUserId, true, "已删除库记录: %s（影响 %d 行）", auth, results.AffectedRows);
 	else
-		NotifyBanAction(iNotify, false, "库里没有匹配的记录: %s（0 行被删；若确认封过，请检查 ID 写法）", auth);
+		NotifyBanAction(iNotifyUserId, false, "库里没有匹配的记录: %s（0 行被删；若确认封过，请检查 ID 写法）", auth);
 }
 /* 更新玩家数据。
  * auth 传的是这条记录在库里的主键（64 位或迁移期的老格式）；
  * sAlso 是同一个玩家的另一种写法（阶段一的双行状态）——
  * 用 WHERE SteamID IN (…) 一次性更新两行，否则会出现"64 位行改了、老行还是旧时长/旧原因"，
  * 封禁列表里两条记录对不上（v2.8.1 修）。
- * iNotify 是发起这次写库的管理员槽位：结果回显给他，不再只打到服务器控制台。 */
-stock void SQL_Save(int time, int iNowTime, const char[] auth, const char[] reason, const char[] sAlso = "", int iNotify = 0) 
+ * iNotifyUserId 是发起这次写库的管理员 UserID：结果回显给他，不再只打到服务器控制台。 */
+stock void SQL_Save(int time, int iNowTime, const char[] auth, const char[] reason, const char[] sAlso = "", int iNotifyUserId = 0, const char[] sPendingKey = "") 
 {
 	if (!g_dbSQL)
 	{
-		NotifyBanAction(iNotify, false, "数据库未连接，更新没写进库: %s", auth);
+		NotifyBanAction(iNotifyUserId, false, "数据库未连接，更新没写进库: %s", auth);
 		return;
 	}
 
@@ -1800,37 +2068,124 @@ stock void SQL_Save(int time, int iNowTime, const char[] auth, const char[] reas
 	char query[4096];
 	FormatEx(query, sizeof query, "UPDATE l4d2_banned SET banreason = '%s', bantime = %d, timestamp = %d WHERE SteamID IN (%s);", sReasonEsc, time, iNowTime, sIn);
 
-	if (!SQL_FastQuery(g_dbSQL, query))
-	{
-		char sErr[256];
-		SQL_GetError(g_dbSQL, sErr, sizeof(sErr));
-		PrintToServer("[l4d2_banned] 更新封禁记录失败: %s（%s）", auth, sErr);
-		NotifyBanAction(iNotify, false, "更新封禁记录失败: %s（%s）", auth, sErr);
-	}
-	else
-	{
-		/* SQL_FastQuery 不返回结果集，拿不到影响行数；这里用一次轻量 COUNT 复核，
-		 * 让管理员能看到"库里确实有这条/共几行被同步"。 */
-		char sCheck[4096];
-		FormatEx(sCheck, sizeof(sCheck), "SELECT COUNT(*) FROM l4d2_banned WHERE SteamID IN (%s);", sIn);
-		DBResultSet rsChk = SQL_Query(g_dbSQL, sCheck);
-		if (rsChk != null && rsChk.FetchRow())
-			NotifyBanAction(iNotify, true, "已更新库记录: %s（库里该玩家名下 %d 行已同步）", auth, rsChk.FetchInt(0));
-		else
-			NotifyBanAction(iNotify, true, "已更新库记录: %s", auth);
-		delete rsChk;
-	}
+	/* g_dbSQL 是线程化连接：所有运行时语句都必须异步，不能再用 SQL_FastQuery/SQL_Query。 */
+	DataPack hPack = new DataPack();
+	hPack.WriteString(auth);
+	hPack.WriteString(sIn);
+	hPack.WriteCell(time);
+	hPack.WriteString(reason);
+	hPack.WriteCell(iNowTime);
+	hPack.WriteCell(iNotifyUserId);
+	hPack.WriteString(sPendingKey);
+	g_dbSQL.Query(SQL_SaveCallback, query, hPack);
 
-	if(time == 0)
+	/* 本地踢人/封禁提示保持即时，不因异步写库而延迟。 */
+	if(time <= 0)
 		KickEntity(auth, "你已被封禁.\n封禁时长:永久封禁.\n封禁时间:%s.\n封禁原因:%s.", GetDateTime(iNowTime), reason[0] == '\0' ? "无" : reason);
 	else
-		KickEntity(auth, "你已被封禁.\n额外时长:%s.\n封禁时间:%s.\n解封时间:%s.\n封禁原因:%s.", StandardizeTime(time * 60), GetDateTime(time * 60 + iNowTime), reason[0] == '\0' ? "无" : reason);
+		KickEntity(auth, "你已被封禁.\n额外时长:%s.\n封禁时间:%s.\n解封时间:%s.\n封禁原因:%s.", StandardizeTime(time * 60), GetDateTime(iNowTime), GetDateTime(time * 60 + iNowTime), reason[0] == '\0' ? "无" : reason);
 }
+
+//UPDATE 的异步结果回调：成功后再异步 COUNT 复核，确认该玩家名下确实还有记录。
+void SQL_SaveCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	hPack.Reset();
+	char auth[MAX_LENGTH];
+	hPack.ReadString(auth, sizeof(auth));
+	char sIn[AUTH_IN_MAX];
+	hPack.ReadString(sIn, sizeof(sIn));
+	int time = hPack.ReadCell();
+	char reason[MAX_LENGTH];
+	hPack.ReadString(reason, sizeof(reason));
+	int iNowTime = hPack.ReadCell();
+	int iNotifyUserId = hPack.ReadCell();
+	char sPendingKey[MAX_LENGTH];
+	hPack.ReadString(sPendingKey, sizeof(sPendingKey));
+	delete hPack;
+
+	if (!db || !results)
+	{
+		PrintToServer("[l4d2_banned] 更新封禁记录失败: %s（%s）", auth, error);
+
+		if (sPendingKey[0] != '\0')
+		{
+			/* 暂存补传失败：清 in-flight，保留 g_hPendingBans 等下次重试。 */
+			ClearPendingInFlight(sPendingKey);
+			NotifyBanAction(iNotifyUserId, false, "离线暂存更新失败: %s（%s）；保留暂存等待重试", auth, error);
+		}
+		else
+		{
+			/* 实时封禁更新失败：转入离线暂存，避免这次时长/原因更新静默丢失。 */
+			NotifyBanAction(iNotifyUserId, false, "更新封禁记录失败: %s（%s）；已转入离线暂存", auth, error);
+			QueuePendingBan(auth, time, reason);
+		}
+
+		return;
+	}
+
+	char sCheck[4096];
+	FormatEx(sCheck, sizeof(sCheck), "SELECT COUNT(*) FROM l4d2_banned WHERE SteamID IN (%s);", sIn);
+
+	DataPack hCheck = new DataPack();
+	hCheck.WriteString(auth);
+	hCheck.WriteCell(time);
+	hCheck.WriteString(reason);
+	hCheck.WriteCell(iNowTime);
+	hCheck.WriteCell(iNotifyUserId);
+	hCheck.WriteString(sPendingKey);
+	db.Query(SQL_SaveCountCallback, sCheck, hCheck);
+}
+
+//UPDATE 后的 COUNT 复核回调：0 行说明目标记录已被并发删除，改走新增，避免封禁静默丢失。
+void SQL_SaveCountCallback(Database db, DBResultSet results, const char[] error, DataPack hPack)
+{
+	hPack.Reset();
+	char auth[MAX_LENGTH];
+	hPack.ReadString(auth, sizeof(auth));
+	int time = hPack.ReadCell();
+	char reason[MAX_LENGTH];
+	hPack.ReadString(reason, sizeof(reason));
+	int iNowTime = hPack.ReadCell();
+	int iNotifyUserId = hPack.ReadCell();
+	char sPendingKey[MAX_LENGTH];
+	hPack.ReadString(sPendingKey, sizeof(sPendingKey));
+	delete hPack;
+
+	if (!db || !results || !results.FetchRow())
+	{
+		PrintToServer("[l4d2_banned] 更新后复核失败: %s（%s）", auth, error);
+
+		if (sPendingKey[0] != '\0')
+		{
+			ClearPendingInFlight(sPendingKey);
+			NotifyBanAction(iNotifyUserId, false, "离线暂存更新复核失败: %s（%s）；保留暂存等待重试", auth, error);
+		}
+		else
+		{
+			NotifyBanAction(iNotifyUserId, false, "更新后复核失败: %s（%s）；已转入离线暂存", auth, error);
+			QueuePendingBan(auth, time, reason);
+		}
+
+		return;
+	}
+
+	int iRows = results.FetchInt(0);
+	if (iRows <= 0)
+	{
+		InsertNewBan(auth, time, reason, iNowTime, iNotifyUserId, sPendingKey);
+		return;
+	}
+
+	CommitPendingBan(sPendingKey);
+	NotifyBanAction(iNotifyUserId, true, "已更新库记录: %s（库里该玩家名下 %d 行已同步）", auth, iRows);
+}
+
 /* 把"库里到底写没写成功"回显给执行命令的人（v2.8.1）。
- *   · iNotify > 0  ：聊天框 + 控制台都给（管理员在游戏里执行 sm_ban / sm_addban 时看得到）；
- *   · iNotify == 0 ：只打服务器控制台（rcon / 服务器控制台执行，本来就在看控制台）。
+ *   · iNotifyUserId > 0 ：按 UserID 解析当前客户端，解析不到（已断开）就只打服务器控制台，
+ *                        绝不会把结果发给复用了同一 client 槽位的另一名玩家；
+ *   · iNotifyUserId == 0：只打服务器控制台（rcon / 服务器控制台执行，本来就在看控制台）。
  * 成功标 [库✓]、失败标 [库✗]，一眼能分清"命令执行了"和"库里真的写进去了"。 */
-stock void NotifyBanAction(int iNotify, bool bOk, const char[] format, any ...)
+stock void NotifyBanAction(int iNotifyUserId, bool bOk, const char[] format, any ...)
 {
 	char sDetail[384];
 	VFormat(sDetail, sizeof(sDetail), format, 4);
@@ -1840,8 +2195,23 @@ stock void NotifyBanAction(int iNotify, bool bOk, const char[] format, any ...)
 
 	PrintToServer("%s", sLine);
 
-	if (iNotify > 0 && iNotify <= MaxClients && IsClientInGame(iNotify) && !IsFakeClient(iNotify))
-		PrintToChat(iNotify, "\x04[l4d2_banned]\x01 %s %s", bOk ? "库✓" : "库✗", sDetail);
+	if (iNotifyUserId <= 0)
+		return;
+
+	int client = GetClientOfUserId(iNotifyUserId);
+	if (client > 0 && IsClientInGame(client) && !IsFakeClient(client))
+		PrintToChat(client, "\x04[l4d2_banned]\x01 %s %s", bOk ? "库✓" : "库✗", sDetail);
+}
+
+/* BanClient/BanIdentity/RemoveBan 的 source 参数是执行命令的管理员 client 槽位；
+ * 异步回调里不能存槽位（会被复用），统一转成 UserID 传递。 */
+stock int NotifyUserIdFromSource(any source)
+{
+	int client = view_as<int>(source);
+	if (client <= 0 || client > MaxClients || !IsClientConnected(client))
+		return 0;
+
+	return GetClientUserId(client);
 }
 //float fTime[] = {31536000.0, 2626560.0, 86400.0, 3600.0, 60.0};
 //https://forums.alliedmods.net/showthread.php?t=288686
@@ -2079,6 +2449,7 @@ void OpenDeleteBanDataMenu(int client, char[] sItem, int iIndex)
 {
 	int iNowTime = GetTime();
 	char sLine[128], sInfo[8][128];
+	bool bCanUnban = (client > 0 && CheckCommandAccess(client, "sm_unban", ADMFLAG_UNBAN));
 	ExplodeString(sItem, "|", sInfo, sizeof(sInfo), sizeof(sInfo[]));//拆分字符串.
 
 	Format(g_sPlayerData[0][client], sizeof(g_sPlayerData[][]), "%s", sInfo[0]);
@@ -2106,7 +2477,10 @@ void OpenDeleteBanDataMenu(int client, char[] sItem, int iIndex)
 	panel.DrawItem(sLine, ITEMDRAW_DISABLED|ITEMDRAW_RAWLINE);
 
 	panel.DrawText(" \n");
-	panel.DrawItem("删除");
+	if (bCanUnban)
+		panel.DrawItem("删除");
+	else
+		panel.DrawItem("删除（需要解封权限）", ITEMDRAW_DISABLED);
 	panel.DrawItem(" ", ITEMDRAW_SPACER);
 	panel.DrawItem(" ", ITEMDRAW_SPACER);
 	panel.DrawItem(" ", ITEMDRAW_SPACER);
@@ -2131,7 +2505,27 @@ int MenuDeleteBanDataHandler(Menu menu, MenuAction action, int client, int itemN
 			switch(itemNum)
 			{
 				case 1:
+				{
+					/* 先保证 client 槽位有效，后面才能安全索引 g_sPlayerData[0][client]。 */
+					if (client <= 0 || client > MaxClients || !IsClientConnected(client))
+					{
+						LogAction(0, -1, "封禁菜单删除请求来自无效客户端槽位 %d", client);
+						return 0;
+					}
+
+					/* 双重校验：面板里可能已把删除项画成禁用，但客户端仍可能伪造选择事件。
+					 * 真正执行删除之前必须再查一次 sm_unban 权限。 */
+					if (!CheckCommandAccess(client, "sm_unban", ADMFLAG_UNBAN))
+					{
+						LogAction(client, -1, "\"%L\" 在封禁菜单尝试删除封禁但缺少 sm_unban 权限 (SteamID \"%s\")", client, g_sPlayerData[0][client]);
+						PrintToChat(client, "\x04[l4d2_banned]\x01 你没有解封权限(sm_unban / ADMFLAG_UNBAN)。");
+						return 0;
+					}
+
+					/* 记录是谁删了哪个 SteamID 的封禁。 */
+					LogAction(client, -1, "\"%L\" 通过封禁菜单删除封禁 (SteamID \"%s\")", client, g_sPlayerData[0][client]);
 					SQL_DeleteBanData(client, g_sPlayerData[0][client]);
+				}
 				case 8:
 					SQL_QueryBanList(client, StringToInt(g_sPlayerData[2][client]), view_as<bool>(StringToInt(g_sPlayerData[1][client])), StringToInt(g_sPlayerData[4][client]), g_sPlayerData[3][client]);//重新打开菜单.
 			}
@@ -2197,8 +2591,8 @@ public Action OnBanClient(int client, int time, int flags, const char[] reason, 
 				PrintToServer("[l4d2_banned] 库未连接，封禁先暂存: %s | %d 分钟 | %s", auth, time, reason[0] == '\0' ? "无" : reason);
 				QueuePendingBan(auth, time, reason[0] == '\0' ? "无" : reason);
 
-				int iNotify = view_as<int>(source);
-				NotifyBanAction(iNotify, false, "数据库未连接，%s 的封禁已存入本地暂存，重连后自动写库", auth);
+				int iNotifyUserId = NotifyUserIdFromSource(source);
+				NotifyBanAction(iNotifyUserId, false, "数据库未连接，%s 的封禁已存入本地暂存，重连后自动写库", auth);
 			}
 
 			return Plugin_Handled;
@@ -2221,12 +2615,10 @@ public Action OnBanClient(int client, int time, int flags, const char[] reason, 
 				PrintToServer("[l4d2_banned] 封禁入库: %s (SteamID64) | %d 分钟 | %s", auth, time, reason[0] == '\0' ? "无" : reason);
 
 			/* v2.8.1：source 是 BanPlayers(...) 的最后一个参数 = 执行 sm_ban 的管理员槽位，
-			 * 带进异步回调好把"库里写没写进去"回显给他（target 是 client，别搞混）。 */
-			int iNotify = view_as<int>(source);
-			if (iNotify < 0 || iNotify > MaxClients)
-				iNotify = 0;
+			 * 异步回调里必须传 UserID（槽位会被复用），由 NotifyBanAction 解析回客户端。 */
+			int iNotifyUserId = NotifyUserIdFromSource(source);
 
-			SQL_Load(time, auth, reason[0] == '\0' ? "无" : reason, true, "", iNotify);//读取玩家数据.
+			SQL_Load(time, auth, reason[0] == '\0' ? "无" : reason, true, "", iNotifyUserId);//读取玩家数据.
 		}
 		else if (client > 0 && IsClientInGame(client))
 			KickClient(client, "你已被踢出.\n踢出原因:ID获取失败(拿不到 SteamID64).");
@@ -2240,12 +2632,18 @@ public Action OnBanClient(int client, int time, int flags, const char[] reason, 
 public Action OnBanIdentity(const char[] auth, int time, int flags, const char[] reason, const char[] command, any source)
 {
 	/* auth 可能是 17 位 SteamID64 / legacy STEAM_X:Y:Z / [U:1:x] / IP（sm_banip 传的就是 IP）。
-	 * IP 不是 64 位 ID：原样按 IP 串入库（老行为，varchar(32) 存得下），插件不做换算，
-	 * 也绝不把某人的 SteamID64 跟 IP 串混在一起比。 */
+	 * IP 封禁必须交给 Source 引擎写 banned_ip.cfg 才真正生效：如果这里写进 l4d2_banned 并
+	 * 返回 Plugin_Handled，会抑制引擎的 IP 封禁，而进服校验只查 SteamID，等于 IP 封禁无效。 */
 	if (StrEqual(auth, "STEAM_ID_STOP_IGNORING_RETVALS", false))
 	{
 		KickEntity(auth, "你已被踢出.\n踢出原因:ID获取失败.你的ID为:%s.", auth);//执行踢出玩家并显示原因.
 		return Plugin_Handled;
+	}
+
+	if ((flags & BANFLAG_IP) != 0 || IsIPAddressLike(auth))
+	{
+		PrintToServer("[l4d2_banned] IP 封禁(%s)交由引擎写入 banned_ip.cfg；不写入 l4d2_banned，返回 Plugin_Continue。", auth);
+		return Plugin_Continue;
 	}
 
 	char sAuth[MAX_LENGTH];
@@ -2253,11 +2651,7 @@ public Action OnBanIdentity(const char[] auth, int time, int flags, const char[]
 	strcopy(sAuth, sizeof(sAuth), auth);
 	sAlso[0] = '\0';
 
-	if (IsIPAddressLike(auth))
-	{
-		PrintToServer("[l4d2_banned] 身份是 IP 串(%s)：按 IP 原样入库；进服校验只按 SteamID64 / 老 STEAM 记录匹配，IP 记录不会拦人。", auth);
-	}
-	else if (!IsSteamID64Auth(auth))
+	if (!IsSteamID64Auth(auth))
 	{
 		/* 老格式(STEAM_X:Y:Z / [U:1:x])先换算成 SteamID64 入库，新数据就都是 64 位了；
 		 * 换算不了的自定义身份保持原样。 */
@@ -2274,24 +2668,37 @@ public Action OnBanIdentity(const char[] auth, int time, int flags, const char[]
 		}
 	}
 
-	/* v2.8.1：把发起命令的管理员槽位带进异步回调 —— 写库结果要回显给他本人。
+	/* v2.8.1：把发起命令的管理员 UserID 带进异步回调 —— 写库结果要回显给他本人。
 	 * source 是 BanIdentity()/BanClient() 的最后一个参数（basebans 传的就是命令行执行者）。 */
-	int iNotify = view_as<int>(source);
-	if (iNotify < 0 || iNotify > MaxClients)
-		iNotify = 0;
+	int iNotifyUserId = NotifyUserIdFromSource(source);
 
-	SQL_Load(time, sAuth, reason[0] == '\0' ? "无" : reason, true, sAlso, iNotify);//读取玩家数据.
+	SQL_Load(time, sAuth, reason[0] == '\0' ? "无" : reason, true, sAlso, iNotifyUserId);//读取玩家数据.
 	return Plugin_Handled;//阻止写入封禁信息.
 }
 //监听解封函数.
 public Action OnRemoveBan(const char[] auth, int flags, const char[] command, any source)
 {
+	/* IP 解封同样交给引擎处理 banned_ip.cfg：不查库、不拦原生 RemoveBan，干净地放行。 */
+	if ((flags & BANFLAG_IP) != 0 || IsIPAddressLike(auth))
+	{
+		if (g_hPendingBans != null && g_hPendingBans.Remove(auth))
+		{
+			SavePendingBans();
+			PrintToServer("[l4d2_banned] 已从离线待上传列表中移除 IP 记录: %s", auth);
+		}
+
+		ClearPendingInFlight(auth);
+		return Plugin_Continue;
+	}
+
 	/* 断线期间解封：把还没上传的暂存记录也删掉，避免重连后又把人封回去。 */
 	if (g_hPendingBans != null && g_hPendingBans.Remove(auth))
 	{
 		SavePendingBans();
 		PrintToServer("[l4d2_banned] 已从离线待上传列表中移除: %s", auth);
 	}
+
+	ClearPendingInFlight(auth);
 
 	/* 老的暂存文件里可能是 STEAM_X:Y:Z 键：换算后一起清。 */
 	char sAlso[MAX_LENGTH];
@@ -2309,10 +2716,10 @@ public Action OnRemoveBan(const char[] auth, int flags, const char[] command, an
 		PrintToServer("[l4d2_banned] 已从离线待上传列表中移除(换算后): %s", sAlso);
 	}
 
-	int iNotify = view_as<int>(source);
-	if (iNotify < 0 || iNotify > MaxClients)
-		iNotify = 0;
+	ClearPendingInFlight(sAlso);
 
-	SQL_Delete(auth, sAlso, iNotify);//删除指定的记录(64 位与老主键一起删).
+	int iNotifyUserId = NotifyUserIdFromSource(source);
+
+	SQL_Delete(auth, sAlso, iNotifyUserId);//删除指定的记录(64 位与老主键一起删).
 	return Plugin_Continue;//允许删除封禁信息.
 }

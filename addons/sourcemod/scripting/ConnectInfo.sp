@@ -96,9 +96,11 @@ public void OnPluginStart() {
     HookEventEx("player_connect", Event_PlayerConnect, EventHookMode_Pre);
     HookEvent("player_disconnect", Event_PlayerDisconnect, EventHookMode_Pre);
     
-    // 显示在场所有玩家归属地
-    RegConsoleCmd("sm_ip", Command_ShowGeo, "显示在场所有玩家的归属地");
+    // 显示在场所有玩家归属地（普通玩家可用：只显示名称 + 归属地，绝不显示原始 IP）
     RegConsoleCmd("sm_geo", Command_ShowGeo, "显示在场所有玩家的归属地");
+    
+    // 显示在场所有玩家归属地及原始 IP（仅管理员；服务器控制台始终可用）
+    RegAdminCmd("sm_ip", Command_ShowIp, ADMFLAG_GENERIC, "显示在场所有玩家的归属地及 IP(管理员)");
     
     // 查询指定 IP 的归属地（客户端与服务端控制台均可用）
     RegConsoleCmd("sm_tip", Command_QueryIp, "查询指定 IP 的归属地，用法: sm_tip <IP>");
@@ -637,8 +639,8 @@ int GetGeoLevel(int client) {
     return 0;
 }
 
-// sm_ip / sm_geo：显示在场所有玩家的归属地（数据缺失时现场查询补齐）
-public Action Command_ShowGeo(int client, int args) {
+// sm_ip / sm_geo 共用实现：bShowIp 为 true 时才输出原始 IP（仅 sm_ip 管理员命令使用）。
+void ShowPlayersGeo(int client, bool bShowIp) {
     int count = 0;
     
     for (int i = 1; i <= MaxClients; i++) {
@@ -654,18 +656,26 @@ public Action Command_ShowGeo(int client, int args) {
             LookupGeoip(i);
         }
         
-        char ip[32];
-        GetClientIP(i, ip, sizeof(ip));
-        
         char geo[192];
         FormatGeoDisplay(g_ClientGeo[i].countryName, g_ClientGeo[i].countryCode,
                          g_ClientGeo[i].region, g_ClientGeo[i].city, geo, sizeof(geo));
         
         count++;
-        if (client == 0) {
-            PrintToServer("%d. %N (IP: %s) - %s", count, i, ip, geo);
+        if (bShowIp) {
+            char ip[32];
+            GetClientIP(i, ip, sizeof(ip));
+            
+            if (client == 0) {
+                PrintToServer("%d. %N (IP: %s) - %s", count, i, ip, geo);
+            } else {
+                CPrintToChat(client, "{green}%d. {lightgreen}%N{default} (IP: {green}%s{default}) - {lightgreen}%s", count, i, ip, geo);
+            }
         } else {
-            CPrintToChat(client, "{green}%d. {lightgreen}%N{default} (IP: {green}%s{default}) - {lightgreen}%s", count, i, ip, geo);
+            if (client == 0) {
+                PrintToServer("%d. %N - %s", count, i, geo);
+            } else {
+                CPrintToChat(client, "{green}%d. {lightgreen}%N{default} - {lightgreen}%s", count, i, geo);
+            }
         }
     }
     
@@ -674,7 +684,17 @@ public Action Command_ShowGeo(int client, int args) {
     } else {
         CPrintToChat(client, "{default}当前在场玩家: %d 名", count);
     }
-    
+}
+
+// sm_geo：普通玩家可用，只显示名称 + 归属地，不暴露原始 IP。
+public Action Command_ShowGeo(int client, int args) {
+    ShowPlayersGeo(client, false);
+    return Plugin_Handled;
+}
+
+// sm_ip：仅管理员（服务器控制台 client==0 始终可用），显示归属地及原始 IP。
+public Action Command_ShowIp(int client, int args) {
+    ShowPlayersGeo(client, true);
     return Plugin_Handled;
 }
 

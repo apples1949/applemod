@@ -33,7 +33,7 @@ native bool L4D2_FixTeamShuffle_IsFixComplete();
 // For cvars
 ConVar g_hAfkWarnSpecTime, g_hAfkSpecTime, g_hAfkWarnKickTime, g_hAfkKickTime,
  	g_hAfkCheckInterval, g_hAfkKickEnabled, g_hAfkSaferoomIgnore, g_hAfkSafeRoomExitGrace,
-	g_hImmuneAccess, g_hSayResetTime, g_hSpecAfkMsgEnable, g_hAutoSpecSteamIds, g_hImmuneSteamIds, g_hImmuneIps, g_hImmuneNames,
+	g_hImmuneAccess, g_hSayResetTime, g_hSpecAfkMsgEnable, g_hAutoSpecSteamIds, g_hImmuneSteamIds,
 	g_hIgnoreDeadSurvivorSlot, g_hKickNotify;
 
 int afkWarnSpecTime, afkSpecTime, afkWarnKickTime, 
@@ -78,8 +78,6 @@ bool g_bFixTeamShuffleRunning;	// 队伍修正插件是否正处于锁队还原�
 char g_sAccesslvl[AdminFlags_TOTAL];
 char g_sAutoSpecSteamIds[AUTOSPEC_IDS_MAX];
 char g_sImmuneSteamIds[AUTOSPEC_IDS_MAX];
-char g_sImmuneIps[AUTOSPEC_IDS_MAX];
-char g_sImmuneNames[AUTOSPEC_IDS_MAX];
 bool g_bRoundActive;
 Handle PlayerLeftStartTimer, afkCheckThreadTimer;
 Handle g_hStartTimer;
@@ -203,10 +201,8 @@ public void OnPluginStart()
 	g_hImmuneAccess 		= CreateConVar("l4d_specafk_immune_access_flag", 	"-1", "拥有这些权限标志的玩家在旁观时不会被踢出（默认 -1 = 不按权限免疫，所有玩家都会被警告/踢出；填权限标志如 z = 拥有该标志的玩家免疫；留空 = 所有人免疫，会关闭旁观踢人功能）", FCVAR_NOTIFY);
 	g_hSayResetTime 		= CreateConVar("l4d_specafk_say_reset", 			"1", "设为1时，玩家在聊天框发言将重置计时", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hSpecAfkMsgEnable 	= CreateConVar("l4d_specafk_join_hint_msg", 		"0", "设为1时，向AFK旁观者显示\"你正在旁观，加入任何队伍开始游戏\"的提示", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_hAutoSpecSteamIds 	= CreateConVar("l4d_specafk_autospec_steamids", 	"76561198760610101", "符合条件的 SteamID64 玩家将自动被移动到旁观，且不会被本插件踢出（多个用逗号分隔）", FCVAR_NOTIFY);
-	g_hImmuneSteamIds 		= CreateConVar("l4d_specafk_immune_steamids", 	"76561198760610101", "这些 SteamID 玩家在旁观时不会被本插件警告/踢出（多个用逗号分隔；支持 SteamID64 / STEAM_1:0:x / [U:1:x] 三种写法，可直接照抄 auth 日志；默认值与 l4d_specafk_autospec_steamids 相同）", FCVAR_NOTIFY);
-	g_hImmuneIps 			= CreateConVar("l4d_specafk_immune_ips", 			"", "这些 IP（或 IP 前缀，如 192.168.1.）的玩家在旁观时不会被本插件警告/踢出（多个用逗号分隔；不使用 Steam 认证，用于 NoSteam 客户端兜底）", FCVAR_NOTIFY);
-	g_hImmuneNames 		= CreateConVar("l4d_specafk_immune_names", 		"", "这些显示名在旁观时不会被本插件警告/踢出（多个用逗号分隔；默认空 = 关闭）。注意：显示名由玩家自行修改，任何人改成同名即可绕过踢出，仅在 SteamID/IP 都取不到时（如 NoSteam 客户端）才建议填写", FCVAR_NOTIFY);
+	g_hAutoSpecSteamIds 	= CreateConVar("l4d_specafk_autospec_steamids", 	"", "符合条件的 SteamID64 玩家将自动被移动到旁观，且不会被本插件踢出（多个用逗号分隔）", FCVAR_NOTIFY);
+	g_hImmuneSteamIds 		= CreateConVar("l4d_specafk_immune_steamids", 	"", "这些 SteamID64 玩家在旁观时不会被本插件警告/踢出（多个用逗号分隔；只认 SteamID64）", FCVAR_NOTIFY);
 	g_hIgnoreDeadSurvivorSlot = CreateConVar("l4d_specafk_ignore_dead_survivor_slot", "1", "1=生还者队里还有死亡生还者占着名额时，不把生还者侧算作可补位（默认）；0=沿用旧行为（只要 survivorHumans < survivor_limit 且有存活 AI Bot 就算可补位）", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hKickNotify = CreateConVar("l4d_specafk_kick_notify", "0", "1=踢人时全服播报\"某人因旁观不补位被踢出\"；0=不播报（默认，只踢人不出提示）", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
@@ -243,8 +239,6 @@ public void OnPluginStart()
 	g_hSpecAfkMsgEnable.AddChangeHook(ConVarChanged);
 	g_hAutoSpecSteamIds.AddChangeHook(ConVarChanged);
 	g_hImmuneSteamIds.AddChangeHook(ConVarChanged);
-	g_hImmuneIps.AddChangeHook(ConVarChanged);
-	g_hImmuneNames.AddChangeHook(ConVarChanged);
 	g_hIgnoreDeadSurvivorSlot.AddChangeHook(ConVarChanged);
 	g_hAfkSlotMode.AddChangeHook(ConVarChanged);
 	g_hAfkPrefix.AddChangeHook(ConVarChanged);
@@ -298,8 +292,6 @@ void ReadCvars()
 
 	g_hAutoSpecSteamIds.GetString(g_sAutoSpecSteamIds, sizeof(g_sAutoSpecSteamIds));
 	g_hImmuneSteamIds.GetString(g_sImmuneSteamIds, sizeof(g_sImmuneSteamIds));
-	g_hImmuneIps.GetString(g_sImmuneIps, sizeof(g_sImmuneIps));
-	g_hImmuneNames.GetString(g_sImmuneNames, sizeof(g_sImmuneNames));
 
 	// ===== 合并版开关 =====
 	if (g_hAfkIdleDistance != null)
@@ -670,19 +662,16 @@ bool HasAccess(int client, char[] sAcclvl)
 }
 
 // 玩家的 SteamID 是否命中逗号分隔的名单
-// 名单项支持三种写法，方便直接照抄 l4d2_steam_bypass.log / OnClientAuthorized 打印的 auth：
-//   SteamID64 "76561197960265728"、Steam2 "STEAM_1:0:123456"、Steam3 "[U:1:123456]"
+// 只认 SteamID64（"76561197960265728"）。Steam2/Steam3、IP、显示名一律不参与匹配：
+// Steam2/3 可被重新生成、IP 会变、显示名由玩家自行修改，都不能作为豁免依据。
 bool IsSteamIdInList(int client, const char[] sList)
 {
 	if (strlen(sList) == 0)
 		return false;
 
 	// NoSteam 客户端在认证完成前可能取不到 auth，此时返回 false（不影响其它免疫名单）
-	char sAuth64[32], sAuth2[32], sAuth3[32];
-	bool bHas64 = GetClientAuthId(client, AuthId_SteamID64, sAuth64, sizeof(sAuth64));
-	bool bHas2 = GetClientAuthId(client, AuthId_Steam2, sAuth2, sizeof(sAuth2));
-	bool bHas3 = GetClientAuthId(client, AuthId_Steam3, sAuth3, sizeof(sAuth3));
-	if (!bHas64 && !bHas2 && !bHas3)
+	char sAuth64[32];
+	if (!GetClientAuthId(client, AuthId_SteamID64, sAuth64, sizeof(sAuth64)))
 		return false;
 
 	char sIds[AUTOSPEC_IDS_MAX];
@@ -696,9 +685,7 @@ bool IsSteamIdInList(int client, const char[] sList)
 		if (sParts[i][0] == '\0')
 			continue;
 
-		if ((bHas64 && StrEqual(sParts[i], sAuth64, false))
-			|| (bHas2 && StrEqual(sParts[i], sAuth2, false))
-			|| (bHas3 && StrEqual(sParts[i], sAuth3, false)))
+		if (StrEqual(sParts[i], sAuth64, false))
 			return true;
 	}
 
@@ -730,80 +717,10 @@ Action tmrForceAutoSpec(Handle timer, int userid)
 	return Plugin_Continue;
 }
 
-// 旁观免疫名单：不再使用玩家可自行修改的显示名做免疫，避免改名绕过踢出
+// 旁观免疫名单：只按 SteamID64 匹配（IP 会变、显示名可被任意玩家伪造，都不作为豁免依据）
 bool IsImmuneSteamId(int client)
 {
 	return IsSteamIdInList(client, g_sImmuneSteamIds);
-}
-
-// 玩家的 IP 是否命中逗号分隔的名单：名单项以 '.' 结尾时按前缀匹配（如 "192.168.1."），
-// 否则要求完全相等。IP 与 Steam 认证无关，用于给 NoSteam 客户端（暖服机器人等）兜底
-bool IsIpInList(int client, const char[] sList)
-{
-	if (strlen(sList) == 0)
-		return false;
-
-	char sIP[32];
-	if (!GetClientIP(client, sIP, sizeof(sIP)))
-		return false;
-
-	char sIds[AUTOSPEC_IDS_MAX];
-	strcopy(sIds, sizeof(sIds), sList);
-
-	char sParts[16][48];
-	int iCount = ExplodeString(sIds, ",", sParts, sizeof(sParts), sizeof(sParts[]));
-	for (int i = 0; i < iCount; i++)
-	{
-		TrimString(sParts[i]);
-		int iLen = strlen(sParts[i]);
-		if (iLen == 0)
-			continue;
-
-		if (sParts[i][iLen - 1] == '.')
-		{
-			// 前缀匹配（例如 192.168.1.）
-			if (StrContains(sIP, sParts[i], false) == 0)
-				return true;
-		}
-		else if (StrEqual(sParts[i], sIP, false))
-		{
-			return true;
-		}
-	}
-
-	return false;
-}
-
-bool IsImmuneIp(int client)
-{
-	return IsIpInList(client, g_sImmuneIps);
-}
-
-// 按显示名的免疫名单（可选，默认空）。显示名是玩家可自行修改的，所以它只是 SteamID / IP 都不可用
-// 时（例如 NoSteam 客户端拿不到 auth）的兜底手段，填了就等于接受"改名即可绕过"这个代价
-bool IsImmuneName(int client)
-{
-	if (strlen(g_sImmuneNames) == 0)
-		return false;
-
-	char sName[MAX_NAME_LENGTH];
-	GetClientName(client, sName, sizeof(sName));
-
-	char sIds[AUTOSPEC_IDS_MAX];
-	strcopy(sIds, sizeof(sIds), g_sImmuneNames);
-
-	char sParts[16][48];
-	int iCount = ExplodeString(sIds, ",", sParts, sizeof(sParts), sizeof(sParts[]));
-	for (int i = 0; i < iCount; i++)
-	{
-		TrimString(sParts[i]);
-		if (sParts[i][0] == '\0')
-			continue;
-		if (StrEqual(sParts[i], sName, false))
-			return true;
-	}
-
-	return false;
 }
 
 // Match SuperVersus ownership: a dead body still reserves its idle human's seat.
@@ -1457,11 +1374,11 @@ Action afkCheckThread(Handle timer)
 				afkResetTimers(i);
 				continue;
 			}
-			// 免疫名单（l4d_specafk_immune_steamids / _ips / _names）里的玩家：
+			// 免疫名单（l4d_specafk_immune_steamids，只认 SteamID64）里的玩家：
 			// 既不强制旁观，也不警告/踢出。原来免疫判断只在"已经是旁观"的踢人分支里，
 			// 在游戏中的免疫账号仍会被 AFK 逻辑压去旁观；这里补上"不旁观"。
 			// 放在 autospec 之前：同一账号同时出现在两个名单时，免疫优先（不旁观）。
-			if (IsImmuneSteamId(i) || IsImmuneIp(i) || IsImmuneName(i))
+			if (IsImmuneSteamId(i))
 			{
 				afkResetTimers(i);
 				continue;
@@ -1625,7 +1542,7 @@ Action afkCheckThread(Handle timer)
 			else if (afkKickEnabled && !bSkipFillDetection && CanClientFillTeam(i))
 			{
 				// If the player is not registered ...
-				if (HasAccess(i, g_sAccesslvl) == false && !IsAutoSpecPlayer(i) && !IsImmuneSteamId(i) && !IsImmuneIp(i) && !IsImmuneName(i)) // 有权限、符合自动旁观 cvar 或在免疫 SteamID / IP / 名字名单里的玩家不警告不踢出
+				if (HasAccess(i, g_sAccesslvl) == false && !IsAutoSpecPlayer(i) && !IsImmuneSteamId(i)) // 有权限、符合自动旁观 cvar 或在免疫 SteamID64 名单里的玩家不警告不踢出
 				{
 					// l4d2_afk_spectator_cap：同时进入倒计时的旁观者已达上限时，只重置计时不警告（0 = 不限）
 					if (!SpectatorPunishAllowed(i))

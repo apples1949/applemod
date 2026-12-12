@@ -965,10 +965,10 @@ public void
 
 	/* 坦克视野测试指令(与原 l4d2_tank_vision.sp 同名, 便于沿用习惯) */
 	RegConsoleCmd("sm_tankvision", Cmd_TankVision, "查看当前坦克的视野判定/扣控制权状态");
-	RegConsoleCmd("sm_tankvision_dbg", Cmd_TankVisionDebug, "坦克视野调试档位: 0=安静 1=每秒一条(含是否看得见) 2=再加范围/扣控日志");
-	RegConsoleCmd("sm_tankvision_set", Cmd_TankVisionSet, "测试: 强制当前坦克可见范围 sm_tankvision_set <范围> [秒], 0=取消");
-	RegConsoleCmd("sm_tankvision_time", Cmd_TankVisionTime, "调试: 查看/改插件统计的坦克存活时间 sm_tankvision_time [秒|+N|-N]");
-	RegConsoleCmd("sm_tankvision_trac", Cmd_TankVisionTrac, "调试: 查看/改坦克的跟踪石命中加成 sm_tankvision_trac [0|1]");
+	RegAdminCmd("sm_tankvision_dbg", Cmd_TankVisionDebug, ADMFLAG_ROOT, "坦克视野调试档位: 0=安静 1=每秒一条(含是否看得见) 2=再加范围/扣控日志");
+	RegAdminCmd("sm_tankvision_set", Cmd_TankVisionSet, ADMFLAG_ROOT, "测试: 强制当前坦克可见范围 sm_tankvision_set <范围> [秒], 0=取消");
+	RegAdminCmd("sm_tankvision_time", Cmd_TankVisionTime, ADMFLAG_ROOT, "调试: 查看/改插件统计的坦克存活时间 sm_tankvision_time [秒|+N|-N]");
+	RegAdminCmd("sm_tankvision_trac", Cmd_TankVisionTrac, ADMFLAG_ROOT, "调试: 查看/改坦克的跟踪石命中加成 sm_tankvision_trac [0|1]");
 	RegAdminCmd("sm_tankvision_frust", Cmd_TankVisionFrust, ADMFLAG_ROOT, "查看/设置当前坦克怒气 sm_tankvision_frust [值] (0=满控制权, 100=掉控)");
 
 	if (g_bLateLoad)

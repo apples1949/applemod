@@ -316,10 +316,8 @@ public Action Command_BanIp(int client, int args)
 				
 	ReplyBoth(client, "[SM] %t", "Ban added");
 
-	/* 真正写库是异步的（l4d2_banned 的 OnBanIdentity → 查询 → INSERT），
-	 * 这一句先告诉管理员"结果马上单独报"，避免原版那句无条件 "Ban added" 被误当成"库已写入"。 */
-	ReplyDbPending(client);
-	
+	/* IP 封禁必须由引擎写入 banned_ip.cfg 才真正生效；l4d2_banned 的 OnBanIdentity
+	 * 对 BANFLAG_IP 返回 Plugin_Continue，不写数据库，因此这里不再提示"数据库待写入"。 */
 	BanIdentity(arg, 
 				minutes, 
 				BANFLAG_IP, 
@@ -451,12 +449,17 @@ public Action Command_Unban(int client, int args)
 	LogAction(client, -1, "\"%L\" removed ban (filter \"%s\")", client, arg);
 	RemoveBan(arg, ban_flags, "sm_unban", client);
 
-	/* RemoveBan 带非空 command，所以 l4d2_banned 的 OnRemoveBan 会被触发并 SQL_Delete。
-	 * 这里补一条服务器日志：rcon 下能直接看到"库里删了没"在 l4d2_banned 的日志里对得上。 */
-	PrintToServer("[basebans] sm_unban: %s -> RemoveBan（l4d2_banned 会删库记录）", arg);
+	/* RemoveBan 带非空 command，所以 l4d2_banned 的 OnRemoveBan 会被触发。
+	 * IP 封禁由引擎 banned_ip.cfg 负责；SteamID 封禁才会删数据库记录。 */
+	if (ban_flags & BANFLAG_IP)
+		PrintToServer("[basebans] sm_unban: %s -> RemoveBan（IP 封禁由引擎 banned_ip.cfg 移除）", arg);
+	else
+		PrintToServer("[basebans] sm_unban: %s -> RemoveBan（l4d2_banned 会删库记录）", arg);
 
 	ReplyBoth(client, "[SM] %t", "Removed bans matching", arg);
-	ReplyDbPending(client);
+
+	if (!(ban_flags & BANFLAG_IP))
+		ReplyDbPending(client);
 
 	return Plugin_Handled;
 }

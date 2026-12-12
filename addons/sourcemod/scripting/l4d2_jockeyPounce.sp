@@ -200,6 +200,12 @@ float GetPounceHeight(int client)
 
 void DistanceJumped(int client, int victim)
 {
+	/* 没有合法受害者就不结算:后面的提示与延迟伤害都依赖这个索引 */
+	if (victim <= 0 || victim > MaxClients || !IsClientInGame(victim))
+	{
+		return;
+	}
+
 	/* 高扑高度(游戏单位):只认本次连续滞空期内的落差 */
 	float pounceHeight = GetPounceHeight(client);
 
@@ -274,12 +280,33 @@ void DistanceJumped(int client, int victim)
 
 	// timer idea by dirtyminuth, damage dealing by pimpinjuice http://forums.alliedmods.net/showthread.php?t=111684
 	// added some L4D2 specific checks
-	DataPack pack = CreateDataPack();
-	pack.WriteCell(damage);
-	pack.WriteCell(victim);
-	pack.WriteCell(client);
+	/* CreateDataTimer 会通过 by-ref 参数创建并交给计时器一个全新的 DataPack,
+	   所以必须先建计时器, 再往 pack 里写数据 */
+	DataPack pack;
+	Handle timer = CreateDataTimer(0.1, timer_stock_applyDamage, pack, TIMER_FLAG_NO_MAPCHANGE);
+	if (timer == null)
+	{
+		delete pack;
+		return;
+	}
 
-	CreateTimer(0.1, timer_stock_applyDamage, pack, TIMER_FLAG_NO_MAPCHANGE);
+	pack.WriteCell(damage);
+
+	/* 延迟伤害只保存 userid: 0.1 秒内断线/换人后 GetClientUserId 永远返回 0,
+	   不会把伤害结算到复用了同一索引的另一名玩家身上 */
+	int victimUserId = 0;
+	if (victim > 0 && victim <= MaxClients && IsClientConnected(victim))
+	{
+		victimUserId = GetClientUserId(victim);
+	}
+	pack.WriteCell(victimUserId);
+
+	int attackerUserId = 0;
+	if (client > 0 && client <= MaxClients && IsClientConnected(client))
+	{
+		attackerUserId = GetClientUserId(client);
+	}
+	pack.WriteCell(attackerUserId);
 }
 
 /* -----------------------------------------------------------
@@ -290,13 +317,28 @@ public Action timer_stock_applyDamage(Handle timer, DataPack pack)
 {
 	pack.Reset();
 	int damage = pack.ReadCell();
-	int victim = pack.ReadCell();
-	int attacker = pack.ReadCell();
-	delete pack;
+	int victimUserId = pack.ReadCell();
+	int attackerUserId = pack.ReadCell();
 
-	if (!IsClientInGame(victim))
+	/* CreateDataTimer 连同 TIMER_DATA_HNDL_CLOSE 自动释放 DataPack, 这里不要 delete */
+
+	int victim = GetClientOfUserId(victimUserId);
+	int attacker = GetClientOfUserId(attackerUserId);
+
+	if (victim <= 0 || victim > MaxClients || !IsClientConnected(victim) || !IsClientInGame(victim))
 	{
 		return Plugin_Continue;
+	}
+
+	/* 攻击者可以已离开: 这时只用 -1 作为 point_hurt 的激活者并清理 userid */
+	if (attacker > 0 && attacker <= MaxClients && IsClientConnected(attacker) && IsClientInGame(attacker))
+	{
+		attackerUserId = GetClientUserId(attacker);
+	}
+	else
+	{
+		attacker = 0;
+		attackerUserId = 0;
 	}
 
 	float victimPos[3];
@@ -322,7 +364,7 @@ public Action timer_stock_applyDamage(Handle timer, DataPack pack)
 
 	// Teleport, activate point_hurt
 	TeleportEntity(entPointHurt, victimPos, NULL_VECTOR, NULL_VECTOR);
-	AcceptEntityInput(entPointHurt, "Hurt", (attacker && attacker < MaxClients && IsClientInGame(attacker)) ? attacker : -1);
+	AcceptEntityInput(entPointHurt, "Hurt", (attacker > 0 && attacker <= MaxClients && IsClientInGame(attacker)) ? attacker : -1);
 
 	// Config, delete point_hurt
 	DispatchKeyValue(entPointHurt, "classname", "point_hurt");
@@ -330,7 +372,7 @@ public Action timer_stock_applyDamage(Handle timer, DataPack pack)
 	KillEntNextFrame(entPointHurt);
 
 	// Dispatch global UserMessage notification of the event
-	GlobalPounceAnnouncement(attacker, victim, damage);
+	GlobalPounceAnnouncement(attackerUserId, victimUserId, damage);
 
 	return Plugin_Continue;
 }
@@ -366,7 +408,7 @@ void PerformBlind(int target, int amount)
 	EndMessage();
 }
 
-void GlobalPounceAnnouncement(int attacker, int victim, int damage)
+void GlobalPounceAnnouncement(int attackerUserId, int victimUserId, int damage)
 {
 	Handle bf = StartMessageAll("PZDmgMsg");
 	if (bf == null)
@@ -375,8 +417,8 @@ void GlobalPounceAnnouncement(int attacker, int victim, int damage)
 	}
 
 	BfWriteByte(bf, HUNTER_DAMAGE_POUNCE_MSGID);
-	BfWriteShort(bf, GetClientUserId(attacker));
-	BfWriteShort(bf, GetClientUserId(victim));
+	BfWriteShort(bf, attackerUserId);
+	BfWriteShort(bf, victimUserId);
 	BfWriteShort(bf, 0);    // Unknown
 	BfWriteShort(bf, damage);
 

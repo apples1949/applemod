@@ -8,7 +8,7 @@
 			{
 				"signature"	"CBasePlayer::SetPunchAngle"
 				"callconv"	"thiscall"
-				"return"	"int"
+				"return"	"void"
 				"this"		"entity"
 				"arguments"
 				{

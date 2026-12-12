@@ -541,10 +541,11 @@ int
 	g_strPlayerInfData[MAXTRACKED][plyMaxSize],
 	g_strRoundPlayerInfData[MAXTRACKED][2][plyMaxSize], 		// player data for infected action per team (team is survivor team! -- when infected player was on opposite team)
 	g_iPlayers = 0,
+	g_iBotBaseClient[MAXCHARACTERS] = { -1, ... },				// 该角色槽的固定 BOT_<chr> 归属；重复角色 bot 走唯一 key
 	g_iConsoleBufChunks = 0;
 	
 float
-	g_fHighestFlow[4];											// highest flow a survivor was seen to have in the round (per character 0-3)
+	g_fHighestFlow[MAXPLAYERS + 1];								// highest flow a survivor was seen to have in the round (per client slot)
 
 char
 	g_sPlayerName[MAXTRACKED][MAXNAME],
@@ -1229,7 +1230,7 @@ void RoundReallyStarting()
 	}
 
 	// clear furthest flow
-	for (i = 0; i < 4; i++) {
+	for (i = 1; i <= MaxClients; i++) {
 		g_fHighestFlow[i] = 0.0;
 	}
 
@@ -6779,19 +6780,15 @@ int GetPauseTime(int bRound, int bTeam, int team, bool bCurrentOnly = false)
 // safe furthest flow seen for each living survivor
 void SaveFurthestFlows()
 {
-	int chr;
-	float fTmp;
-
 	for (int i = 1; i <= MaxClients; i++) {
 		if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_SURVIVOR || !IsPlayerAlive(i)) {
 			continue;
 		}
 
-		chr = GetPlayerCharacter(i);
-		fTmp = L4D2Direct_GetFlowDistance(i);
+		float fTmp = L4D2Direct_GetFlowDistance(i);
 
-		if (fTmp > g_fHighestFlow[chr]) {
-			g_fHighestFlow[chr] = fTmp;
+		if (fTmp > g_fHighestFlow[i]) {
+			g_fHighestFlow[i] = fTmp;
 		}
 	}
 }
@@ -7443,12 +7440,69 @@ int GetPlayerIndexForClient(int client)
 
 	// fake clients:
 	if (IsFakeClient(client)) {
-		FormatEx(sSteamId, sizeof(sSteamId), "BOT_%i", GetPlayerCharacter(client));
+		int chr = GetPlayerCharacter(client);
+		if (chr < 0 || chr >= MAXCHARACTERS) {
+			chr = 0;
+		}
+
+		// 每个角色槽只让第一只 bot 使用固定的 BOT_<chr>；12v12 里角色重复的
+		// 第 5+ 只 bot 用带 userid 的唯一 key，避免所有同名 bot 撞进同一个桶。
+		if (g_iBotBaseClient[chr] != client) {
+			int owner = g_iBotBaseClient[chr];
+			if (owner <= 0 || owner > MaxClients || !IsClientInGame(owner) || !IsFakeClient(owner)) {
+				g_iBotBaseClient[chr] = client;
+			}
+		}
+
+		if (g_iBotBaseClient[chr] == client) {
+			FormatEx(sSteamId, sizeof(sSteamId), "BOT_%i", chr);
+		} else if (client > 0 && client <= MaxClients && IsClientConnected(client)) {
+			int userid = GetClientUserId(client);
+			if (userid != 0) {
+				FormatEx(sSteamId, sizeof(sSteamId), "BOT_%i_U%i", chr, userid);
+			} else {
+				FormatEx(sSteamId, sizeof(sSteamId), "BOT_%i_C%i", chr, client);
+			}
+		} else {
+			FormatEx(sSteamId, sizeof(sSteamId), "BOT_%i_C%i", chr, client);
+		}
 	} else {
 		GetClientAuthId(client, AuthId_Steam2, sSteamId, sizeof(sSteamId));
 	}
 
 	return GetPlayerIndexForSteamId(sSteamId, client);
+}
+
+// 64 槽环形复用：把一个玩家索引的累计/本回合数据、队伍归属和身份全部清零。
+void ResetTrackedPlayerSlot(int index)
+{
+	if (index < 0 || index >= MAXTRACKED) {
+		return;
+	}
+
+	for (int stat = 0; stat <= MAXPLYSTATS; stat++) {
+		g_strPlayerData[index][stat] = 0;
+		g_strRoundPlayerData[index][0][stat] = 0;
+		g_strRoundPlayerData[index][1][stat] = 0;
+	}
+
+	for (int stat = 0; stat <= MAXINFSTATS; stat++) {
+		g_strPlayerInfData[index][stat] = 0;
+		g_strRoundPlayerInfData[index][0][stat] = 0;
+		g_strRoundPlayerInfData[index][1][stat] = 0;
+	}
+
+	for (int team = 0; team < 2; team++) {
+		g_iPlayerGameTeam[team][index] = -1;
+	}
+
+	for (int team = 0; team < 3; team++) {
+		g_iPlayerRoundTeam[team][index] = -1;
+	}
+
+	g_sPlayerId[index][0] = '\0';
+	g_sPlayerName[index][0] = '\0';
+	g_sPlayerNameSafe[index][0] = '\0';
 }
 
 // if not found, stores the steamid for a new index, stores the name and safe name too
@@ -7468,6 +7522,16 @@ int GetPlayerIndexForSteamId(const char[] steamId, int client = -1)
 	if (g_iPlayers >= MAXTRACKED) {
 		ClearTrie(g_hTriePlayers);
 
+		// 索引 4..63 会被重新分配；旧槽位的历史数据必须逐项清零，
+		// 否则新玩家会继承上一个占用者的累计/回合统计、队伍归属和名字。
+		for (int reused = FIRST_NON_BOT; reused < MAXTRACKED; reused++) {
+			ResetTrackedPlayerSlot(reused);
+		}
+
+		for (int chr = 0; chr < MAXCHARACTERS; chr++) {
+			g_iBotBaseClient[chr] = -1;
+		}
+
 		// 清表后把 bot 的固定映射补回来(与 OnPluginStart 里一致), 免得 bot 去占用 4..63 的真人槽位.
 		SetTrieValue(g_hTriePlayers, "BOT_0", 0);
 		SetTrieValue(g_hTriePlayers, "BOT_1", 1);
@@ -7479,6 +7543,9 @@ int GetPlayerIndexForSteamId(const char[] steamId, int client = -1)
 
 	// add it
 	pIndex = g_iPlayers;
+
+	// 二次保险：任何新分配的索引都从零开始，绝不继承旧占用者的数据。
+	ResetTrackedPlayerSlot(pIndex);
 	SetTrieValue(g_hTriePlayers, steamId, pIndex);
 
 	// store steam id
@@ -7668,7 +7735,8 @@ void WriteStatsToFile(int iTeam, bool bSecondHalf)
 	char sTmpMap[64];
 
 	// filename: <dir/> <date>_<time>_<roundno>_<mapname>.txt
-	char path[128];
+	char path[PLATFORM_MAX_PATH];
+	char sRelativePath[PLATFORM_MAX_PATH];
 
 	// create the file
 	if (g_bModeCampaign || !bSecondHalf || !strlen(g_sStatsFile)) {
@@ -7683,8 +7751,8 @@ void WriteStatsToFile(int iTeam, bool bSecondHalf)
 	}
 
 	// add directory to filename
-	FormatEx(path, sizeof(path), "%s%s", DIR_OUTPUT, g_sStatsFile);
-	BuildPath(Path_SM, path, PLATFORM_MAX_PATH, path);
+	FormatEx(sRelativePath, sizeof(sRelativePath), "%s%s", DIR_OUTPUT, g_sStatsFile);
+	BuildPath(Path_SM, path, sizeof(path), sRelativePath);
 
 	// build stats content
 	if (bFirstWrite) {
@@ -7727,11 +7795,9 @@ void WriteStatsToFile(int iTeam, bool bSecondHalf)
 			continue;
 		}
 
-		if (clients < 4) {
-			// GetEntPropFloat(i, Prop_Data, "m_farthestSurvivorFlowAtDeath");	 // this doesn't work/exist
-			// instead, we're tracking it per character 0-3
-			farFlowDist[clients] = g_fHighestFlow[clients];
-		}
+		// GetEntPropFloat(i, Prop_Data, "m_farthestSurvivorFlowAtDeath");	 // this doesn't work/exist
+		// instead, we're tracking it per client slot (supports 12v12).
+		farFlowDist[clients] = g_fHighestFlow[i];
 		
 		curFlowDist[clients] = L4D2Direct_GetFlowDistance(i);
 		clients++;
@@ -7751,7 +7817,7 @@ void WriteStatsToFile(int iTeam, bool bSecondHalf)
 	for (i = 0; i < clients; i++) {
 		Format(strTmpLine, sizeof(strTmpLine), "%s%.2f;%.2f;",
 				strTmpLine,
-				(i < 4) ? farFlowDist[i] : 0.0,
+				farFlowDist[i],
 				curFlowDist[i]
 		);
 	}

@@ -298,6 +298,9 @@ void UnloadAccelerator()
 		}
 
 		ServerExecute();
+
+		/* regex2 只在上面这个 if 分支里创建：离开分支前必须释放，否则每次无人重启都会泄漏一个 Handle。 */
+		delete regex2;
 	}
 	
 	delete regex;

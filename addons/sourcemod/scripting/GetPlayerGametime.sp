@@ -12,19 +12,29 @@
 #define SECONDS_PER_MINUTE	 60
 
 // Steam Web API: 玩家主页(Steam 个人资料)游戏时长
-#define PROFILE_GAMETIME_URL "http://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?format=json&appids_filter[0]=550"
+#define PROFILE_GAMETIME_URL "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?format=json&appids_filter[0]=550"
 
 /*
  * 变更记录
+ * 1.6.3 (2026-12-12)
+ *   加固: 豁免名单 GetPlayerGametimeExemptSteamIds 改为只认 SteamID64。
+ *         旧实现同时接受 SteamID64 / Steam2(STEAM_X:Y:Z) / Steam3([U:1:x]) 三种写法,
+ *         匹配口径不统一; 现在只做 AuthId_SteamID64 比较, cfg 里只填 17 位 SteamID64。
+ *         默认值仍为空字符串(空 = 关闭豁免名单), cfg 未做任何改动。
+ *   改进: sm_playertime 改为按玩家游戏时长排序输出。
+ *         排序键优先"成就统计时长"(i_StatTime), 没有则用"玩家主页时长"(i_ProfileTime),
+ *         两路时长都没有的排在最后并保持 client index 顺序; 整体由大到小(时长最长在前)。
+ *         SPLMode=1 时每个队伍内部各自排序, 分隔线逻辑不变;
+ *         SPLMode=0 时全体按同一规则排序后输出。AnnouncePlayerTime 显示内容未改。
  * 1.6.2 (2026-12-08)
  *   修复: 暖服机器人(只站旁观暖服、不进队伍的那个账号)会被本插件自动踢出。
  *         原因: 限制判定对所有"非 fake 客户端"一视同仁, 暖服号这类小号的成就统计时长
  *         通常正好落在 (LimitPlayerMinGametime, LimitPlayerMaxGametime) 区间里,
  *         LimitPlayerMode=1 时直接 KickClient, 于是它每次连进来都被踢一次。
- *         现在新增免疫名单 GetPlayerGametimeExemptSteamIds(默认值就是暖服机器人账号,
- *         与 kickloading.sp / L4DVSAutoSpectateOnAFK.sp 的默认值一致): 名单内账号
+ *         现在新增免疫名单 GetPlayerGametimeExemptSteamIds(默认留空, 需要服主在 cfg 里
+ *         自行填写暖服机器人等账号; 不再硬编码任何 SteamID): 名单内账号
  *         不查询时长、不播报、也不做任何时长限制, LimitPlayer 与 Event_PlayerTeam
- *         两条入口都拦掉; 把该 cvar 设为空即可关闭免疫名单。
+ *         两条入口都拦掉; 留空即关闭免疫名单。
  *   顺带: LimitPlayer 增加 IsFakeClient 守卫, 防 fake 客户端(游戏 bot)继承到时长状态后被限制。
  * 1.6.1 (2026-11-11)
  *   修复: 时长限制在"双数据源"下实际只按一路判定。
@@ -44,7 +54,7 @@ public Plugin myinfo =
 	name		= "get player gametime",
 	author		= "apples1949 , 豆瓣酱な , deepseek",
 	description = "",
-	version		= "1.6.2",
+	version		= "1.6.3",
 	url			= "https://github.com/apples1949",
 };
 
@@ -70,6 +80,7 @@ int	   i_ProfileUserID[MAXPLAYERS + 1];
 int	   i_PlayerTime[MAXPLAYERS + 1];
 int	   i_StatTime[MAXPLAYERS + 1];
 int	   i_ProfileTime[MAXPLAYERS + 1];
+int	   i_SortTime[MAXPLAYERS + 1];	// sm_playertime 排序临时表: 下标=client, 值=排序用时长(秒)
 int	   i_StatState[MAXPLAYERS + 1];
 int	   i_ProfileState[MAXPLAYERS + 1];
 bool   b_Announced[MAXPLAYERS + 1];
@@ -131,7 +142,7 @@ ConVar c_ExemptSteamIds;
 
 char   chatFile[128];
 char   s_APIKey[128];
-// 时长限制免疫名单(逗号分隔, 支持 SteamID64 / STEAM_X:Y:Z / [U:1:x] 三种写法)
+// 时长限制免疫名单(逗号分隔, 只认 SteamID64 一种写法)
 // 名单内账号(暖服机器人等)不查询时长、不播报、也不做任何时长限制
 char   g_sExemptSteamIds[256];
 
@@ -263,15 +274,15 @@ public void OnPluginStart()
 	c_QueryMode				 = CreateConVar("QueryGametimeMode", "3", "查询哪些来源的玩家游戏时长？1=玩家主页 2=成就统计 3=两者都查询", FCVAR_NOTIFY, true, 1.0, true, 3.0);
 	c_CheckPlayerProfileCount = CreateConVar("CheckPlayerProfileCount", "3", "查询玩家主页游戏时长的次数？0=禁用玩家主页查询", FCVAR_NOTIFY, true, 0.0);
 	c_SteamCheck				 = CreateConVar("GetPlayerGametimeSteamCheck", "1", "开启后检测玩家 SteamID 是否验证成功：必须经过 OnClientAuthorized 和 OnClientPostAdminCheck 两个验证流程，否则不返回获取的玩家游戏时长。0:禁用 1:启用", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	c_APIKey				 = CreateConVar("GetPlayerGametimeAPIKey", "", "Steam Web API Key(查询玩家主页游戏时长用)，留空则禁用玩家主页查询，申请: https://steamcommunity.com/dev/apikey", FCVAR_NOTIFY);
+	c_APIKey				 = CreateConVar("GetPlayerGametimeAPIKey", "", "Steam Web API Key(查询玩家主页游戏时长用)，留空则禁用玩家主页查询，申请: https://steamcommunity.com/dev/apikey", FCVAR_PROTECTED);
 
 	// 调试输出开关: 只写服务器控制台, 不进玩家聊天; 默认关闭(以前是 #if DEBUG 编译期硬编码刷全体聊天)
 	c_Debug					 = CreateConVar("GetPlayerGametimeDebug", "0", "调试模式: 是否在服务器控制台打印时长查询与限制判定的内部信息? 0:禁用 1:启用", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 
-	// 时长限制免疫名单: 暖服机器人这类"只站旁观暖服"的账号写在这里, 插件既不查询它的时长,
-	// 也不会因时长把它踢出/转旁观。默认值 = 现在在用的暖服机器人账号(与 kickloading.sp /
-	// L4DVSAutoSpectateOnAFK.sp 的默认值一致); 留空 = 关闭免疫名单, 所有账号都按规则判定。
-	c_ExemptSteamIds		 = CreateConVar("GetPlayerGametimeExemptSteamIds", "76561198760610101", "这些 SteamID 的账号不查询游戏时长, 也不会因游戏时长被踢出/转旁观(暖服机器人等)。多个用逗号分隔; 支持 SteamID64 / STEAM_X:Y:Z / [U:1:x] 三种写法; 留空=关闭免疫名单", FCVAR_NOTIFY);
+	// 时长限制免疫名单: 暖服机器人这类"只站旁观暖服"的账号由服主在 cfg 里填写,
+	// 插件既不查询它的时长, 也不会因时长把它踢出/转旁观。
+	// 默认留空(不再硬编码任何 SteamID); 留空 = 关闭免疫名单, 所有账号都按规则判定。
+	c_ExemptSteamIds		 = CreateConVar("GetPlayerGametimeExemptSteamIds", "", "这些 SteamID 的账号不查询游戏时长, 也不会因游戏时长被踢出/转旁观(暖服机器人等)。多个用逗号分隔; 只认 SteamID64(17 位数字, 如 76561197960265728); 留空=关闭免疫名单", FCVAR_NOTIFY);
 
 	g_cvMinUpdateRate		 = FindConVar("sv_minupdaterate");
 	g_cvMaxUpdateRate		 = FindConVar("sv_maxupdaterate");
@@ -452,18 +463,15 @@ bool IsClientSteamVerified(int client)
 }
 
 // 玩家的 SteamID 是否命中逗号分隔的名单。
-// 名单项支持三种写法, 方便直接照抄 OnClientAuthorized / auth 日志里的 auth:
-//   SteamID64 "76561197960265728"、Steam2 "STEAM_1:0:123456"、Steam3 "[U:1:123456]"
+// 名单项只认 SteamID64(17 位数字, 如 "76561197960265728"), 不再接受
+// Steam2 "STEAM_1:0:123456" 与 Steam3 "[U:1:123456]", 三种写法并存时匹配口径不统一。
 bool IsSteamIdInList(int client, const char[] sList)
 {
 	if (strlen(sList) == 0) return false;
 
 	// NoSteam 客户端在认证完成前可能取不到 auth, 此时按"不在名单里"处理
-	char sAuth64[32], sAuth2[32], sAuth3[32];
-	bool bHas64 = GetClientAuthId(client, AuthId_SteamID64, sAuth64, sizeof(sAuth64));
-	bool bHas2  = GetClientAuthId(client, AuthId_Steam2, sAuth2, sizeof(sAuth2));
-	bool bHas3  = GetClientAuthId(client, AuthId_Steam3, sAuth3, sizeof(sAuth3));
-	if (!bHas64 && !bHas2 && !bHas3) return false;
+	char sAuth64[32];
+	if (!GetClientAuthId(client, AuthId_SteamID64, sAuth64, sizeof(sAuth64))) return false;
 
 	char sParts[16][48];
 	int  iCount = ExplodeString(sList, ",", sParts, sizeof(sParts), sizeof(sParts[]));
@@ -472,9 +480,7 @@ bool IsSteamIdInList(int client, const char[] sList)
 		TrimString(sParts[i]);
 		if (sParts[i][0] == '\0') continue;
 
-		if ((bHas64 && StrEqual(sParts[i], sAuth64, false))
-			|| (bHas2 && StrEqual(sParts[i], sAuth2, false))
-			|| (bHas3 && StrEqual(sParts[i], sAuth3, false)))
+		if (StrEqual(sParts[i], sAuth64, false))
 			return true;
 	}
 
@@ -793,6 +799,59 @@ Action TimerProfileRetry(Handle timer, any userid)
 	return Plugin_Stop;
 }
 
+// 排序键: 优先"成就统计时长", 该路没有值(<=0)时用"玩家主页时长";
+// 两路都没有(<=0)返回 0, 这类玩家排在最后。
+int GetPlayerTimeSortValue(int client)
+{
+	if (i_StatTime[client] > 0) return i_StatTime[client];
+	if (i_ProfileTime[client] > 0) return i_ProfileTime[client];
+	return 0;
+}
+
+// SortCustom1D 比较函数: 按游戏时长由大到小(时长最长在前)。
+// 时长相同(含两路都没有的 0)时按 client index 升序, 保证"两路都没有时长"的那批人
+// 仍保持原有 client index 顺序, 不会被排序打乱。
+public int SortPlayerTimeDesc(int elem1, int elem2, const int[] array, Handle hndl)
+{
+	if (i_SortTime[elem1] > i_SortTime[elem2]) return -1;
+	if (i_SortTime[elem1] < i_SortTime[elem2]) return 1;
+	if (elem1 < elem2) return -1;
+	if (elem1 > elem2) return 1;
+	return 0;
+}
+
+// 收集指定队伍(team=0 表示不按队伍过滤)的玩家, 按游戏时长排序后逐个播报。
+// 收集条件与原实现保持一致: 按队伍时要求已连接且在该队; team=0 时用 IsValidClient。
+void AnnounceTeamTimeByGametime(int team)
+{
+	int iClients[MAXPLAYERS + 1];
+	int iSize = 0;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (team == 0)
+		{
+			if (!IsValidClient(i) || IsFakeClient(i)) continue;
+		}
+		else
+		{
+			if (!IsClientInGame(i) || IsFakeClient(i) || !IsClientConnected(i) || GetClientTeam(i) != team) continue;
+		}
+
+		i_SortTime[i] = GetPlayerTimeSortValue(i);
+		iClients[iSize++] = i;
+	}
+
+	if (iSize > 1)
+	{
+		SortCustom1D(iClients, iSize, SortPlayerTimeDesc);
+	}
+
+	for (int i = 0; i < iSize; i++)
+	{
+		AnnouncePlayerTime(iClients[i]);
+	}
+}
+
 Action cmdplayertime(int client, int args)
 {
 	DebugMsg("sm_playertime 指令已执行");
@@ -811,42 +870,19 @@ Action cmdplayertime(int client, int args)
 			}
 		}
 		if (survivorCount == 1) CPrintToChatAll("{olive}-------------------------------------------------------------------");
-		for (int i = 1; i <= MaxClients; i++)
-		{
-			if (IsClientInGame(i) && !IsFakeClient(i) && IsClientConnected(i) && GetClientTeam(i) == 2)
-			{
-				AnnouncePlayerTime(i);
-			}
-		}
+		AnnounceTeamTimeByGametime(2);
 		if (survivorCount == 1) CPrintToChatAll("{olive}-------------------------------------------------------------------");
 		if (infectedCount == 1) CPrintToChatAll("{green}-------------------------------------------------------------------");
-		for (int i = 1; i <= MaxClients; i++)
-		{
-			if (IsClientInGame(i) && !IsFakeClient(i) && IsClientConnected(i) && GetClientTeam(i) == 3)
-			{
-				AnnouncePlayerTime(i);
-			}
-		}
+		AnnounceTeamTimeByGametime(3);
 		if (infectedCount == 1) CPrintToChatAll("{green}-------------------------------------------------------------------");
 		if (spectatorCount == 1) CPrintToChatAll("-------------------------------------------------------------------");
-		for (int i = 1; i <= MaxClients; i++)
-		{
-			if (IsClientInGame(i) && !IsFakeClient(i) && IsClientConnected(i) && GetClientTeam(i) == 1)
-			{
-				AnnouncePlayerTime(i);
-			}
-		}
+		AnnounceTeamTimeByGametime(1);
 		if (spectatorCount == 1) CPrintToChatAll("-------------------------------------------------------------------");
 	}
 	else
 	{
-		for (int i = 1; i <= MaxClients; i++)
-		{
-			if (IsValidClient(i) && !IsFakeClient(i))
-			{
-				AnnouncePlayerTime(i);
-			}
-		}
+		// 按玩家顺序输出(SPLMode=0)时, 同样按游戏时长整体排序
+		AnnounceTeamTimeByGametime(0);
 	}
 
 	return Plugin_Handled;

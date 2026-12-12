@@ -159,6 +159,7 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	CreateNative("L4D2_FixTeamShuffle_Start", Native_Start);
 	CreateNative("L4D2_FixTeamShuffle_Abort", Native_Abort);
 	CreateNative("L4D2_FixTeamShuffle_IsFixComplete", Native_IsFixComplete);
+	CreateNative("L4D2_FixTeamShuffle_IsVoteBlocked", Native_IsVoteBlocked);
 
 	RegPluginLibrary("l4d2_fix_team_shuffle_edi");
 	return APLRes_Success;
@@ -188,6 +189,14 @@ public any Native_IsFixComplete(Handle plugin, int numParams)
 	return !IsRestoreLocked();
 }
 
+public any Native_IsVoteBlocked(Handle plugin, int numParams)
+{
+	if (g_cvEnabled == null || g_cvNoVotes == null)
+		return false;
+
+	return g_cvEnabled.BoolValue && g_cvNoVotes.BoolValue && IsRestoreLocked();
+}
+
 // ========== OnPluginStart ==========
 
 public void OnPluginStart()
@@ -215,11 +224,10 @@ public void OnPluginStart()
 		"启用插件时是否在锁队期间拦截玩家发起的 callvote / vote（0=不拦截 1=拦截）",
 		FCVAR_NONE, true, 0.0, true, 1.0);
 
-	// 与 l4d_team_unscramble 实际生效值一致：其源码声明默认 10 但上限 6，
-	// SourceMod 会把默认值钳制到 6；这里直接使用 6，避免 readme/配置歧义。
+	// 服务器配置使用 20 次；这里把上限同步到 20，避免 ConVar 静默钳制到 6。
 	g_cvAttempts = CreateConVar("l4d2_fix_team_shuffle_attempts", "6",
-		"每个玩家还原失败后的最大重试次数（1-6）。玩家未选队时无限等待，不消耗次数",
-		FCVAR_NONE, true, 1.0, true, 6.0);
+		"每个玩家还原失败后的最大重试次数（1-20）。玩家未选队时无限等待，不消耗次数",
+		FCVAR_NONE, true, 1.0, true, 20.0);
 
 	g_cvTime = CreateConVar("l4d2_fix_team_shuffle_time", "45.0",
 		"换图后还原处理的超时秒数，时间到强制解锁（最小 15 秒）",

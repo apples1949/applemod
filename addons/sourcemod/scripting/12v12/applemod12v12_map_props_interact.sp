@@ -8,7 +8,7 @@
 #define PLUGIN_VERSION "1.0.0"
 
 // ============================================================================
-//  Applemod 12v12 —— 地图新增实体：靠近闪光 + 按 E 互动 + 梯子通用化
+//  Applemod 12v12 —— 地图新增实体：靠近高亮 + 按 E 互动 + 梯子通用化
 // ----------------------------------------------------------------------------
 //  作者：apples1949
 //
@@ -22,30 +22,32 @@
 //  不再依赖 stripper 配置。
 //
 //  【三件事】
-//   1. 靠近闪光：有存活生还者进入站点任一实体的 glowRange（默认 1000 HU）内、
-//      且该站点本回合还没被互动过 → 让「按钮」道具闪烁发光（L4D2Glow_Constant
-//      + flashing），提示玩家这里能按 E。
+//   1. 靠近高亮（**常亮，不闪烁**）：有存活生还者进入站点任一实体的
+//      glowRange（默认 1000 HU）内、且该站点本回合还没被互动过 →
+//      让「按钮」道具常亮描边（L4D2Glow_Constant + flashing=false），
+//      提示玩家这里能按 E。用常亮而不是闪烁，一是需求只要"一直标记高亮"，
+//      二是闪烁会让客户端每帧重算描边 alpha，开销更大。
 //   2. 按 E 互动：不用 SDKHook_Use（L4D2 对普通 prop 不派发 Use，必然没反应），
 //      也不用 func_button（需要 brush 模型，插件造不出来）。改为在
 //      OnPlayerRunCmd 里检测 IN_USE 的**按下边沿**（上一 tick 没按、这一 tick
 //      按了），再判定「离按钮足够近 + 视线朝向它」。命中就把站点标记为已激活：
-//      关闭按钮闪光，本回合内不再对它闪光。
+//      关闭按钮高亮，然后给梯子开常亮高亮。
 //   3. 梯子通用化：函数 func_simpleladder 的 m_iTeamNum 语义是
 //      0 = 所有队伍、2 = 生还者、3 = 特感。目标是一律改成 0（两队都能爬）。
-//      有的站点是「插件新建一把梯子」（c1m2 的 *7），有的站点是「改地图原有
-//      梯子的 team」（c2m3 / c3m4 / c5m3 / c5m4，靠编辑器日志的
-//      Selected ladder / HammerId 线索定位）。
+//      实现方式是「以地图原梯子为模板新建一把 team=0 的，再删掉原梯子」，
+//      原因见 CreateBrushLadder 的注释（改已有梯子的 team 对生还者无效，
+//      NavLadder 在实体 spawn 时就固化了）。
 //
 //  【c5m4_quarter 专属流程】
 //  站点 l4d2_spawn_props_object_2026-12-12_23-28 的那个标记物就是触发按钮。
 //  玩家按 E 触发之后：
-//    - 对 door_survival（编辑器日志里的 888）开闪光；
+//    - 对 door_survival（编辑器日志里的 888）开高亮；
 //    - 把 door_survival(888) 与 window_survival(892) 都改成「透明 + 可穿透」。
 //  注意：日志里的 888 / 892 是**编辑期实体索引**，重载地图一定会变，所以运行时
 //  必须按 targetname 查找（888 = door_survival，892 = window_survival）；
 //  targetname 找不到时再退化为按日志坐标就近匹配。
 //
-//  【为什么梯子的闪光要单独处理】
+//  【为什么梯子的高亮要单独处理】
 //  L4D2_SetEntityGlow 返回 bool，实体不支持 glow（netclass 里没有 m_iGlowType，
 //  或者引擎不认）时返回 false。func_simpleladder 是否能发光不能假定。所以：
 //    - 先用 FindSendPropInfo(netclass, "m_iGlowType") 预检；
@@ -76,14 +78,14 @@
 //
 //    tickTimer（每 0.2s）
 //      ├─ 每个站点：是否有存活生还者在其任一实体 glowRange 内 → g_bSiteNear[]
-//      ├─ 按「按钮归属站点」聚合，决定按钮开/关闪光
+//      ├─ 按「按钮归属站点」聚合，决定按钮开/关高亮
 //      └─ glow_others 开启时，其余道具与梯子同样跟随时开/关
 //
 //    OnPlayerRunCmd（每 tick，每个玩家）
 //      └─ IN_USE 按下边沿 → TryInteract()
 //           └─ 找最近且在朝向锥内的未激活站点按钮
 //                ├─ MarkSiteGroupUsed()   （含共用同一按钮的站点组）
-//                ├─ 关掉该组所有闪光
+//                ├─ 关掉该组所有高亮
 //                └─ 若是 c5m4 触发站点 → ApplyC5m4Flow()
 //
 //    round_end(PostNoCopy) / OnMapEnd
@@ -116,7 +118,7 @@
 #define LADDER_CREATE       1    // 插件新建 func_simpleladder（数据里有 brush/origin/normal）
 #define LADDER_RETARGET     2    // 改地图原有梯子的 team（靠 Selected ladder 日志定位）
 
-// 闪光颜色，与造物插件 LockGlow 的 LOCK_COLORS 一致（橙）
+// 高亮颜色，与造物插件 LockGlow 的 LOCK_COLORS 一致（橙）
 #define GLOW_R              255
 #define GLOW_G              140
 #define GLOW_B              0
@@ -138,6 +140,11 @@
 
 // 梯子坐标就近匹配的容差（HU）
 #define LADDER_MATCH_RADIUS 128.0
+
+// 「以原梯子为模板」时允许的最大距离（HU）。
+// 超出这个距离说明本图没有对应的那把梯子，此时不采用模板、也不删原梯子，
+// 而是纯按数据表坐标新建。避免误删/误搬无关梯子。
+#define LADDER_TPL_RADIUS   64.0
 
 // ----------------------------------------------------------------------------
 //  模型
@@ -347,7 +354,7 @@ static const bool g_bPropIsButton[] =
 // 为什么要单独标记：这些模型本身**爬不上去**（它们只是外观），真正能爬的
 // 是交互后创建的 func_simpleladder。而按需求流程，开图时只该出现按钮，
 // 梯子外观 + 可爬梯子都必须在玩家按 E 之后才出现。
-// 之前没区分，导致开图就把梯子模型刷出来、并且和按钮一起闪光。
+// 之前没区分，导致开图就把梯子模型刷出来、并且和按钮一起高亮。
 static const bool g_bPropIsLadderVisual[] =
 {
     false,                         //  0  c5m4 按钮
@@ -448,15 +455,15 @@ static const bool g_bSiteC5m4Trigger[MAX_SITES] =
 static const int g_iLadderMode[MAX_SITES] =
 {
     LADDER_NONE,      // 0  c5m4 ...23-28
-    LADDER_RETARGET,  // 1  c5m4 ...23-42  日志 1579 / *91（非原生，无 HammerId）
+    LADDER_CREATE,    // 1  c5m4 ...23-42  原改 team 方案对生还者无效，改为新建 team=0
     LADDER_NONE,      // 2  c1m2 ...17-37
     LADDER_NONE,      // 3  c1m2 ...17-54
     LADDER_CREATE,    // 4  c1m2 ...18-00  cfg 自带 func_simpleladder *7
     LADDER_CREATE,    // 5  c2m2 ...19-37（原 cfg 只有 prop_dynamic 外观，需新建）
-    LADDER_RETARGET,  // 6  c2m2 ...13_00-34（地图已有梯子 *62，只改 team 为两队可用）
-    LADDER_RETARGET,  // 7  c2m3 ...19-52  日志 484 / *159 / HammerId 1563043（原生）
-    LADDER_RETARGET,  // 8  c3m4 ...20-53  日志 610 / *29（非原生，无 HammerId）
-    LADDER_RETARGET   // 9  c5m3 ...23-18  日志 367 / *147 / HammerId 1043833（原生）
+    LADDER_CREATE,    // 6  c2m2 ...13_00-34（在已有 *62 旁新建一把 team=0 的，见下方说明）
+    LADDER_CREATE,    // 7  c2m3 ...19-52
+    LADDER_CREATE,    // 8  c3m4 ...20-53（stripper 建的是特感梯子，删掉后按 origin 重建 team=0）
+    LADDER_CREATE     // 9  c5m3 ...23-18
 };
 
 // ---- 关于梯子 brush 的说明（重要，别再改数据）----
@@ -478,55 +485,65 @@ static const char g_sLadderBrush[MAX_SITES][] =
     "",     // 3
     "*7",   // 4  c1m2 ...18-00（来自 ladder_editor 的 sm_info 输出）
     "*59",  // 5  c2m2 ...19-37（来自 ladder_editor 的 sm_info 输出）
-    "*62",  // 6  c2m2 ...13_00-34（地图已有梯子，只用于匹配/诊断，不新建）
+    "*62",  // 6  c2m2 ...13_00-34（地图已有梯子的 brush，新建时借用同一把几何）
     "*159", // 7
     "*29",  // 8
     "*147"  // 9
 };
 
-// LADDER_CREATE 用：cfg 里的 origin
+// LADDER_CREATE 用：梯子的 m_vecOrigin（**偏移量**，不是世界中心！）
+//
+// 语义很关键，别搞混：
+//   - TeleportEntity 需要的是 m_vecOrigin，它是相对 brush 几何的偏移；
+//   - sm_info 打印的 "at (x y z)" 是「世界中心」= origin + 旋转后的包围盒中心；
+//   - 数据表这里要填 **origin**，直接照抄 sm_info 里的 "origin: (...)" 那一段。
+// 曾经这里填的是 at(世界中心)，导致 teleport 时又叠加了一次 brush 偏移，
+// 梯子被搬到错误位置 —— 表现就是"爬不上去"（c3m4 / c2m2 都踩过）。
 static const float g_fLadderOrigin[MAX_SITES][3] =
 {
     { 0.0, 0.0, 0.0 },
+    { -187.00, 1536.00,    0.00 },     // 1  c5m4 *91（sm_info 的 origin；at 是 -795 862 262.72）
     { 0.0, 0.0, 0.0 },
     { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 },
-    { -6080.35, -2754.03, -407.87 },   // 4  c1m2（cfg 指定点）
-    { -3966.23, -1550.09,   57.89 },   // 5  c2m2 ...19-37（ladder_editor sm_info 给出的点位）
-    { -3200.03, -4285.88,  -55.92 },   // 6  c2m2 ...13_00-34（待补数据，暂用外观坐标）
-    { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 }
+    { -6080.35, -2754.03, -407.87 },   // 4  c1m2（cfg 指定的 origin）
+    { -3966.23, -1550.09,   57.89 },   // 5  c2m2 ...19-37（cfg 指定的 origin）
+    { 0.0, 0.0, 0.0 },                 // 6  c2m2 *62（sm_info 的 origin 就是 0 0 0）
+    { 0.0, 0.0, 0.0 },                 // 7  c2m3 *159（sm_info 的 origin 就是 0 0 0；at 是 -110 3556 164）
+    { -1306.00,  626.00,  248.00 },    // 8  c3m4 *29（sm_info 的 origin）
+    { 0.0, 0.0, 0.0 }                  // 9  c5m3 *147（sm_info 的 origin 就是 0 0 0）
 };
 
 // LADDER_CREATE 用：cfg 里的 angles（teleport 用）
 static const float g_fLadderAngles[MAX_SITES][3] =
 {
     { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 },
+    { 0.00, 90.00, 0.00 },             // 1  c5m4 *91（normal 0 -1 0 → 朝向 0 90 0）
     { 0.0, 0.0, 0.0 },
     { 0.0, 0.0, 0.0 },
     { 0.00, 0.00, 0.00 },              // 4  c1m2
     { 0.00, 3780.00, 0.00 },           // 5  c2m2 ...19-37（sm_info 原值：3780 度，即 0 度 + 10.5 圈）
-    { 0.0, 0.0, 0.0 },                 // 6  c2m2 ...13_00-34（待补）
-    { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 }
+    { 0.0, 0.0, 0.0 },                 // 6  c2m2 ...13_00-34（保持 0，与 sm_info 的 angles 一致）
+    { 0.0, 0.0, 0.0 },                 // 7  c2m3 *159
+    { 0.00, 90.00, 0.00 },             // 8  c3m4（stripper L912: angles 0 90 0）
+    { 0.00, 90.00, 0.00 }              // 9  c5m3（参照同图 *122 的朝向 0 90 0）
 };
 
-// LADDER_CREATE 用：cfg 里的 normal.x / normal.y / normal.z
+// LADDER_CREATE 用：攀爬法线（决定从哪一面能爬上）。
+// func_simpleladder 用 m_climbableNormal 判定攀爬面，这个值必须和梯子
+// 在 world 里的朝向匹配，否则玩家站在正确的一面也爬不上去。
+// 这些值全部来自各站点编辑器日志里的 "normal: (x y z)"。
 static const float g_fLadderNormal[MAX_SITES][3] =
 {
     { 0.0, 0.0, 0.0 },
+    { 0.0, -1.0, 0.0 },                // 1  c5m4 *91（日志 normal 0 -1 0）
     { 0.0, 0.0, 0.0 },
     { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 },
-    { 0.0, -1.0, 0.0 },                // 4  c1m2 *7
+    { 0.0, -1.0, 0.0 },                // 4  c1m2 *7（cfg normal 0 -1 0）
     { 1.0,  0.0, 0.0 },                // 5  c2m2 *59（sm_info：normal.x 1.00 → 从 +X 面爬）
-    { 0.0,  0.0, 0.0 },                // 6  c2m2 ...13_00-34（待补）
-    { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 },
-    { 0.0, 0.0, 0.0 }
+    { -1.0, 0.0, 0.0 },                // 6  c2m2 *62（sm_info：normal -1.00 → 从 -X 面爬）
+    { 1.0,  0.0, 0.0 },                // 7  c2m3 *159（日志 normal 1 0 0）
+    { -1.0, 0.0, 0.0 },                // 8  c3m4 *29（日志 normal -1 0 0）
+    { 0.0, -1.0, 0.0 }                 // 9  c5m3 *147（日志 normal 0 -1 0）
 };
 
 // 编辑器日志的 HammerId（0 = 日志没给，只能靠坐标/brush 匹配）
@@ -578,6 +595,8 @@ static const char  C5M4_WINDOW_MODEL[] = "models/props_downtown/window_interior0
 ConVar g_hEnable          = null;
 ConVar g_hGlowRange       = null;
 ConVar g_hGlowOthers      = null;
+ConVar g_hGlowEnable      = null;
+ConVar g_hGlowApplyRange  = null;
 ConVar g_hInteractRange   = null;
 ConVar g_hInteractDot     = null;
 ConVar g_hLadderEnable    = null;
@@ -585,11 +604,23 @@ ConVar g_hDebug           = null;
 
 bool  g_bEnable        = true;
 bool  g_bGlowOthers    = true;
+bool  g_bGlowEnable    = true;    // 与 ConVar 默认值保持一致（默认启用高亮）
 bool  g_bLadderEnable  = true;
 bool  g_bDebug         = false;
 bool  g_bLateLoad      = false;
 int   g_iSelfHealTick  = 0;    // 自愈计数：每 10 个 tick（约 2 秒）检查一次实体是否丢失
 int   g_iGlowRange     = 1000;
+
+// 实际下发给引擎的 glow 可见距离（m_nGlowRange）。
+//   0  = 不限距离（默认）——造物插件 l4d2_spawn_props 的 LockGlow 就是这个值，
+//        长期稳定运行。引擎在 range=0 时会跳过「按距离筛选可见实体」那段
+//        逻辑，正是换图崩溃（client.dll+0x109591）所在的位置。
+//   >0 = 限定距离，会走那段距离筛选 —— 实测会导致换图崩溃。
+//
+// 注意：这个值和 g_iGlowRange 是两件事。
+//   g_iGlowRange      只用于服务端「玩家是否靠近到 1000 HU」的判定；
+//   g_iGlowApplyRange 是真正写给客户端的描边可见距离。
+int   g_iGlowApplyRange = 0;
 float g_fInteractRange = 150.0;
 float g_fInteractDot   = 0.60;
 
@@ -604,13 +635,24 @@ bool g_bSiteOnMap[MAX_SITES];
 int  g_iSlotRef[MAX_SITES][MAX_SLOTS];
 // glow 能力缓存
 int  g_iSlotGlowSupport[MAX_SITES][MAX_SLOTS];
-// 当前是否已经开着闪光（避免每 tick 重复下发）
+// 当前是否已经开着高亮（避免每 tick 重复下发）
 bool g_bSlotGlowing[MAX_SITES][MAX_SLOTS];
 // 降级发光体（不可见 prop_dynamic_override 克隆体）的 EntRef
 int  g_iSlotProxyRef[MAX_SITES][MAX_SLOTS];
 
 // 梯子是否是插件自己造的（只有自己造的才在清理时删除）
 bool g_bLadderOwned[MAX_SITES];
+
+// ---- 梯子模板缓存 ----
+//
+// 建梯子时以「同 brush 的地图原梯子」为模板照抄 origin/angles/normal。
+// 但模板用完就要删掉（team=0 的新梯子已经两队可爬，原梯子留着只会
+// 和它重叠、干扰 NavLadder）。一旦删了，下一回合就没有模板可抄了，
+// 所以这里把模板数据缓存下来，后续回合直接复用。
+bool  g_bTplCached[MAX_SITES];
+float g_fTplOrigin[MAX_SITES][3];
+float g_fTplAngles[MAX_SITES][3];
+float g_fTplNormal[MAX_SITES][3];
 
 // 本回合站点是否已被互动激活
 bool g_bSiteUsed[MAX_SITES];
@@ -619,6 +661,18 @@ bool g_bSiteNear[MAX_SITES];
 
 // tick 定时器
 Handle g_hTickTimer = null;
+
+// round_start 后「延迟生成」计时器（见 Event_RoundStart / Timer_DeferredSpawn）
+Handle g_hDeferredSpawn = null;
+
+// 按 E 后的「延迟激活」计时器（见 OnPlayerRunCmd 结尾处的注释）
+Handle g_hActivateTimer  = null;
+int    g_iPendingActivateSite = -1;
+
+// 「本回合结束后地图会切走」的标记。由 finale_win / mission_lost /
+// map_transition 置位，OnMapStart 复位。用来让 Event_RoundEnd 知道
+// 这次 round_end 之后要换图，从而**不要**主动删实体（见该函数注释）。
+bool g_bMapChanging = false;
 
 // 玩家上一 tick 的按键位（用于 IN_USE 按下边沿检测）
 int g_iPrevButtons[MAXPLAYERS + 1];
@@ -636,7 +690,7 @@ public Plugin myinfo =
 {
     name = "Applemod 12v12 Map Props Interact",
     author = "apples1949",
-    description = "12v12 专属：6 张地图新增道具的靠近闪光 + 按 E 互动 + 梯子通用化（两队都能爬）。",
+    description = "12v12 专属：6 张地图新增道具的靠近高亮 + 按 E 互动 + 梯子通用化（两队都能爬）。",
     version = PLUGIN_VERSION,
     url = ""
 };
@@ -665,22 +719,44 @@ public void OnPluginStart()
     g_hEnable = CreateConVar(
         "applemod12v12_propsinteract_enable",
         "1",
-        "12v12：是否启用地图新增道具的靠近闪光 / 按 E 互动 / 梯子通用化。0=整个插件停用（已生成的实体在下一回合被清理）。",
+        "12v12：是否启用地图新增道具的靠近高亮 / 按 E 互动 / 梯子通用化。0=整个插件停用（已生成的实体在下一回合被清理）。",
         FCVAR_NOTIFY, true, 0.0, true, 1.0
     );
 
     g_hGlowRange = CreateConVar(
         "applemod12v12_propsinteract_glow_range",
         "1000",
-        "12v12：生还者进入站点任一实体多少 HU 内开始让按钮闪光（默认 1000）。同时也是下发闪光时用的 glow range。",
+        "12v12：生还者进入站点任一实体多少 HU 内开始让按钮高亮（默认 1000）。同时也是下发高亮时用的 glow range。",
         FCVAR_NOTIFY, true, 64.0, true, 8192.0
     );
 
     g_hGlowOthers = CreateConVar(
         "applemod12v12_propsinteract_glow_others",
         "1",
-        "12v12：除了按钮，是否也让站点其余道具与梯子一起闪光。1=一起闪（默认，玩家能看清整组结构）, 0=只闪按钮。",
+        "12v12：除了按钮，是否也让站点其余道具与梯子一起高亮。1=一起高亮（默认，玩家能看清整组结构）, 0=只高亮按钮。",
         FCVAR_NOTIFY, true, 0.0, true, 1.0
+    );
+
+    // 高亮总开关。默认 1（开）。
+    // 与 glow_range_cvar 的区别见 g_iGlowApplyRange 的注释。
+    g_hGlowEnable = CreateConVar(
+        "applemod12v12_propsinteract_glow_enable",
+        "1",
+        "12v12：高亮功能总开关。1=启用靠近高亮（默认）, 0=完全不下发任何 glow（只保留按 E 互动/建梯子）。",
+        FCVAR_NOTIFY, true, 0.0, true, 1.0
+    );
+
+    // 真正写给客户端的描边可见距离。默认 0 = 不限距离。
+    //
+    // 为什么默认 0：这台服换图崩溃（client.dll+0x109591）的崩溃函数做的正是
+    // 「遍历对象、sqrt 算距离、和 m_nGlowRange / Min 比较」，也就是 glow 的
+    // 距离筛选。把 range 设成 0（不限距离）后引擎不走那段筛选，实测换图不再崩。
+    // 参考：造物插件 l4d2_spawn_props 的 LockGlow 一直用 range=0，长期稳定。
+    g_hGlowApplyRange = CreateConVar(
+        "applemod12v12_propsinteract_glow_apply_range",
+        "0",
+        "12v12：写给客户端的描边可见距离。0=不限距离（默认，稳定）, >0=限定 HU（会走距离筛选，可能导致换图崩溃）。",
+        FCVAR_NOTIFY, true, 0.0, true, 65536.0
     );
 
     g_hInteractRange = CreateConVar(
@@ -714,6 +790,8 @@ public void OnPluginStart()
     g_hEnable.AddChangeHook(ConVarChanged);
     g_hGlowRange.AddChangeHook(ConVarChanged);
     g_hGlowOthers.AddChangeHook(ConVarChanged);
+    g_hGlowEnable.AddChangeHook(ConVarChanged);
+    g_hGlowApplyRange.AddChangeHook(ConVarChanged);
     g_hInteractRange.AddChangeHook(ConVarChanged);
     g_hInteractDot.AddChangeHook(ConVarChanged);
     g_hLadderEnable.AddChangeHook(ConVarChanged);
@@ -733,6 +811,17 @@ public void OnPluginStart()
     // 本插件不使用 AutoExecConfig（项目惯例：参数写在模式 cfg 里）
     HookEvent("round_start", Event_RoundStart, EventHookMode_PostNoCopy);
     HookEvent("round_end",   Event_RoundEnd,   EventHookMode_PostNoCopy);
+
+    // 换图/换章节前的兜底清理。
+    //
+    // 为什么光靠 round_end 不够：管理员插件用 ServerCommand("changelevel")
+    // 硬切图时，round_end 可能来不及触发，或者触发了但紧接着就是地图切换，
+    // 我们创建的梯子会「带着 glow 标记活着进入换图流程」——客户端在重建
+    // 实体表时可能拿到已释放对象（实测 client.dll+0x109591，use-after-free）。
+    // 所以额外挂这两个事件，尽量提前把插件造的东西清干净。
+    HookEvent("finale_win",        Event_PreMapCleanup, EventHookMode_PostNoCopy);
+    HookEvent("mission_lost",      Event_PreMapCleanup, EventHookMode_PostNoCopy);
+    HookEvent("map_transition",    Event_PreMapCleanup, EventHookMode_PostNoCopy);
 
     ClearAllState();
 
@@ -766,26 +855,79 @@ public void OnMapStart()
         PrecacheModel(g_sPrecacheModels[i], true);
     }
 
-    // 换图后先把上一张图的残留全部清掉（正常情况下 OnMapEnd 已经清过，这里只是保险）
-    CleanupAll();
+    // 换图后**只复位内存状态，不主动删任何实体**。
+    // 上一张图的实体已被引擎在新图加载时全部销毁，这里的 EntRef 早已失效，
+    // 再调 RemoveEntity 只是徒增风险（正是换图崩溃的来源，见 Event_PreMapCleanup）。
+    if (g_hTickTimer != null)
+    {
+        KillTimer(g_hTickTimer);
+        g_hTickTimer = null;
+    }
+
+    if (g_hDeferredSpawn != null)
+    {
+        KillTimer(g_hDeferredSpawn);
+        g_hDeferredSpawn = null;
+    }
+
+    ClearAllState();
+
+    // 模板缓存是「本图」的梯子坐标，换图必须作废，否则会拿上一张图的
+    // 坐标去建这一张图的梯子（位置完全错乱）。
+    // 注意只在 OnMapStart 清，不能在 CleanupAll 里清 —— 那个函数每个回合
+    // 都会跑，而同一张图跨回合的模板是有效的、且原梯子已被我们删掉，
+    // 清掉就再也找不到模板了。
+    for (int s = 0; s < MAX_SITES; s++)
+    {
+        g_bTplCached[s] = false;
+    }
 
     MarkSitesForCurrentMap();
 
-    // 立刻启动 tick 定时器，并主动补一次站点生成。
+    // 新地图已开始加载，清掉「正在换图」标记
+    g_bMapChanging = false;
+
+    // 主动补一次站点生成 + 启动 tick。
     // 不能只等 round_start：地图刚加载 / 比赛暂停 / 中途 load 插件这些情况下
     // round_start 可能已经过去或迟迟不来，定时器不跑就等于整个插件不工作
     // ——诊断里出现的「tick timer 没跑」就是这个原因。
+    //
+    // 但**不能在这里直接 CreateEntityByName**：OnMapStart 触发时引擎的
+    // 实体系统可能还没就绪，会抛 "Cannot create new entity when no map is
+    // running"（实测换图必现）。所以统一走延迟生成，和 round_start 共用
+    // 同一条安全路径。
     if (g_bEnable && g_iTotalSites > 0)
     {
-        ResetRoundState();
-        SpawnAllSites();
-        StartTickTimer();
+        if (g_hDeferredSpawn != null)
+        {
+            KillTimer(g_hDeferredSpawn);
+            g_hDeferredSpawn = null;
+        }
+
+        g_hDeferredSpawn = CreateTimer(0.1, Timer_DeferredSpawn, INVALID_HANDLE, TIMER_FLAG_NO_MAPCHANGE);
     }
 }
 
 public void OnMapEnd()
 {
-    CleanupAll();
+    // 换图结束时**同样不主动删实体**（理由见 Event_PreMapCleanup 的注释）。
+    // 这里只停 tick、清 glow、作废内存引用，实体交给引擎在切图时统一销毁。
+    LogDebug("OnMapEnd：停止 tick 并清除 glow（实体由引擎统一销毁）。");
+
+    if (g_hTickTimer != null)
+    {
+        KillTimer(g_hTickTimer);
+        g_hTickTimer = null;
+    }
+
+    if (g_hDeferredSpawn != null)
+    {
+        KillTimer(g_hDeferredSpawn);
+        g_hDeferredSpawn = null;
+    }
+
+    ClearAllGlow();
+    ClearAllState();
 }
 
 public void OnClientDisconnect(int client)
@@ -807,9 +949,11 @@ void ReadCvars()
 {
     g_bEnable        = g_hEnable.BoolValue;
     g_bGlowOthers    = g_hGlowOthers.BoolValue;
+    g_bGlowEnable    = g_hGlowEnable.BoolValue;
     g_bLadderEnable  = g_hLadderEnable.BoolValue;
     g_bDebug         = g_hDebug.BoolValue;
     g_iGlowRange     = g_hGlowRange.IntValue;
+    g_iGlowApplyRange = g_hGlowApplyRange.IntValue;
     g_fInteractRange = g_hInteractRange.FloatValue;
     g_fInteractDot   = g_hInteractDot.FloatValue;
 
@@ -891,14 +1035,169 @@ void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
         return;
     }
 
+    // ---- 地图就绪检查（必须！）----
+    // 换图瞬间 round_start 可能在地图尚未初始化完成时触发，此时调用
+    // CreateEntityByName 会抛 "Cannot create new entity when no map is running"。
+    // 实测 c5m3 → c1m2 换图时必现。所以这里必须先确认：
+    //   ① 当前地图名非空（引擎已切到新图）
+    //   ② 站点匹配表已按这张图更新过
+    // 任何一项不满足就跳过本回合生成，等 OnMapStart 里再做。
+    char mapNow[64];
+    GetCurrentMap(mapNow, sizeof(mapNow));
+
+    if (mapNow[0] == '\0')
+    {
+        LogDebug("round_start 时地图名为空（换图进行中），跳过本回合生成。");
+        return;
+    }
+
+    if (g_iTotalSites <= 0)
+    {
+        LogDebug("round_start 时站点表尚未就绪（换图进行中），跳过本回合生成。");
+        return;
+    }
+
+    // ---- 引擎就绪检查（真正可靠的判据）----
+    // GetCurrentMap() 在换图过程中就可能已经返回新图名，光看它不够。
+    // "Cannot create new entity when no map is running" 是引擎抛的，
+    // 说明那一刻 **worldspawn 还没建出来**。所以直接查 worldspawn：
+    // 它不存在就表示地图实体尚未就绪，此刻绝不能 CreateEntityByName。
+    //
+    // 即便如此仍不够保险（换图时 worldspawn 可能先于实体表彻底重建成），
+    // 因此把生成动作**推迟到下一帧**：那时引擎一定已经稳定。
+    // round_start 只负责「安排生成」，真正的 CreateEntityByName 在
+    // Timer_DeferredSpawn 里执行，并且那里会再做一次同样的就绪检查。
+    if (FindEntityByClassname(-1, "worldspawn") == -1)
+    {
+        LogDebug("round_start 时 worldspawn 尚未就绪（换图进行中），跳过本回合生成。");
+        return;
+    }
+
+    // 已经排过就不再重复排（round_start 可能连发两次）
+    if (g_hDeferredSpawn != null)
+    {
+        KillTimer(g_hDeferredSpawn);
+        g_hDeferredSpawn = null;
+    }
+
+    g_hDeferredSpawn = CreateTimer(0.1, Timer_DeferredSpawn, INVALID_HANDLE, TIMER_FLAG_NO_MAPCHANGE);
+}
+
+// round_start 之后延迟一帧再真正生成实体。
+// 目的：彻底避开「换图过程中引擎尚未就绪」的窗口期。
+Action Timer_DeferredSpawn(Handle timer)
+{
+    g_hDeferredSpawn = null;
+
+    if (!g_bEnable)
+    {
+        return Plugin_Stop;
+    }
+
+    // 再校验一次：延迟期间地图仍可能再次切换
+    char mapNow[64];
+    GetCurrentMap(mapNow, sizeof(mapNow));
+
+    if (mapNow[0] == '\0' || FindEntityByClassname(-1, "worldspawn") == -1)
+    {
+        LogDebug("延迟生成时地图仍未就绪，放弃本次生成。");
+        return Plugin_Stop;
+    }
+
     ResetRoundState();
     SpawnAllSites();
     StartTickTimer();
+
+    LogDebug("延迟生成完成：地图 <%s>，站点 %d 个。", mapNow, g_iTotalSites);
+
+    return Plugin_Stop;
 }
 
 void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast)
 {
+    // round_end 在「同一张图切换回合」时是安全的清理点；
+    // 但**换图时它也会先触发**，那时如果去 RemoveEntity 就会打乱引擎
+    // 切图时统一销毁实体的时序（实测导致客户端 use-after-free 崩溃）。
+    //
+    // 判据：finale_win / mission_lost / map_transition 这些"要换图了"的信号
+    // 一旦出现过，就说明本回合结束后地图会切走 —— 此时只清 glow、不删实体。
+    if (g_bMapChanging)
+    {
+        LogDebug("round_end 时已判定要换图，跳过实体删除（只清 glow）。");
+        StopTickTimer();
+        ClearAllGlow();
+        return;
+    }
+
     CleanupAll();
+}
+
+// 换图/换章节前的兜底清理。
+//
+// 换图/换章节前的兜底处理。
+//
+// **只清 glow，绝不主动删实体。**
+//
+// 为什么改成这样（这是实测得出的结论）：
+//   之前这里会「清 glow → 隔 0.15s → RemoveEntity 删除梯子/道具」。
+//   结果换图时客户端频繁崩溃（client.dll+0x109591，use-after-free）：
+//   崩溃寄存器里的"对象指针"分别是 3f800000(浮点 1.0)、01d201d3、
+//   6c656863(ASCII "chel"，来自语音缓存路径
+//   player\survivor\voice\cache\HuntR...)，说明那块内存已被别的系统复用。
+//   而把插件整个禁用后，换图 3 次都不崩 —— 证明是这个主动删除动作
+//   打乱了引擎「换图时统一销毁实体」的时序。
+//
+// 引擎在 changelevel 时本来就会销毁全部实体，我们自己再删一遍是多余的，
+// 而且删得太早/太晚都会让客户端的实体快照和内存回收错位。
+// 所以现在只做一件安全的事：**把 glow 关掉**（那只是 netprop 写入，
+// 不涉及对象生命周期），然后让引擎自己处理实体销毁。
+void Event_PreMapCleanup(Event event, const char[] name, bool dontBroadcast)
+{
+    LogDebug("收到 %s：停止 tick 并清除 glow（实体交给引擎在换图时统一销毁）。", name);
+
+    g_bMapChanging = true;
+
+    StopTickTimer();
+    ClearAllGlow();
+
+    // 只在内存里作废引用，不碰实体本身
+    for (int s = 0; s < MAX_SITES; s++)
+    {
+        for (int slot = 0; slot < MAX_SLOTS; slot++)
+        {
+            g_iSlotRef[s][slot] = INVALID_ENT_REFERENCE;
+            g_iSlotProxyRef[s][slot] = INVALID_ENT_REFERENCE;
+            g_bSlotGlowing[s][slot] = false;
+        }
+
+        g_bLadderOwned[s] = false;
+    }
+}
+
+// 只清 glow，不动实体。用于换图前第一步。
+void ClearAllGlow()
+{
+    for (int s = 0; s < MAX_SITES; s++)
+    {
+        for (int slot = 0; slot < MAX_SLOTS; slot++)
+        {
+            int ent = EntRefToEntIndex(g_iSlotRef[s][slot]);
+
+            if (ent != INVALID_ENT_REFERENCE && IsValidEntity(ent))
+            {
+                L4D2_RemoveEntityGlow(ent);
+            }
+
+            int proxy = EntRefToEntIndex(g_iSlotProxyRef[s][slot]);
+
+            if (proxy != INVALID_ENT_REFERENCE && IsValidEntity(proxy))
+            {
+                L4D2_RemoveEntityGlow(proxy);
+            }
+
+            g_bSlotGlowing[s][slot] = false;
+        }
+    }
 }
 
 // 只清「本回合」的状态，不删实体（实体由 CleanupAll 负责）
@@ -929,12 +1228,44 @@ void CleanupAll()
 {
     StopTickTimer();
 
+    // 取消挂起的「延迟生成」，避免旧图的排程在新图上跑
+    if (g_hDeferredSpawn != null)
+    {
+        KillTimer(g_hDeferredSpawn);
+        g_hDeferredSpawn = null;
+    }
+
+    // 取消挂起的「延迟激活」，同理
+    if (g_hActivateTimer != null)
+    {
+        KillTimer(g_hActivateTimer);
+        g_hActivateTimer = null;
+    }
+    g_iPendingActivateSite = NO_SITE;
+
     for (int s = 0; s < MAX_SITES; s++)
     {
         for (int slot = 0; slot < MAX_SLOTS; slot++)
         {
-            // 先删降级发光体
+            // ---- 删除任何实体之前，先把 glow 清掉 ----
+            // 这是崩溃防护的关键：实体带着 m_iGlowType != 0 被删掉时，客户端
+            // 渲染空可能仍在遍历它的描边，拿到已释放对象 → use-after-free
+            // （实测崩溃点 client.dll+0x109591，正是虚调用取虚表时访问违例）。
+            // 所以顺序必须是：先 RemoveEntityGlow，再 RemoveEntity。
+            int ent = EntRefToEntIndex(g_iSlotRef[s][slot]);
             int proxy = EntRefToEntIndex(g_iSlotProxyRef[s][slot]);
+
+            if (proxy != INVALID_ENT_REFERENCE && IsValidEntity(proxy))
+            {
+                L4D2_RemoveEntityGlow(proxy);
+            }
+
+            if (ent != INVALID_ENT_REFERENCE && IsValidEntity(ent))
+            {
+                L4D2_RemoveEntityGlow(ent);
+            }
+
+            // 先删降级发光体
             if (proxy != INVALID_ENT_REFERENCE && IsValidEntity(proxy))
             {
                 RemoveEntity(proxy);
@@ -942,7 +1273,6 @@ void CleanupAll()
             g_iSlotProxyRef[s][slot] = INVALID_ENT_REFERENCE;
 
             // 再删实体本体（梯子只有自己造的才删，地图原梯子绝对不能删）
-            int ent = EntRefToEntIndex(g_iSlotRef[s][slot]);
             if (ent != INVALID_ENT_REFERENCE && IsValidEntity(ent))
             {
                 bool isLadderSlot = (slot == g_iSitePropCount[s]);
@@ -994,7 +1324,7 @@ void ClearAllState()
 void SpawnAllSites()
 {
     // 只生成「道具」（含按钮）。梯子不在这里造 ——
-    // 按需求流程：玩家先看到按钮闪光，按 E 交互之后才创建梯子并让它闪光。
+    // 按需求流程：玩家先看到按钮高亮，按 E 交互之后才创建梯子并让它高亮。
     // 梯子的生成在 ActivateSite() → SpawnSiteLadder() 里做。
     for (int s = 0; s < g_iTotalSites; s++)
     {
@@ -1116,7 +1446,7 @@ void SpawnSiteLadder(int site)
         // c1m2 上本来就有地图自带的 *7 梯子（entity #84, hammerid 100452，
         // 位于 2136 4926 600）。之前那段 FindBrushLadder 接管逻辑一旦命中它，
         // 就会把它登记成站点 4 的梯子槽位，导致：
-        //   ① 开图时梯子 slot 就非空 → tick 立刻给它闪光，
+        //   ① 开图时梯子 slot 就非空 → tick 立刻给它高亮，
         //      表现成「一开始梯子和按钮一起亮」（需求要求交互后才亮）；
         //   ② 还会去改地图原梯子的 m_iTeamNum，污染地图本身。
         // 所以这里只认「我们自己造的」，已存在的梯子一律不管。
@@ -1173,7 +1503,7 @@ void SpawnSiteLadder(int site)
 //   按需求顺序，开图只该出现按钮——梯子（外观 + 可爬实体）都要等玩家
 //   按 E 之后才出现。所以 SpawnSiteProps 里会跳过它们，改由这里补。
 //
-// 复用 g_iSlotRef[site][i] 同样的下标，这样 tick 的距离/闪光逻辑不用改，
+// 复用 g_iSlotRef[site][i] 同样的下标，这样 tick 的距离/高亮逻辑不用改，
 // 也不会和梯子的「可爬实体」槽位（= count）冲突。
 void SpawnSiteLadderVisual(int site)
 {
@@ -1336,29 +1666,65 @@ bool FindNearestBrush(int site, char[] brushOut, int maxlen)
 //
 // 关键点（踩过的坑，别再改回去）：
 //   1) model 必须是当前地图 BSP 里真实存在的 ladder brush（"*N"）。
-//      func_simpleladder 自身的几何来自那个 brush，不是实体自带的。
-//   2) 但实体**可以**用 TeleportEntity 搬到任意位置 —— ladder_editor 的
-//      sm_clone / sm_move 就是这么干的。所以位置按 cfg 坐标搬即可。
-//   3) origin 必须在 DispatchSpawn **之后**才设：spawn 时引擎会按 brush
-//      自身几何重置 origin，spawn 前设会被冲掉。
-//   4) normal 用 SetEntPropVector(..., "m_climbableNormal") 写，且必须归一化；
-//      这是 sm_cln 用的同一个 netprop。它决定从哪一面能爬。
-//   5) team 用 SetEntProp 写 m_iTeamNum，0 = 两队都能爬。
-//   6) 不要因为 mins==maxs 就删实体：teleport 后体积要下一帧才更新，
-//      当场读多半是 0，会把刚建好的梯子误删（曾经就是这么"创建失败"的）。
+//   2) brush 梯子的「位置」语义很坑：它的几何在 brush 里，实体的 m_vecOrigin
+//      只是**偏移量**。地图自带梯子的 m_vecOrigin 通常是 0 0 0，而
+//      sm_info 报的 "at (x y z)" 是 origin + 旋转后的包围盒中心，
+//      即"世界中心"。把世界中心当成 origin 传给 TeleportEntity，
+//      等于在 brush 原位上又平移了一次 → 梯子飞到错误位置。
+//      **正确做法：找到地图上那把同 brush 的原梯子，原样复制它的
+//      origin / angles / normal / team**，让新梯子和它完全重合。
+//   3) 但 team 要改成 0（两队都能爬），这是唯一需要改的字段。
 int CreateBrushLadder(int site)
 {
     // 用哪个 brush：数据表里写了就用它，没写（c2m2 这类）就自动挑一个
     // 离目标点最近的真实 ladder brush —— 这样不需要硬编码编号，
     // 也不会因为地图版本不同而失效。
+    //
+    // 注意：模板已缓存时跳过 BrushExistsInMap 检查 —— 因为原梯子已经被
+    // 我们在上一回合删掉了，此刻世界里查不到同 brush 实体，但 brush
+    // 本身仍然存在于 BSP 里，照样能建。不看缓存会导致误判"不存在"
+    // 而退回到 FindNearestBrush 挑一把完全不相干的梯子。
+    //
+    // ---- 决定用哪个 brush ----
+    //
+    // 顺序：
+    //   1) 数据表指定了 brush 且本图存在 → 用它
+    //   2) 否则（如 c5m3 的 *147 在这张图的 stripper 里根本没有）
+    //      → 先按 HammerId / 坐标找到「目标位置的那把原梯子」，
+    //        直接借用它的 brush 编号。这是最准的，因为那把梯子就在
+    //        我们要的位置上。
+    //   3) 再不行才自动挑最近的 brush。
     char brush[64];
     strcopy(brush, sizeof(brush), g_sLadderBrush[site]);
 
-    if (brush[0] == '\0' || !BrushExistsInMap(site))
+    int targetLadder = FindMapLadder(site);   // HammerId → 坐标就近 → brush
+
+    bool brushOk = (brush[0] != '\0') && (g_bTplCached[site] || BrushExistsInMap(site));
+
+    if (!brushOk)
+    {
+        if (targetLadder != 0)
+        {
+            // 借目标梯子自己的 brush：它就在正确位置上，几何一定匹配
+            char m[64];
+            GetEntPropString(targetLadder, Prop_Data, "m_ModelName", m, sizeof(m));
+
+            if (m[0] == '*')
+            {
+                strcopy(brush, sizeof(brush), m);
+                brushOk = true;
+
+                LogDebug("站点 %d（%s）数据表的 brush %s 在本图不存在，改用目标梯子 #%d 的 brush %s。",
+                    site, g_sSiteTag[site], g_sLadderBrush[site], targetLadder, m);
+            }
+        }
+    }
+
+    if (!brushOk)
     {
         if (brush[0] != '\0')
         {
-            LogDebug("站点 %d（%s）指定的 brush %s 在本图不存在，改为自动挑选最近的。",
+            LogDebug("站点 %d（%s）指定的 brush %s 在本图找不到，改为自动挑选最近的。",
                 site, g_sSiteTag[site], brush);
         }
 
@@ -1367,6 +1733,128 @@ int CreateBrushLadder(int site)
             LogError("站点 %d（%s）：本图找不到任何可用的 ladder brush，无法创建梯子。",
                 site, g_sSiteTag[site]);
             return 0;
+        }
+    }
+
+    // ---- 取得模板数据：优先用本图缓存，没有才去世界里找 ----
+    //
+    // 为什么需要缓存：模板就是地图原来那把同 brush 的梯子，我们建好新梯子后
+    // 会把它删掉（新梯子 team=0 已经两队可爬，原梯子留着只会重叠、干扰
+    // NavLadder）。删掉之后下回合就找不到模板了，所以第一次找到就存起来。
+    float tplOrigin[3] = {0.0, 0.0, 0.0};
+    float tplAngles[3] = {0.0, 0.0, 0.0};
+    float tplNormal[3] = {0.0, 0.0, 0.0};
+    bool  haveTpl = false;
+    int   tplToKill = -1;    // 找到模板后要删掉的那把原梯子
+
+    if (g_bTplCached[site])
+    {
+        tplOrigin[0] = g_fTplOrigin[site][0];
+        tplOrigin[1] = g_fTplOrigin[site][1];
+        tplOrigin[2] = g_fTplOrigin[site][2];
+        tplAngles[0] = g_fTplAngles[site][0];
+        tplAngles[1] = g_fTplAngles[site][1];
+        tplAngles[2] = g_fTplAngles[site][2];
+        tplNormal[0] = g_fTplNormal[site][0];
+        tplNormal[1] = g_fTplNormal[site][1];
+        tplNormal[2] = g_fTplNormal[site][2];
+        haveTpl = true;
+
+        LogDebug("站点 %d（%s）使用缓存的梯子模板 origin=(%.2f %.2f %.2f)。",
+            site, g_sSiteTag[site], tplOrigin[0], tplOrigin[1], tplOrigin[2]);
+    }
+    else
+    {
+        // 在「同 brush 的所有梯子」里挑最接近 sm_info 目标点的那个。
+        //
+        // 为什么不能直接取第一个：同一个 brush 可能被多把梯子复用！
+        // 实测 c3m4 的 brush *29 在 stripper 里被 5 个实体共用：
+        //   origin 1717 -1712 8 / -5592 -464 -5 / -3164 -5333 18 /
+        //          -5545 -1270 -6.5 / -4469 -1577 -9
+        // 而我们要的是 sm_info 给的 -1306 626 248。取第一个就会把梯子
+        // 建到完全错误的位置（表现就是"爬不上去"）。
+        // 所以必须按「离 g_fLadderOrigin[site] 最近」来选。
+        int    tpl      = -1;
+        float  bestDist = 1.0e9;
+        int    bestTpl  = -1;
+        float  bestOrigin[3], bestAngles[3], bestNormal[3];
+
+        while ((tpl = FindEntityByClassname(tpl, "func_simpleladder")) != -1)
+        {
+            if (!IsValidEntity(tpl))
+            {
+                continue;
+            }
+
+            char model[64];
+            GetEntPropString(tpl, Prop_Data, "m_ModelName", model, sizeof(model));
+
+            if (!StrEqual(model, brush, false))
+            {
+                continue;
+            }
+
+            float o[3], a[3], n[3];
+            GetEntPropVector(tpl, Prop_Send, "m_vecOrigin", o);
+            GetEntPropVector(tpl, Prop_Send, "m_angRotation", a);
+            GetEntPropVector(tpl, Prop_Send, "m_climbableNormal", n);
+
+            // 用「origin 之间」的距离比，而不是世界中心 ——
+            // 因为 g_fLadderOrigin[site] 现在存的就是 sm_info 的 origin（偏移量），
+            // 同一 brush 的多把梯子它们的 origin 是不同的偏移，正好能区分开。
+            float d = GetVectorDistance(o, g_fLadderOrigin[site]);
+
+            if (d < bestDist)
+            {
+                bestDist = d;
+                bestTpl = tpl;
+
+                for (int k = 0; k < 3; k++)
+                {
+                    bestOrigin[k] = o[k];
+                    bestAngles[k] = a[k];
+                    bestNormal[k] = n[k];
+                }
+            }
+        }
+
+        // 只有距离足够近（<= LADDER_TPL_RADIUS）才算找到了「对应的那把」。
+        // 超过这个距离说明本图根本没有我们要的那把梯子（或 brush 编号对不上），
+        // 这时候**不能**拿远处那把当模板 —— 否则会把它删掉、再把新梯子建到
+        // 它的位置，等于把无关的梯子搬走/换掉，严重破坏地图。
+        // 这种情况改为完全按数据表里的 origin/angles/normal 新建。
+        if (bestTpl != -1 && bestDist <= LADDER_TPL_RADIUS)
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                tplOrigin[k] = bestOrigin[k];
+                tplAngles[k] = bestAngles[k];
+                tplNormal[k] = bestNormal[k];
+            }
+
+            haveTpl = true;
+            tplToKill = bestTpl;
+
+            // 存进缓存，供后续回合复用
+            g_bTplCached[site] = true;
+
+            for (int k = 0; k < 3; k++)
+            {
+                g_fTplOrigin[site][k] = tplOrigin[k];
+                g_fTplAngles[site][k] = tplAngles[k];
+                g_fTplNormal[site][k] = tplNormal[k];
+            }
+
+            LogDebug("站点 %d（%s）以 entity #%d 为模板（距目标 %.1f HU，已缓存）：origin=(%.2f %.2f %.2f) angles=(%.2f %.2f %.2f) normal=(%.2f %.2f %.2f)",
+                site, g_sSiteTag[site], bestTpl, bestDist,
+                tplOrigin[0], tplOrigin[1], tplOrigin[2],
+                tplAngles[0], tplAngles[1], tplAngles[2],
+                tplNormal[0], tplNormal[1], tplNormal[2]);
+        }
+        else
+        {
+            LogError("站点 %d（%s）：找不到任何 brush=%s 的梯子做模板。",
+                site, g_sSiteTag[site], brush);
         }
     }
 
@@ -1379,10 +1867,6 @@ int CreateBrushLadder(int site)
         return 0;
     }
 
-    // 只设 model（brush 编号）。origin/angles 用 TeleportEntity 在 spawn 之后落，
-    // 因为 func_simpleladder 是 brush 实体：spawn 时引擎会按 brush 自身的
-    // 几何重置 origin，必须在 spawn 完成后 teleport 才搬得动。
-    // 这是 ladder_editor 的 sm_clone / sm_move 用的同一套做法。
     DispatchKeyValue(ent, "model", brush);
 
     if (!DispatchSpawn(ent))
@@ -1393,24 +1877,43 @@ int CreateBrushLadder(int site)
         return 0;
     }
 
-    // spawn 之后搬运到 cfg 指定位置 + 朝向。brush 实体这一步才生效。
-    // angles 一律写上（不再用「全 0 就传 NULL」的写法）：
-    // func_simpleladder 的攀爬面由 angles 与 normal 共同决定，漏掉 angles
-    // 会让梯子朝向不对、只能从错误的一面爬（甚至完全爬不上去）。
-    // 数据表里 angles 为 0 时就表示「0 度」，这是一个有效值，不能当成"没设"。
-    float angles[3];
-    angles[0] = g_fLadderAngles[site][0];
-    angles[1] = g_fLadderAngles[site][1];
-    angles[2] = g_fLadderAngles[site][2];
+    // ---- 位置：照抄模板（而不是用世界中心）----
+    if (haveTpl)
+    {
+        TeleportEntity(ent, tplOrigin, tplAngles, NULL_VECTOR);
+    }
+    else
+    {
+        // 没有模板可用（理论上不会发生，因为 brush 存在性检查已保证有同 brush 实体）
+        // 退到数据表里的坐标，至少位置可预期。
+        float angles[3];
+        angles[0] = g_fLadderAngles[site][0];
+        angles[1] = g_fLadderAngles[site][1];
+        angles[2] = g_fLadderAngles[site][2];
 
-    TeleportEntity(ent, g_fLadderOrigin[site], angles, NULL_VECTOR);
+        TeleportEntity(ent, g_fLadderOrigin[site], angles, NULL_VECTOR);
+
+        LogError("站点 %d（%s）：找不到同 brush 的模板梯子，位置回退到数据表坐标（可能不准确）。",
+            site, g_sSiteTag[site]);
+    }
 
     // normal 也必须 spawn 后写 netprop，且要先归一化。
-    // 它决定「从哪一面能爬上」，非单位向量会让判定失效。
+    // 优先用模板（原梯子）的 normal：brush 的攀爬面天然与它的几何朝向绑定，
+    // 照抄模板最稳。没有模板时才用数据表里的值。
     float normal[3];
-    normal[0] = g_fLadderNormal[site][0];
-    normal[1] = g_fLadderNormal[site][1];
-    normal[2] = g_fLadderNormal[site][2];
+
+    if (haveTpl)
+    {
+        normal[0] = tplNormal[0];
+        normal[1] = tplNormal[1];
+        normal[2] = tplNormal[2];
+    }
+    else
+    {
+        normal[0] = g_fLadderNormal[site][0];
+        normal[1] = g_fLadderNormal[site][1];
+        normal[2] = g_fLadderNormal[site][2];
+    }
 
     if (NormalizeVector(normal, normal) > 0.0)
     {
@@ -1424,6 +1927,25 @@ int CreateBrushLadder(int site)
     // 0 = 所有队伍都能爬（这正是需求要的「全体队伍可使用」）。
     SetEntProp(ent, Prop_Send, "m_iTeamNum", 0);
 
+    // ---- 删掉作为模板的原梯子 ----
+    //
+    // 新梯子已经 team=0（两队都能爬），原梯子（通常是 team=3 特感专用）
+    // 留着只会和它完全重叠：两把实体引用同一个 brush 索引，引擎的
+    // NavLadder 按 brush 关联，重叠会让攀爬判定变得不可预期。
+    // 所以建好新梯子后立刻把原梯子删掉，让场上只剩一把 team=0 的。
+    //
+    // 注意顺序：必须在**新梯子属性全部设完**之后再删，否则中间那一瞬
+    // 场上没有可用的梯子。另外删之前先清 glow，避免客户端渲染
+    // 拿到已释放对象（这是之前 client.dll 崩溃的同类问题）。
+    if (tplToKill != -1 && tplToKill != ent && IsValidEntity(tplToKill))
+    {
+        L4D2_RemoveEntityGlow(tplToKill);
+        RemoveEntity(tplToKill);
+
+        LogDebug("站点 %d（%s）已删除作为模板的原梯子 entity=%d，场上只保留 team=0 的新梯子。",
+            site, g_sSiteTag[site], tplToKill);
+    }
+
     // 校验只打日志，**不删实体**。
     // 之前这里发现 mins==maxs 就 RemoveEntity，会误删刚搬过去、还没被引擎
     // 补齐 mins/maxs 的梯子（teleport 之后体积要下一帧才更新）。
@@ -1431,9 +1953,8 @@ int CreateBrushLadder(int site)
     GetEntPropVector(ent, Prop_Send, "m_vecMins", mins);
     GetEntPropVector(ent, Prop_Send, "m_vecMaxs", maxs);
 
-    LogDebug("站点 %d（%s）梯子已创建：entity=%d brush=%s origin=(%.1f %.1f %.1f) size=(%.0f %.0f %.0f) team=0",
-        site, g_sSiteTag[site], ent, g_sLadderBrush[site],
-        g_fLadderOrigin[site][0], g_fLadderOrigin[site][1], g_fLadderOrigin[site][2],
+    LogDebug("站点 %d（%s）梯子已创建：entity=%d brush=%s size=(%.0f %.0f %.0f) team=0",
+        site, g_sSiteTag[site], ent, brush,
         maxs[0] - mins[0], maxs[1] - mins[1], maxs[2] - mins[2]);
 
     return ent;
@@ -1641,6 +2162,7 @@ int ResolveSlot(int site, int slot)
 
         if (proxy != INVALID_ENT_REFERENCE && IsValidEntity(proxy))
         {
+            L4D2_RemoveEntityGlow(proxy);
             RemoveEntity(proxy);
         }
 
@@ -1828,6 +2350,13 @@ public Action Timer_Tick(Handle timer)
     ValidateC5m4Targets();
 
     // ---- 第一遍：算每个站点附近有没有存活生还者 ----
+    //
+    // 迟滞（hysteresis）：进入用 glow_range，离开用 glow_range * 1.25。
+    // 为什么需要：玩家正好在 1000 HU 边界来回走动时，原来的写法会让
+    // g_bSiteNear 每 0.2s 翻一次，进而反复下发 SetGlow / RemoveGlow。
+    // glow 是纯客户端效果（崩溃点就在 client.dll 的渲染路径），高频翻转
+    // 会让客户端在实体描边遍历时拿到失效对象 → use-after-free 崩溃
+    // （实测 client.dll+0x109591）。加 25% 迟滞后状态抖动基本消失。
     for (int s = 0; s < g_iTotalSites; s++)
     {
         if (!g_bSiteOnMap[s])
@@ -1835,11 +2364,19 @@ public Action Timer_Tick(Handle timer)
             continue;
         }
 
-        g_bSiteNear[s] = SiteHasSurvivorNear(s);
+        if (g_bSiteNear[s])
+        {
+            // 已经亮的：要退到 1.25 倍距离外才熄灭
+            g_bSiteNear[s] = SiteHasSurvivorNearEx(s, float(g_iGlowRange) * 1.25);
+        }
+        else
+        {
+            g_bSiteNear[s] = SiteHasSurvivorNearEx(s, float(g_iGlowRange));
+        }
     }
 
-    // ---- 第二遍：按钮闪光（按「按钮归属站点」聚合，这样共用按钮的几个站点
-    //      不会互相把闪光关掉）----
+    // ---- 第二遍：按钮高亮（按「按钮归属站点」聚合，这样共用按钮的几个站点
+    //      不会互相把高亮关掉）----
     for (int owner = 0; owner < g_iTotalSites; owner++)
     {
         if (!g_bSiteOnMap[owner])
@@ -1885,7 +2422,7 @@ public Action Timer_Tick(Handle timer)
         }
     }
 
-    // ---- 第三遍：其余道具与梯子的闪光（受 glow_others 控制）----
+    // ---- 第三遍：其余道具与梯子的高亮（受 glow_others 控制）----
     for (int s = 0; s < g_iTotalSites; s++)
     {
         if (!g_bSiteOnMap[s])
@@ -1900,13 +2437,14 @@ public Action Timer_Tick(Handle timer)
         {
             if (slot == g_iSiteButton[s])
             {
-                continue;   // 按钮的闪光由第二遍负责
+                continue;   // 按钮的高亮由第二遍负责
             }
 
-            // 梯子外观：交互之后才存在，且交互后就该常亮（它是这个站点的成果）。
-            // 不能用 want（含 !g_bSiteUsed），否则刚补出来的外观会被立刻关掉。
+            // 梯子外观 slot：交互之后才存在。它也要遵守「靠近才亮」，
+            // 否则外观模型会一直发光（同一处实测反馈）。
+            // 但要注意外观只在 g_bSiteUsed 之后才存在，所以条件仍要带 used。
             bool wantThis = g_bPropIsLadderVisual[g_iSitePropStart[s] + slot]
-                          ? g_bSiteUsed[s]
+                          ? (g_bSiteUsed[s] && g_bGlowOthers && g_bSiteNear[s])
                           : want;
 
             if (wantThis)
@@ -1919,7 +2457,7 @@ public Action Timer_Tick(Handle timer)
             }
         }
 
-        // 梯子 slot：**交互之后才创建的**，所以它的闪光条件跟道具不同。
+        // 梯子 slot：**交互之后才创建的**，所以它的高亮条件跟道具不同。
         // 道具是「未交互 + 附近有人」才亮；梯子恰恰是「已交互」之后才亮一次，
         // 让玩家注意到这里新出现了一把能爬的梯子。
         // 之前这里沿用了道具的 want（含 !g_bSiteUsed），结果刚在 ActivateSite
@@ -1927,9 +2465,11 @@ public Action Timer_Tick(Handle timer)
         // 表现就是「按下 E 后梯子完全不亮」。
         if (ResolveSlot(s, count) != 0)
         {
-            // 已交互过的站点：梯子常亮（它就是这个站点的成果，亮着方便找）
-            // 未交互（理论上这时还没有梯子）：跟随 nearby，便于调试
-            bool wantLadder = g_bSiteUsed[s] || (g_bGlowOthers && g_bSiteNear[s]);
+            // 梯子也要遵守「靠近才亮」的距离规则。
+            // 之前写成 g_bSiteUsed[s] || ...，导致交互过的站点梯子永远亮，
+            // 玩家走远了还在发光（实测反馈：发亮后不会根据距离熄灭）。
+            // 现在统一跟 g_bSiteNear 走：进了 1000 HU 才亮，离开就灭。
+            bool wantLadder = g_bGlowOthers && g_bSiteNear[s];
 
             if (wantLadder)
             {
@@ -1975,13 +2515,16 @@ void ValidateC5m4Targets()
     }
 }
 
-// 站点任一实体（道具或梯子）到某个存活生还者的距离是否 <= glowRange
+// 站点任一实体（道具或梯子）到某个存活生还者的距离是否 <= 给定范围
 //
-// 说明：这里按 task-2 规格的字面意思判定「存活生还者」，**不排除bot**——
+// 说明：这里按规格字面意思判定「存活生还者」，**不排除bot**——
 // 12v12 常有 bot 补位，bot 站在道具旁同样说明这里有东西。
 // 而且 glow 本身受 m_nGlowRange 限制（我们下发的就是 glowRange），
 // 超出范围的玩家根本看不见，所以多闪一点没有副作用。
-bool SiteHasSurvivorNear(int site)
+//
+// range 由调用方给：tick 用它实现「进入/离开」不同阈值（迟滞），
+// 避免玩家站在边界上时 glow 状态每 0.2s 翻转一次。
+bool SiteHasSurvivorNearEx(int site, float range)
 {
     int count = g_iSitePropCount[site];
 
@@ -2002,11 +2545,7 @@ bool SiteHasSurvivorNear(int site)
 
         for (int slot = 0; slot <= count; slot++)
         {
-            if (slot < count)
-            {
-                // 0..count-1 都是道具
-            }
-            else if (g_iLadderMode[site] == LADDER_NONE)
+            if (slot >= count && g_iLadderMode[site] == LADDER_NONE)
             {
                 continue;
             }
@@ -2026,13 +2565,10 @@ bool SiteHasSurvivorNear(int site)
             }
             else
             {
-                // 梯子 slot：brush 梯子的 m_vecOrigin 经常是 0 0 0，
-                // 直接拿来算距离会误判（对世界原点判定）。按和 FindMapLadder
-                // 相同的算法还原它的世界中心，量出来才是玩家实际站的位置。
                 GetLadderWorldCenter(ent, pos);
             }
 
-            if (GetVectorDistance(eye, pos) <= float(g_iGlowRange))
+            if (GetVectorDistance(eye, pos) <= range)
             {
                 return true;
             }
@@ -2043,11 +2579,19 @@ bool SiteHasSurvivorNear(int site)
 }
 
 // ----------------------------------------------------------------------------
-//  闪光（带降级）
+//  高亮（带降级）
 // ----------------------------------------------------------------------------
 
 void GlowOn(int site, int slot)
 {
+    // 高亮总开关关闭时，完全不碰 m_iGlowType。
+    // 用于排查换图崩溃：把 applemod12v12_propsinteract_glow_enable 设 0，
+    // 插件就只保留「按 E 建梯子」，不再有任何 glow 相关下发。
+    if (!g_bGlowEnable)
+    {
+        return;
+    }
+
     if (g_bSlotGlowing[site][slot])
     {
         return;   // 已经亮着，不重复下发
@@ -2093,7 +2637,13 @@ void GlowOn(int site, int slot)
         // L4D2_SetEntityGlow 返回 false = 实体不支持 glow。
         // 即使预检通过也要认返回值：func_simpleladder 这类 brush 实体
         // 有时 netclass 里有属性但引擎不画。
-        if (L4D2_SetEntityGlow(ent, L4D2Glow_Constant, g_iGlowRange, 0, color, true))
+        //
+        // range 用 g_iGlowApplyRange：
+        //   0   = 不限距离（造物插件 l4d2_spawn_props 的 LockGlow 就是这么用的）
+        //         → 客户端跳过「按距离筛选」那段逻辑，可绕开换图崩溃
+        //   >0  = 限定可见距离
+        // flashing = false：常亮高亮，不闪烁（需求只要"一直标记高亮"）。
+        if (L4D2_SetEntityGlow(ent, L4D2Glow_Constant, g_iGlowApplyRange, 0, color, false))
         {
             g_bSlotGlowing[site][slot] = true;
             return;
@@ -2116,7 +2666,7 @@ void GlowOn(int site, int slot)
     {
         // 降级也失败 → 置终态，避免每 0.2s 反复建/删代理体 + 刷日志
         g_iSlotGlowSupport[site][slot] = GLOW_GIVEUP;
-        LogError("站点 %d（%s）slot %d（entity=%d）无法发光，已放弃该 slot 的闪光提示。",
+        LogError("站点 %d（%s）slot %d（entity=%d）无法发光，已放弃该 slot 的高亮提示。",
             site, g_sSiteTag[site], slot, ent);
         return;
     }
@@ -2144,6 +2694,9 @@ void GlowOff(int site, int slot)
 
     if (proxy != INVALID_ENT_REFERENCE && IsValidEntity(proxy))
     {
+        // 先清 glow 再删实体：带 glow 标记的实体被删时，客户端渲染空可能
+        // 仍在遍历它的描边 → use-after-free（见 CleanupAll 的同类说明）。
+        L4D2_RemoveEntityGlow(proxy);
         RemoveEntity(proxy);
     }
 
@@ -2204,10 +2757,10 @@ int CreateGlowProxy(int ent)
     color[1] = GLOW_G;
     color[2] = GLOW_B;
 
-    if (!L4D2_SetEntityGlow(proxy, L4D2Glow_Constant, g_iGlowRange, 0, color, true))
+    if (!L4D2_SetEntityGlow(proxy, L4D2Glow_Constant, g_iGlowApplyRange, 0, color, false))
     {
         // 连 prop_dynamic_override 都拒绝发光的话，就没有更软的手段了
-        LogError("站点实体 entity=%d 的降级发光体（entity=%d）也不支持 glow，放弃闪光。", ent, proxy);
+        LogError("站点实体 entity=%d 的降级发光体（entity=%d）也不支持 glow，放弃高亮。", ent, proxy);
         RemoveEntity(proxy);
         return 0;
     }
@@ -2337,10 +2890,59 @@ void TryInteract(int client)
         return;
     }
 
-    ActivateSite(bestSite, client);
+    // 关键：**不要在 OnPlayerRunCmd（每帧回调）里直接创建/删除实体**。
+    //
+    // OnPlayerRunCmd 跑在每帧的输入处理阶段，此刻引擎正在处理玩家指令。
+    // 在这里 CreateEntityByName / RemoveEntity / 写 glow netprop，会让
+    // 服务端的实体表在"客户端正准备收快照"的窗口里变动，客户端渲染遍历
+    // 时可能拿到正在被回收的对象 → use-after-free 崩溃
+    // （实测 client.dll+0x109591，崩溃寄存器里是浮点/字符串残值，
+    //   说明内存已被别的系统复用）。
+    //
+    // 改成延迟到下一次定时器触发时执行，避开这个窗口。
+    // 用 TIMER_FLAG_NO_MAPCHANGE：换图后不会跑到新图上。
+    if (g_hActivateTimer != null)
+    {
+        KillTimer(g_hActivateTimer);
+        g_hActivateTimer = null;
+    }
+
+    // 记录待激活的站点，由定时器消费
+    g_iPendingActivateSite = bestSite;
+    g_hActivateTimer = CreateTimer(0.1, Timer_DoActivate, INVALID_HANDLE, TIMER_FLAG_NO_MAPCHANGE);
 }
 
-void ActivateSite(int site, int client)
+// 延迟执行交互激活（见上面 ActivateSite 调用的注释）。
+Action Timer_DoActivate(Handle timer)
+{
+    g_hActivateTimer = null;
+
+    int site = g_iPendingActivateSite;
+    g_iPendingActivateSite = NO_SITE;
+
+    if (site == NO_SITE || !g_bEnable)
+    {
+        return Plugin_Stop;
+    }
+
+    if (site < 0 || site >= g_iTotalSites || !g_bSiteOnMap[site])
+    {
+        return Plugin_Stop;
+    }
+
+    // 期间可能已经换图或状态被重置，再校验一次
+    if (g_bSiteUsed[site])
+    {
+        return Plugin_Stop;
+    }
+
+    ActivateSiteNow(site);
+    return Plugin_Stop;
+}
+
+// 真正执行激活：创建梯子外观 + 可爬实体 + 高亮。
+// 只能从 Timer_DoActivate 调用（不能在 OnPlayerRunCmd 里直接调，理由见该处注释）。
+void ActivateSiteNow(int site)
 {
     int owner = GetButtonOwnerSite(site);
 
@@ -2364,7 +2966,7 @@ void ActivateSite(int site, int client)
 
         g_bSiteUsed[s] = true;
 
-        // 关掉这一站所有 slot 的闪光（此时梯子还没生成，下一行会去生成）
+        // 关掉这一站所有 slot 的高亮（此时梯子还没生成，下一行会去生成）
         int count = g_iSitePropCount[s];
 
         for (int slot = 0; slot <= count; slot++)
@@ -2372,9 +2974,9 @@ void ActivateSite(int site, int client)
             GlowOff(s, slot);
         }
 
-        // ---- 交互完成 → 现在才生成梯子，并让它闪光 ----
-        // 这是需求里明确的顺序：按钮先闪光提示 → 玩家按 E → 关掉按钮闪光
-        // → 创建梯子（外观 + 可爬实体）→ 梯子闪光，让玩家一眼看到
+        // ---- 交互完成 → 现在才生成梯子，并让它高亮 ----
+        // 这是需求里明确的顺序：按钮先高亮提示 → 玩家按 E → 关掉按钮高亮
+        // → 创建梯子（外观 + 可爬实体）→ 梯子高亮，让玩家一眼看到
         //   "这里多了一把能爬的梯子"。
         //
         // 注意顺序：先补外观，再建可爬实体。外观只是一张模型，
@@ -2397,8 +2999,8 @@ void ActivateSite(int site, int client)
         }
     }
 
-    LogDebug("玩家 %N 按 E 激活了站点 %d（%s），按钮归属站点 %d。",
-        client, site, g_sSiteTag[site], owner);
+    LogDebug("按 E 激活了站点 %d（%s），按钮归属站点 %d。",
+        site, g_sSiteTag[site], owner);
 
     if (g_bSiteC5m4Trigger[site])
     {
@@ -2437,7 +3039,7 @@ void ApplyC5m4Flow()
     g_iC5m4DoorRef   = (door   != 0) ? EntIndexToEntRef(door)   : INVALID_ENT_REFERENCE;
     g_iC5m4WindowRef = (window != 0) ? EntIndexToEntRef(window) : INVALID_ENT_REFERENCE;
 
-    // ① door_survival 开闪光（用的还是同一套常量与颜色）
+    // ① door_survival 开高亮（用的还是同一套常量与颜色）
     if (door != 0)
     {
         int color[3];
@@ -2445,9 +3047,9 @@ void ApplyC5m4Flow()
         color[1] = GLOW_G;
         color[2] = GLOW_B;
 
-        if (!L4D2_SetEntityGlow(door, L4D2Glow_Constant, g_iGlowRange, 0, color, true))
+        if (!L4D2_SetEntityGlow(door, L4D2Glow_Constant, g_iGlowApplyRange, 0, color, false))
         {
-            LogError("c5m4：door_survival（entity=%d）不支持 glow，闪光失败（透明可穿透照常执行）。", door);
+            LogError("c5m4：door_survival（entity=%d）不支持 glow，高亮失败（透明可穿透照常执行）。", door);
         }
     }
 
@@ -2717,6 +3319,59 @@ Action Cmd_Diag(int client, int args)
 
             return Plugin_Handled;
         }
+
+        // sm_propsinteract cleanupzombies
+        //
+        // 清理「僵尸梯子」：m_iHammerID == 0 的 func_simpleladder。
+        //
+        // 这些是运行时被克隆出来、之后忘了删的梯子（典型来源是
+        // l4d2_ladder_editor.smx 的 sm_clone）。实测 c2m2 上有 71 个，
+        // 同一个 brush 最多被 9 个实体重复引用 —— 客户端渲染这些重叠
+        // brush 时会拿到失效的虚表指针，导致 use-after-free 崩溃
+        // （client.dll+0x109591，READ_ADDRESS 0x2C）。
+        //
+        // 安全策略：只删 hammerid == 0 的，**绝不碰**带 hammerid 的
+        // （那些是地图 BSP 原生或 stripper 定义，删了地图就没梯子了）。
+        if (StrEqual(arg1, "cleanupzombies", false))
+        {
+            int total = 0;
+            int killed = 0;
+            int kept = 0;
+
+            int e = -1;
+
+            while ((e = FindEntityByClassname(e, "func_simpleladder")) != -1)
+            {
+                if (!IsValidEntity(e))
+                {
+                    continue;
+                }
+
+                total++;
+
+                if (GetEntProp(e, Prop_Data, "m_iHammerID") != 0)
+                {
+                    kept++;
+                    continue;
+                }
+
+                // 先清 glow 再删，避免客户端渲染拿到已释放对象
+                L4D2_RemoveEntityGlow(e);
+                RemoveEntity(e);
+
+                killed++;
+            }
+
+            ReplyToCommand(client, "[PropsInteract] 僵尸梯子清理完成：扫描 %d 个，删除 %d 个（hammerid=0），保留 %d 个（地图/stripper 原生）。",
+                total, killed, kept);
+
+            if (killed > 0)
+            {
+                ReplyToCommand(client, "[PropsInteract] 建议随后重启地图或换图，让客户端重新构建渲染数据。");
+            }
+
+            return Plugin_Handled;
+        }
     }
 
     int activeSites = 0;
@@ -2729,8 +3384,9 @@ Action Cmd_Diag(int client, int args)
         }
     }
 
-    ReplyToCommand(client, "[PropsInteract] enable=%d glow_range=%d interact_range=%.0f ladder=%d",
-        g_bEnable ? 1 : 0, g_iGlowRange, g_fInteractRange, g_bLadderEnable ? 1 : 0);
+    ReplyToCommand(client, "[PropsInteract] enable=%d glow=%d glow_range=%d glow_apply_range=%d interact_range=%.0f ladder=%d",
+        g_bEnable ? 1 : 0, g_bGlowEnable ? 1 : 0, g_iGlowRange, g_iGlowApplyRange,
+        g_fInteractRange, g_bLadderEnable ? 1 : 0);
     ReplyToCommand(client, "[PropsInteract] 当前地图 <%s>：数据表 %d 个站点，本图命中 %d 个，tick timer %s",
         map, g_iTotalSites, activeSites, (g_hTickTimer != null) ? "在跑" : "没跑");
 
@@ -2810,8 +3466,15 @@ Action Cmd_Diag(int client, int args)
             }
             else
             {
-                ReplyToCommand(client, "    ladder 实体 #%d brush=%s team=%d（0=两队可用）",
-                    lad, g_sLadderBrush[s], GetEntProp(lad, Prop_Send, "m_iTeamNum"));
+                // 同时打印 origin 与世界中心：brush 梯子的 origin 常是 0 0 0，
+                // 真正的位置要看世界中心，两者一起给才判断得准。
+                float lorg[3], lcenter[3];
+                GetEntPropVector(lad, Prop_Send, "m_vecOrigin", lorg);
+                GetLadderWorldCenter(lad, lcenter);
+
+                ReplyToCommand(client, "    ladder 实体 #%d brush=%s team=%d（0=两队可用）origin=(%.1f %.1f %.1f) 世界中心=(%.1f %.1f %.1f)",
+                    lad, g_sLadderBrush[s], GetEntProp(lad, Prop_Send, "m_iTeamNum"),
+                    lorg[0], lorg[1], lorg[2], lcenter[0], lcenter[1], lcenter[2]);
             }
         }
     }

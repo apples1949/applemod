@@ -54,12 +54,18 @@ function GasCanPoured(){}
 // L4D2 vscript's Convars table only has SetValue / GetStr / GetFloat /
 // GetClientConvarValue -- there is NO GetInt (that one aborted the file and
 // left the HUD at 1). GetFloat returns null for a missing convar.
+//
+// 12v12 = 29 桶。场上可灌来源（实测自 BSP + stripper）：
+//   18  = case_gascans 9 组 x 2（stripper 让 relay_spawncans 抽满 9 次）
+//    1  = 电梯前那颗固定桶 gascans_scavenge
+//   12  = applemod_gascan_extra_01..12（stripper 新增，真 weapon_scavenge_item_spawn，可灌可计数）
+//   --  = 场上共 31 颗，需求 29，留 2 颗容错
 // ---------------------------------------------------------------------------
 local sl = Convars.GetFloat( "survivor_limit" );
 
 if ( sl != null && sl >= 12 )
 {
-	NumCansNeeded <- 19;
+	NumCansNeeded <- 29;
 	EntFire( "progress_display", "SetTotalItems", NumCansNeeded );
-	Msg( " 12v12: cans -> 19 " );
+	Msg( " 12v12: cans -> 29 " );
 }

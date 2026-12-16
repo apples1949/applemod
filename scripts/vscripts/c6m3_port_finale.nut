@@ -443,3 +443,33 @@ if ( Director.GetGameModeBase() == "versus" )
 	SharedOptions.ProhibitBosses = false
 }
 
+// ---------------------------------------------------------------------------
+// 12v12 rework (applemod12v12 only) -- kept at the very end on purpose.
+// Squirrel aborts the whole file on the first error. If Convars.GetFloat()
+// ever fails, GasCanTouched/GasCanPoured and DirectorOptions are already
+// defined above and the map still behaves like stock.
+//
+// c6m3 uses scripted stage transitions ("c1m4_delay"), which replace
+// LocalScript. Therefore this finale logic must stay in the default
+// MapScript-loaded file (scripts/vscripts/c6m3_port_finale.nut), just like
+// c1m4_atrium_finale.nut. Do NOT load it via trigger_finale.ScriptFile.
+//
+// Supply = 16 native gascans + 18 applemod_gascan_extra_01..18 (Stripper
+// converted props to weapon_scavenge_item_spawn) = 34 cans.
+// Need 32 pours, leaving 2 spare cans.
+// Only active on the 12v12 server (survivor_limit >= 12); other modes keep
+// the stock 16/10 behavior.
+// ---------------------------------------------------------------------------
+local sl = Convars.GetFloat( "survivor_limit" )
+
+if ( sl != null && sl >= 12 )
+{
+	NumCansNeeded <- 32
+	// Final authority for the HUD denominator. The map director script also
+	// calls this, but the stock c6m3_port script can still execute if the
+	// relay override is stale or missing and would reset the goal to 16.
+	// Updating it again here, when the finale script loads, guarantees the
+	// HUD shows /32 while pours still trigger the rescue at 32.
+	EntFire( "progress_display", "SetTotalItems", NumCansNeeded )
+	Msg( " 12v12 finale: cans needed -> 32\n" )
+}

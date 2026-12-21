@@ -39,19 +39,118 @@ native bool Accelerator_IsDoneUploadingCrashes();
 native void Accelerator_GetCrashHTTPResponse(int index, char[] buffer, int size);
 
 /**
- * Writes the live SourcePawn call stack into buffer, one frame per line.
+ * Returns a newline-separated list of pending local dumps.
  *
- * The frames are the VM's own invoke stack, the same thing the crash handler
- * records for a crash report. Calling this from a plugin shows the plugin's own
- * frames, so it doubles as a way to check on a running server that this
- * SourcePawn build exposes a usable frame iterator.
- *
- * @param buffer			Buffer to store the stack trace.
+ * @param buffer			Buffer to store the dump list text.
  * @param size				Size of the buffer parameter.
- * @return					Number of frames written, or -1 if the VM could not
- *							be asked for a stack.
+ * @return					True on success, false on failure.
+ * @error					Native error is thrown on failure.
  */
-native int Accelerator_GetPluginStack(char[] buffer, int size);
+native bool Accelerator_LocalListDumps(char[] buffer, int size);
+
+/**
+ * Returns a newline-separated list of local processing jobs.
+ *
+ * @param buffer            Buffer to store the job list text.
+ * @param size              Size of the buffer parameter.
+ * @return                  True on success, false on failure.
+ * @error                   Native error is thrown on failure.
+ */
+native bool Accelerator_LocalListJobs(char[] buffer, int size);
+
+/**
+ * Processes a local dump and writes output to a file.
+ *
+ * @param dumpName			Dump basename without .dmp.
+ * @param mode				One of Trace/rawstack/rawmemory/rawraw/all.
+ * @param requestedOutput	Output file name or empty string for default naming.
+ * @param outputPath		Receives the resolved output path.
+ * @param outputPathSize	Size of outputPath.
+ * @param status			Receives a short success message.
+ * @param statusSize		Size of status.
+ * @return					True on success, false on failure.
+ * @error					Native error is thrown on failure.
+ */
+native bool Accelerator_LocalProcessDump(const char[] dumpName, const char[] mode, const char[] requestedOutput, char[] outputPath, int outputPathSize, char[] status, int statusSize);
+
+/**
+ * Starts asynchronous processing of a local dump.
+ *
+ * @param dumpName          Dump basename without .dmp.
+ * @param mode              One of Trace/rawstack/rawmemory/rawraw/all.
+ * @param requestedOutput   Output file name or empty string for default naming.
+ * @param jobId             Receives the created job id.
+ * @param status            Receives a short queue message.
+ * @param statusSize        Size of status.
+ * @return                  True on success, false on failure.
+ * @error                   Native error is thrown on failure.
+ */
+native bool Accelerator_LocalStartProcessDump(const char[] dumpName, const char[] mode, const char[] requestedOutput, int &jobId, char[] status, int statusSize);
+
+/**
+ * Gets the short stack trace for a local dump.
+ *
+ * @param dumpName			Dump basename without .dmp.
+ * @param buffer			Buffer to store the stack trace.
+ * @param size				Size of buffer.
+ * @return					True on success, false on failure.
+ * @error					Native error is thrown on failure.
+ */
+native bool Accelerator_LocalGetStackDump(const char[] dumpName, char[] buffer, int size);
+
+/**
+ * Starts asynchronous construction of the trace report for a local dump.
+ *
+ * @param dumpName          Dump basename without .dmp.
+ * @param jobId             Receives the created job id.
+ * @param status            Receives a short queue message.
+ * @param statusSize        Size of status.
+ * @return                  True on success, false on failure.
+ * @error                   Native error is thrown on failure.
+ */
+native bool Accelerator_LocalStartStackDump(const char[] dumpName, int &jobId, char[] status, int statusSize);
+
+/**
+ * Gets the console history captured alongside a local dump.
+ *
+ * @param dumpName			Dump basename without .dmp.
+ * @param buffer			Buffer to store the console history.
+ * @param size				Size of buffer.
+ * @return					True on success, false on failure.
+ * @error					Native error is thrown on failure.
+ */
+native bool Accelerator_LocalGetConsoleDump(const char[] dumpName, char[] buffer, int size);
+
+/**
+ * Gets the current state of an asynchronous local dump job.
+ *
+ * @param jobId             Job id.
+ * @param state             Receives queued/running/done/failed.
+ * @param stateSize         Size of state.
+ * @param status            Receives the current status or error.
+ * @param statusSize        Size of status.
+ * @param outputPath        Receives the resolved output path, if any.
+ * @param outputPathSize    Size of outputPath.
+ * @return                  True on success, false on failure.
+ * @error                   Native error is thrown on failure.
+ */
+native bool Accelerator_LocalGetJobStatus(int jobId, char[] state, int stateSize, char[] status, int statusSize, char[] outputPath, int outputPathSize);
+
+/**
+ * Gets the final result text for a completed local dump job.
+ *
+ * @param jobId             Job id.
+ * @param buffer            Buffer to store the result text.
+ * @param size              Size of buffer.
+ * @return                  True on success, false on failure.
+ * @error                   Native error is thrown on failure.
+ */
+native bool Accelerator_LocalGetJobResult(int jobId, char[] buffer, int size);
+
+/**
+ * Intentionally crashes the server for dump testing.
+ */
+native void Accelerator_LocalCrashTest();
 
 /**
  * Do not edit below this line!
@@ -78,6 +177,15 @@ public __ext_accelerator_SetNTVOptional()
 	MarkNativeAsOptional("Accelerator_GetUploadedCrashCount");
 	MarkNativeAsOptional("Accelerator_IsDoneUploadingCrashes");
 	MarkNativeAsOptional("Accelerator_GetCrashHTTPResponse");
-	MarkNativeAsOptional("Accelerator_GetPluginStack");
+	MarkNativeAsOptional("Accelerator_LocalListDumps");
+	MarkNativeAsOptional("Accelerator_LocalListJobs");
+	MarkNativeAsOptional("Accelerator_LocalProcessDump");
+	MarkNativeAsOptional("Accelerator_LocalStartProcessDump");
+	MarkNativeAsOptional("Accelerator_LocalGetStackDump");
+	MarkNativeAsOptional("Accelerator_LocalStartStackDump");
+	MarkNativeAsOptional("Accelerator_LocalGetConsoleDump");
+	MarkNativeAsOptional("Accelerator_LocalGetJobStatus");
+	MarkNativeAsOptional("Accelerator_LocalGetJobResult");
+	MarkNativeAsOptional("Accelerator_LocalCrashTest");
 }
 #endif

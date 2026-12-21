@@ -178,6 +178,7 @@ int   g_iSolidFlagsBak[MAXSIZE];   // 隐形本体的 m_usSolidFlags
 
 // 女巫是否已经被生还者攻击过（攻击后禁止接管），按实体索引
 bool  g_bWitchAttacked[MAX_WITCH_ENTS];
+bool  g_bWitchNonSurvivorDamaged[MAX_WITCH_ENTS];
 bool  g_bWitchDamageHooked[MAX_WITCH_ENTS];
 
 // 玩家接管前的状态备份
@@ -786,6 +787,8 @@ void TryTakeControl(int client)
     int witch = GetClientAimTarget(client, false);
     if (!IsValidEntity(witch))
         return;
+    if (witch <= 0 || witch >= MAX_WITCH_ENTS)
+        return;
 
     char cls[16];
     GetEntityClassname(witch, cls, sizeof(cls));
@@ -810,10 +813,12 @@ void TryTakeControl(int client)
     if (GetEntProp(witch, Prop_Data, "m_iHealth") <= 0)
         return;
 
-    // 已经被生还者攻击过的女巫不能再接管（刚被攻击时可能还没有 flag，用血量兜底）
+    // 已经被生还者攻击过的女巫不能再接管。血量兜底只用于没有收到伤害回调的
+    // 存量/异常掉血；其他 SI 或环境造成的伤害不应被误判成生还者攻击。
     int maxhp = GetEntProp(witch, Prop_Data, "m_iMaxHealth");
     int hp = GetEntProp(witch, Prop_Data, "m_iHealth");
-    if (g_bWitchAttacked[witch] || (maxhp > 0 && hp < maxhp))
+    if (g_bWitchAttacked[witch]
+        || (!g_bWitchNonSurvivorDamaged[witch] && maxhp > 0 && hp < maxhp))
     {
         PrintToChat(client, "%T", "WitchAttacked", client);
         PrintHintText(client, "%T", "WitchAttacked", client);
@@ -2039,7 +2044,10 @@ public void Event_WitchSpawned(Event event, const char[] name, bool dontBroadcas
 
     // 新女巫：清攻击标记并挂伤害监听
     if (witch > 0 && witch < MAX_WITCH_ENTS)
+    {
         g_bWitchAttacked[witch] = false;
+        g_bWitchNonSurvivorDamaged[witch] = false;
+    }
     HookWitchDamage(witch);
 
     float pos[3], ang[3], fwd[3];
@@ -2133,10 +2141,14 @@ public void OnAnyWitchDamagedPost(int witch, int attacker, int inflictor, float 
     if (witch <= 0 || witch >= MAX_WITCH_ENTS || damage <= 0.0)
         return;
 
-    if (attacker < 1 || attacker > MaxClients || !IsClientInGame(attacker) || GetClientTeam(attacker) != TEAM_SURVIVOR)
+    if (attacker >= 1 && attacker <= MaxClients && IsClientInGame(attacker) && GetClientTeam(attacker) == TEAM_SURVIVOR)
+    {
+        g_bWitchAttacked[witch] = true;
         return;
+    }
 
-    g_bWitchAttacked[witch] = true;
+    // 其他 SI（以及世界/环境等非生还者来源）先打掉的血量不能阻止玩家接管。
+    g_bWitchNonSurvivorDamaged[witch] = true;
 }
 
 public void OnEntityCreated(int entity, const char[] classname)
@@ -2147,6 +2159,7 @@ public void OnEntityCreated(int entity, const char[] classname)
     if (StrContains(classname, "witch", false) == 0)
     {
         g_bWitchAttacked[entity] = false;
+        g_bWitchNonSurvivorDamaged[entity] = false;
         HookWitchDamage(entity);
     }
 }
@@ -2157,6 +2170,7 @@ public void OnEntityDestroyed(int entity)
         return;
 
     g_bWitchAttacked[entity] = false;
+    g_bWitchNonSurvivorDamaged[entity] = false;
     g_bWitchDamageHooked[entity] = false;
 }
 

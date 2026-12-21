@@ -6,7 +6,7 @@
 #include <left4dhooks>
 #include <colors>
 
-#define PLUGIN_VERSION "1.7"
+#define PLUGIN_VERSION "1.8"
 
 float CONTROL_DELAY_SAFETY             = 0.3;
 float CONTROL_RETRY_DELAY              = 2.0;
@@ -492,6 +492,16 @@ void ScheduleTakeoverMenu(int player)
 	if (cvar_SurrenderChoiceType.IntValue == 0)
 		return;
 
+	// 新控制者接管: 上一任的倒计时/锁不能带过来, 否则新面板会沿用旧截止时间或下一拍被停掉。
+	// 同一控制者的重复接管事件不重置正在进行的倒计时, 免得面板被重复事件无端延长。
+	bool bSameActiveMenu = (primaryTankPlayer == player && g_fMenuCloseAt > GetGameTime());
+	if (!bSameActiveMenu)
+	{
+		StopMenuCountdown();
+		if (player > 0 && player <= MaxClients)
+			g_bMenuLocked[player] = false;
+	}
+
 	if (autoMenuTimer != null)
 	{
 		KillTimer(autoMenuTimer);
@@ -698,7 +708,7 @@ Handle CreateSwapMenu(MenuHandler handler)
 
 /* 标题: 多页时带上"第 x/y 页"和候选人数, 让玩家知道还有下一页;
    底部再带一行"剩余 N 秒"(l4d2_tankswap_menudisplay 生效时), 让玩家知道面板什么时候关 */
-void SetSwapMenuTitle(Handle menu, int client, int page, int pages, int totalTargets)
+void SetSwapMenuTitle(Handle menu, int client, int page, int pages, int totalTargets, bool autoMenu)
 {
 	char buffer[256];
 
@@ -709,7 +719,12 @@ void SetSwapMenuTitle(Handle menu, int client, int page, int pages, int totalTar
 
 	if (cvar_MenuDisplayTime != null && cvar_MenuDisplayTime.FloatValue > 0.0)
 	{
-		int iRemain = RoundToCeil(GetMenuRemainSeconds());
+		// 首次弹出时截止时间还没建立, 先按本轮应显示的时长预告, 避免第一秒错写"剩余 1 秒"
+		float fRemain = GetMenuRemainSeconds();
+		if (fRemain <= 0.0)
+			fRemain = GetMenuShowSeconds(autoMenu);
+
+		int iRemain = RoundToCeil(fRemain);
 		if (iRemain < 1)
 			iRemain = 1;
 
@@ -817,7 +832,7 @@ bool ShowManualMenuToTank(int tank)
 	if (surrenderMenu == null)
 		return false;
 
-	SetSwapMenuTitle(surrenderMenu, tank, page, pages, total);
+	SetSwapMenuTitle(surrenderMenu, tank, page, pages, total, false);
 
 	char buffer[256], number[16];
 
@@ -995,7 +1010,7 @@ bool ShowAutoMenuToTank(int tank)
 	if (surrenderMenu == null)
 		return false;
 
-	SetSwapMenuTitle(surrenderMenu, tank, page, pages, total);
+	SetSwapMenuTitle(surrenderMenu, tank, page, pages, total, true);
 
 	char buffer[256], number[16];
 

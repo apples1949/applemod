@@ -33,9 +33,10 @@ native bool SpecHud_TankHudEnable(int client);
 native bool IsBuiltinVoteInProgress();
 native bool IsClientInBuiltinVotePool(int client);
 
-/* 可选依赖 l4d2_si_respawn：当前特感复活秒数（模式 1/2 都按当时场上状态实时计算）。
+/* 可选依赖 l4d2_si_respawn：当前特感复活动态范围（模式 1/2 都按当时场上状态实时计算）。
    该插件不在时 native 保持未绑定，调用前一律用 SiHud_NativeAvailable / GetFeatureStatus 探一次。 */
 native int L4D2_SIRespawn_GetCurrentDelay();
+native bool L4D2_SIRespawn_GetDelayRange(int &iMin, int &iMax);
 
 #pragma semicolon 1; // Force strict semicolon mode.
 #pragma newdecls required; 
@@ -43,7 +44,7 @@ native int L4D2_SIRespawn_GetCurrentDelay();
 // *********************************************************************************
 // CONSTANTS
 // *********************************************************************************
-#define PLUGIN_VERSION "2.6.3-12v12"
+#define PLUGIN_VERSION "2.6.4-12v12"
 #define CVAR_FLAGS			FCVAR_NOTIFY
 #define TEAM_SPECTATOR	               1
 #define TEAM_SURVIVOR	               2
@@ -677,6 +678,7 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 	MarkNativeAsOptional("IsClientInBuiltinVotePool");
 	// l4d2_si_respawn 的当前复活秒数：插件未加载时 native 保持未绑定，sihud 那一行自动不画
 	MarkNativeAsOptional("L4D2_SIRespawn_GetCurrentDelay");
+	MarkNativeAsOptional("L4D2_SIRespawn_GetDelayRange");
 	return APLRes_Success;
 }
 
@@ -3841,21 +3843,35 @@ void SiHud_DrawInfectedSection(Panel panel)
 	SiHud_DrawBossLines(panel);
 }
 
-// 当前特感复活时间：画在六个特感职业行与"女巫/坦克"行之间。
-// 数据取 l4d2_si_respawn 的实时值（它按当前人数/倒地/死亡，或按生还者血量百分比算），
-// 该插件没加载时整行不画，不拿引擎 z_ghost_delay 冒充。
+// 当前特感复活动态范围：画在六个特感职业行与"女巫/坦克"行之间。
+// 每次特感复活都会独立随机基准，所以显示当前场上状态下“最低基准~最高基准”对应的
+// 最低～最高可能时间；只读取值，不消耗实际复活随机数，也不拿引擎 z_ghost_delay 冒充。
+// 旧版 l4d2_si_respawn 没有 GetDelayRange 时回退旧的单值 native。
 void SiHud_DrawRespawnLine(Panel panel)
 {
-	if (GetFeatureStatus(FeatureType_Native, "L4D2_SIRespawn_GetCurrentDelay") != FeatureStatus_Available)
-		return;
-
-	int iDelay = L4D2_SIRespawn_GetCurrentDelay();
-	if (iDelay < 0)
-		return;
-
 	char line[64];
-	FormatEx(line, sizeof(line), "复活时间：%d", iDelay);
-	SiHud_DrawText(panel, line);
+
+	if (GetFeatureStatus(FeatureType_Native, "L4D2_SIRespawn_GetDelayRange") == FeatureStatus_Available)
+	{
+		int iMin = -1;
+		int iMax = -1;
+		if (!L4D2_SIRespawn_GetDelayRange(iMin, iMax) || iMin < 0 || iMax < iMin)
+			return;
+
+		FormatEx(line, sizeof(line), "复活时间：%d~%d", iMin, iMax);
+		SiHud_DrawText(panel, line);
+		return;
+	}
+
+	if (GetFeatureStatus(FeatureType_Native, "L4D2_SIRespawn_GetCurrentDelay") == FeatureStatus_Available)
+	{
+		int iDelay = L4D2_SIRespawn_GetCurrentDelay();
+		if (iDelay < 0)
+			return;
+
+		FormatEx(line, sizeof(line), "复活时间：%d", iDelay);
+		SiHud_DrawText(panel, line);
+	}
 }
 
 // ------------------------------------------------------------------------

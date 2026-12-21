@@ -1,43 +1,35 @@
 /*
  *	l4d2_si_respawn - 接管玩家特感（SI）的复活计时
  *
- *	规则（模式配置可改）：
- *	  基准 = 每回合随机取 [base_min, base_max]（默认 16~18 秒）
- *	  感染者玩家不足 infected_ref（默认 12）人：每少 1 人 per_missing（默认 -1 秒）
- *	  生还者倒地：每人 per_incapped（默认 +1 秒）
- *	  生还者死亡：每人 per_dead（默认 +2 秒）
- *	  例：10 名感染者玩家（少 2 人）、1 人倒地、1 人死亡，基准 16~18 ⇒ 16~18 -2 +1 +2
- *	  低于 min（默认 5 秒）时取下限
+ *	v1.3.0（2026-12-21）：
+ *	  · 模式 1/2 的基准不再是每回合抽一次；每次特感死亡/复活独立从
+ *	    [l4d2_sirespawn_base_min, l4d2_sirespawn_base_max]（默认 16~18）抽整数。
+ *	    同一名特感的 player_death / ghost_spawn_time 双路径复用同一次抽取与延迟。
+ *	  · 模式 1（默认）公式不变：基准 + 缺感染者×per_missing + 倒地×per_incapped
+ *	    + 死亡×per_dead，最终不低于 l4d2_sirespawn_min（默认 5 秒）。
+ *	  · 模式 2：
+ *	      生还者上限 N = l4d_survivor_limit（退回 survivor_limit/4）。
+ *	      每名存活且未倒地的生还者（真人和 AI 都算）计入
+ *	        Hp = clamp(实血 + L4D_GetTempHealth() 当前有效虚血, 0, 100)；
+ *	      倒地、死亡、空位计 0。总体血量 P = ΣHp / (N×100)，限制在 [0,1]。
+ *	      血量额外时间 E = (1 - P) × (N×2)（12 人时满值 24 秒）。
+ *	      未缩放时间 T = 本次随机基准 B(16~18) + E。
+ *	      真正感染者人数 I = 在线真人、感染队的玩家数（不含 AI）；
+ *	      上限 Z = z_max_player_zombies（当前 12）。
+ *	      若 I < Z：最终 = T × (I / Z)；否则最终 = T。最终不低于 min。
+ *	  · sihud 用只读原语获取当前状态下“最低基准~最高基准”对应的动态范围，
+ *	    不消耗随机数；新原语 L4D2_SIRespawn_GetDelayRange(min,max) 返回 bool。
+ *	    L4D2_SIRespawn_GetCurrentDelay() 保留兼容，返回该范围的下限整秒
+ *	    （禁用时旧原语 -1、新原语 false）。
  *
- *	v1.1.0 修复要点（旧版「有时失效 / 感知时长不对」的根因）：
- *	  旧版只在 player_death(Post) 里 L4D_SetBecomeGhostAt，但引擎是在
- *	  game event "ghost_spawn_time" 里才真正把 z_ghost_delay_min/max
- *	  （本模式 confogl.cfg 设 10~16 秒）写进 m_flBecomeGhostAt 并推给客户端 HUD。
- *	  player_death 与 ghost_spawn_time 的先后顺序不稳定：
- *	    · ghost_spawn_time 在后 ⇒ 引擎覆盖掉插件写的值，插件「失效」，
- *	      而 L4D_OnEnterGhostStatePre 仍按插件自己的时刻拦截 ⇒ 玩家卡在 0 秒；
- *	    · ghost_spawn_time 在前 ⇒ HUD 显示 10~16 秒，实际却被拦到 16~18 秒，
- *	      玩家感知「倒计时归零了还进不去」。
- *	  ⇒ 现在以 ghost_spawn_time(Pre) 为主接管点，同时改写事件字段 spawntime
- *	    （客户端 HUD 立刻同步）与引擎内部 m_flBecomeGhostAt，两者永远一致。
+ *	接管链路（v1.1.0 起）：
+ *	  1) player_death(Post) 为主：抽本次基准 → 写插件绝对时刻/引擎 m_flBecomeGhostAt；
+ *	  2) ghost_spawn_time(Pre)：异常兜底，复用本次已抽的基准/延迟，改写 spawntime；
+ *	  3) L4D_OnEnterGhostStatePre：到点前拦住，防止引擎提前放行；
+ *	  4) 1 秒安全计时器：到点仍未进 ghost 就 L4D_BecomeGhost 推一把（最多 10 次）；
+ *	  5) 进 ghost / 实体化 / 掉线 / 换队 / 换图 / 回合起止都清理本次抽取状态。
  *
- *	接管链路：
- *	  1) ghost_spawn_time(Pre)：算延迟 → 改写 spawntime → L4D_SetBecomeGhostAt
- *	  2) player_death(Post)：兜底再算一次（事件顺序因引擎/插件而异，两条路幂等）
- *	  3) L4D_OnEnterGhostStatePre：到点前拦住，防止引擎提前放行
- *	  4) 1 秒兜底计时器：到点仍未进 ghost 就 L4D_BecomeGhost 推一把（带重试上限）
- *	  5) 进 ghost / 复活 / 掉线 / 换队 / 换图 / 回合起止 都清理状态
- *
- *	l4d2_sirespawn_debug 默认 0 = 完全静默；设 1 才用 LogMessage 记日志。
- *
- *	v1.2.0 新增 l4d2_sirespawn_mode：
- *	  1 = 旧口径（基准 + 缺人/倒地/死亡加减），默认；
- *	  2 = 按"所有生还者血量百分比"算：每名存活生还者取 min(实血+虚血, 100)/100，
- *	      倒地与死亡计 0，总百分比 = 合计 / (生还者人数上限 × 100)；
- *	      时长 = base_min + (1 - 百分比) × (人数上限×2 - base_min)，
- *	      即全满血 = base_min，全灭 = 人数上限×2（8v8/12v12 分别 16/24 秒）。
- *	  同时导出 native int L4D2_SIRespawn_GetCurrentDelay()，供 sihud 显示当前复活秒数
- *	  （四舍五入到整秒；插件未启用/被禁用时返回 -1）。
+ *	l4d2_sirespawn_debug 默认 0 = 静默；设 1 才用 LogMessage 记日志。
  */
 
 #pragma semicolon 1
@@ -46,7 +38,7 @@
 #include <sourcemod>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION "1.2.0"
+#define PLUGIN_VERSION "1.3.0"
 
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
@@ -67,8 +59,10 @@ ConVar g_hCountAI;
 ConVar g_hMinValue;
 ConVar g_hDebug;
 ConVar g_hMode;
+ConVar g_hMaxPlayerZombies;
 
-int    g_iBase;
+float  g_fRolledDelay[MAXPLAYERS + 1];
+bool   g_bRolled[MAXPLAYERS + 1];
 float  g_fGhostAt[MAXPLAYERS + 1];
 bool   g_bPending[MAXPLAYERS + 1];
 bool   g_bOverride[MAXPLAYERS + 1];
@@ -93,36 +87,57 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 		return APLRes_SilentFailure;
 
 	CreateNative("L4D2_SIRespawn_GetCurrentDelay", Native_GetCurrentDelay);
+	CreateNative("L4D2_SIRespawn_GetDelayRange", Native_GetDelayRange);
 
 	return APLRes_Success;
 }
 
 /**
  * native int L4D2_SIRespawn_GetCurrentDelay()
- * 返回按当前场上状态算出的特感复活秒数（四舍五入到整秒）；插件被禁用时返回 -1。
- * 只读，不改变任何计时器，供 sihud 之类的面板显示用。
+ * 兼容旧调用：返回按当前场上状态算出的动态复活范围下限（四舍五入到整秒）；
+ * 插件被禁用时返回 -1。只读，不消耗随机数、不改变任何计时器。
  */
 public any Native_GetCurrentDelay(Handle plugin, int numParams)
 {
 	if (g_hEnable == null || !g_hEnable.BoolValue)
 		return -1;
 
-	return RoundToNearest(ComputeDelay());
+	float fMin, fMax;
+	ComputeDelayRange(fMin, fMax);
+	return RoundToNearest(fMin);
+}
+
+/**
+ * native bool L4D2_SIRespawn_GetDelayRange(int &iMin, int &iMax)
+ * 返回当前场上状态下、基准取 base_min/base_max 时对应的最低/最高动态复活秒数
+ * （均四舍五入到整秒）。只读，不抽随机数；插件禁用时返回 false。
+ */
+public any Native_GetDelayRange(Handle plugin, int numParams)
+{
+	if (g_hEnable == null || !g_hEnable.BoolValue)
+		return false;
+
+	float fMin, fMax;
+	ComputeDelayRange(fMin, fMax);
+	SetNativeCellRef(1, RoundToNearest(fMin));
+	SetNativeCellRef(2, RoundToNearest(fMax));
+	return true;
 }
 
 public void OnPluginStart()
 {
 	g_hEnable      = CreateConVar("l4d2_sirespawn_enable", "1", "1=接管 SI 复活计时；0=完全不管，恢复引擎原生 z_ghost_delay_min/max", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_hBaseMin     = CreateConVar("l4d2_sirespawn_base_min", "16", "基准时长随机下限（秒）。每回合开回合时在 [base_min, base_max] 里随机取一个整数值作为基准", FCVAR_NOTIFY, true, 0.0, true, 120.0);
+	g_hBaseMin     = CreateConVar("l4d2_sirespawn_base_min", "16", "基准时长随机下限（秒）。每次特感复活都在 [base_min, base_max] 里独立随机取一个整数值", FCVAR_NOTIFY, true, 0.0, true, 120.0);
 	g_hBaseMax     = CreateConVar("l4d2_sirespawn_base_max", "18", "基准时长随机上限（秒）。小于 base_min 时按 base_min 处理", FCVAR_NOTIFY, true, 0.0, true, 120.0);
 	g_hInfectedRef = CreateConVar("l4d2_sirespawn_infected_ref", "12", "感染者参考人数。当前感染者玩家数少于此值时按 per_missing 扣秒；多于或等于此值不扣不加", FCVAR_NOTIFY, true, 0.0, true, 32.0);
 	g_hPerMissing  = CreateConVar("l4d2_sirespawn_per_missing_infected", "-1.0", "每少 1 名感染者玩家调整的秒数。负值=扣秒（人少刷得快），0=不按人数调整", FCVAR_NOTIFY, true, -30.0, true, 30.0);
 	g_hPerIncapped = CreateConVar("l4d2_sirespawn_per_incapped", "1.0", "每名倒地生还者增加的秒数。0=不因倒地调整，负值=倒地反而加快", FCVAR_NOTIFY, true, -30.0, true, 30.0);
 	g_hPerDead     = CreateConVar("l4d2_sirespawn_per_dead", "2.0", "每名死亡生还者增加的秒数。0=不因死亡调整，负值=死亡反而加快", FCVAR_NOTIFY, true, -30.0, true, 30.0);
 	g_hCountAI     = CreateConVar("l4d2_sirespawn_count_ai", "0", "0=只统计真人玩家（AI 不计入人数、也不接管 AI 的复活）；1=AI 一起统计并一并接管", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_hMinValue    = CreateConVar("l4d2_sirespawn_min", "5.0", "计算结果下限（秒）。无论如何调整都不会低于这个值", FCVAR_NOTIFY, true, 0.0, true, 120.0);
+	g_hMinValue    = CreateConVar("l4d2_sirespawn_min", "5.0", "模式1/2最终复活时间下限（秒）。无论如何调整、缩放都不会低于这个值", FCVAR_NOTIFY, true, 0.0, true, 120.0);
 	g_hDebug       = CreateConVar("l4d2_sirespawn_debug", "0", "0=不输出日志（默认）；1=用 LogMessage 记录基准重算/计时启动/实际放行/被跳过及原因", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_hMode        = CreateConVar("l4d2_sirespawn_mode", "1", "复活时长算法: 1=按人数/倒地/死亡调整(默认); 2=按生还者血量百分比(倒地与死亡计0, 时长在 base_min 到 生还者人数上限×2 之间线性变化)", FCVAR_NOTIFY, true, 1.0, true, 2.0);
+	g_hMode        = CreateConVar("l4d2_sirespawn_mode", "1", "复活时长算法: 1=按人数/倒地/死亡调整(默认); 2=每次复活随机基准16~18 + 按总体有效血量百分比计算的额外时间(满值生还者上限×2), 再按真人感染者数/z_max_player_zombies缩放, 不低于min", FCVAR_NOTIFY, true, 1.0, true, 2.0);
+	g_hMaxPlayerZombies = FindConVar("z_max_player_zombies");
 
 	// ghost_spawn_time 才是引擎真正设定鬼魂倒计时的时机，必须挂 Pre 才能改写 spawntime
 	HookEvent("ghost_spawn_time", Event_GhostSpawnTime, EventHookMode_Pre);
@@ -140,15 +155,12 @@ public void OnPluginStart()
 
 	g_hSafetyTimer = CreateTimer(1.0, Timer_SafetyTick, _, TIMER_REPEAT);
 
-	PickBase();
-
 	for (int i = 1; i <= MaxClients; i++)
 		ResetClientState(i, "OnPluginStart");
 }
 
 public void OnMapStart()
 {
-	PickBase();
 	for (int i = 1; i <= MaxClients; i++)
 		ResetClientState(i, "OnMapStart");
 }
@@ -179,6 +191,8 @@ void ResetClientState(int client, const char[] reason)
 	g_fGhostAt[client]  = 0.0;
 	g_bOverride[client] = false;
 	g_iRetry[client]    = 0;
+	g_fRolledDelay[client] = 0.0;
+	g_bRolled[client] = false;
 }
 
 void LogDbg(const char[] fmt, any ...)
@@ -193,8 +207,6 @@ void LogDbg(const char[] fmt, any ...)
 
 void Event_RoundStart(Event event, const char[] name, bool dontBroadcast)
 {
-	PickBase();
-
 	// 新回合所有人都会重生，上一回合遗留的待复活状态必须清掉
 	for (int i = 1; i <= MaxClients; i++)
 		ResetClientState(i, "round_start");
@@ -260,7 +272,7 @@ public Action Event_GhostSpawnTime(Event event, const char[] name, bool dontBroa
 	}
 
 	int iEngineTime = event.GetInt("spawntime");
-	float fDelay = ComputeDelay();
+	float fDelay = GetOrRollRespawnDelay(client, "ghost_spawn_time");
 	ApplyGhostDelay(client, fDelay, "ghost_spawn_time");
 
 	int iNewTime = RoundToNearest(fDelay);
@@ -290,11 +302,11 @@ void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 		return;
 	}
 
-	// 兜底路径：ghost_spawn_time 因任何原因没触发时，这里仍把倒计时接管住
-	float fDelay = ComputeDelay();
+	// 主路径：每次死亡为本次复活独立抽基准并固定延迟；若 ghost_spawn_time 已先到则复用同一次结果
+	float fDelay = GetOrRollRespawnDelay(client, "player_death");
 	ApplyGhostDelay(client, fDelay, "player_death");
 
-	LogDbg("%L 死亡，先按 player_death 记下 %.1f 秒（等 ghost_spawn_time 复核）",
+	LogDbg("%L 死亡，按 player_death 记下本次 %.1f 秒（ghost_spawn_time 若到达会复用）",
 		client, fDelay);
 }
 
@@ -318,11 +330,16 @@ void ApplyGhostDelay(int client, float fDelay, const char[] source)
 	LogDbg("%L 倒计时已写入引擎（来源 %s，%.1f 秒）", client, source, fDelay);
 }
 
-float ComputeDelay()
+void GetBaseBounds(int &iMin, int &iMax)
 {
-	if (g_hMode != null && g_hMode.IntValue == RESPAWN_MODE_HEALTH)
-		return ComputeHealthDelay();
+	iMin = g_hBaseMin.IntValue;
+	iMax = g_hBaseMax.IntValue;
+	if (iMax < iMin)
+		iMax = iMin;
+}
 
+float ComputeClassicDelay(int iBase, bool bLog)
+{
 	bool bAI = g_hCountAI.BoolValue;
 
 	int iInfected = 0;
@@ -355,7 +372,7 @@ float ComputeDelay()
 	if (iMissing < 0)
 		iMissing = 0;
 
-	float fValue = float(g_iBase)
+	float fValue = float(iBase)
 		+ float(iMissing) * g_hPerMissing.FloatValue
 		+ float(iIncapped) * g_hPerIncapped.FloatValue
 		+ float(iDead) * g_hPerDead.FloatValue;
@@ -368,29 +385,54 @@ float ComputeDelay()
 		bClamped = true;
 	}
 
-	LogDbg("算时长：基准 %d + 缺 %d×%.1f + 倒地 %d×%.1f + 死亡 %d×%.1f = %.1f%s",
-		g_iBase, iMissing, g_hPerMissing.FloatValue,
-		iIncapped, g_hPerIncapped.FloatValue,
-		iDead, g_hPerDead.FloatValue,
-		fValue, bClamped ? "（已截到下限）" : "");
+	if (bLog)
+	{
+		LogDbg("模式1：本次基准 %d + 缺 %d×%.1f + 倒地 %d×%.1f + 死亡 %d×%.1f = %.2f%s",
+			iBase, iMissing, g_hPerMissing.FloatValue,
+			iIncapped, g_hPerIncapped.FloatValue,
+			iDead, g_hPerDead.FloatValue,
+			fValue, bClamped ? "（已截到下限）" : "");
+	}
 
 	return fValue;
 }
 
+int CountHumanInfectedPlayers()
+{
+	int iCount = 0;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (IsClientInGame(i) && !IsFakeClient(i) && GetClientTeam(i) == TEAM_INFECTED)
+			iCount++;
+	}
+	return iCount;
+}
+
+int GetInfectedPlayerLimit()
+{
+	if (g_hMaxPlayerZombies != null && IsValidHandle(g_hMaxPlayerZombies))
+	{
+		int iLimit = g_hMaxPlayerZombies.IntValue;
+		if (iLimit > 0)
+			return iLimit;
+	}
+	return 4;
+}
+
 /**
- * 模式 2：按所有生还者的血量百分比算复活时长。
- *   每名存活生还者计 min(实血 + 虚血, 100) / 100；倒地、死亡、空缺名额都计 0。
- *   总百分比 = 合计 / (生还者人数上限 × 100)，夹到 [0, 1]。
- *   时长 = base_min + (1 - 百分比) × (人数上限×2 - base_min)
- *        = 满血 base_min 秒，全灭 人数上限×2 秒；人数上限×2 不大于 base_min 时恒为 base_min。
+ * 模式 2：
+ *   P = Σ[clamp(实血 + 当前有效虚血, 0, 100)] / (生还者上限 N × 100)
+ *       仅存活且未倒地的生还者计入（真人和 AI 都算）；倒地/死亡/空位计 0。
+ *   E = (1 - P) × (N × 2)
+ *   T = 本次随机基准 B + E
+ *   若真人感染者数 I < z_max_player_zombies(Z)：final = T × I / Z；否则 final = T。
+ *   最终低于 l4d2_sirespawn_min 时取下限。
  */
-float ComputeHealthDelay()
+float ComputeHealthDelay(int iBase, bool bLog)
 {
 	int iLimit = GetSurvivorLimit();
-	float fInit = float(g_hBaseMin.IntValue);
-	float fMax  = float(iLimit) * 2.0;
-	if (fMax < fInit)
-		fMax = fInit;
+	if (iLimit < 1)
+		iLimit = 1;
 
 	float fSum = 0.0;
 	int iCounted = 0;
@@ -399,13 +441,11 @@ float ComputeHealthDelay()
 		if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_SURVIVOR)
 			continue;
 
-		// 倒地 / 死亡都不算血量（倒地的人还活着但血量口径按 0）
 		if (!IsPlayerAlive(i) || GetEntProp(i, Prop_Send, "m_isIncapacitated") != 0)
 			continue;
 
-		float fHp = float(GetClientHealth(i));
-		if (HasEntProp(i, Prop_Send, "m_healthBuffer"))
-			fHp += GetEntPropFloat(i, Prop_Send, "m_healthBuffer");
+		// 实际实血 + Left4DHooks 按 pain_pills_decay_rate 衰减后的当前有效虚血
+		float fHp = float(GetClientHealth(i)) + L4D_GetTempHealth(i);
 		if (fHp > 100.0)
 			fHp = 100.0;
 		if (fHp < 0.0)
@@ -415,24 +455,72 @@ float ComputeHealthDelay()
 		iCounted++;
 	}
 
-	float fPercent = 0.0;
-	if (iLimit > 0)
-		fPercent = fSum / (float(iLimit) * 100.0);
+	float fPercent = fSum / (float(iLimit) * 100.0);
 	if (fPercent > 1.0)
 		fPercent = 1.0;
 	if (fPercent < 0.0)
 		fPercent = 0.0;
 
-	float fValue = fInit + (1.0 - fPercent) * (fMax - fInit);
-	if (fValue < fInit)
-		fValue = fInit;
-	if (fValue > fMax)
-		fValue = fMax;
+	float fExtraMax = float(iLimit) * 2.0;
+	float fExtra = (1.0 - fPercent) * fExtraMax;
+	float fRaw = float(iBase) + fExtra;
 
-	LogDbg("血量模式算时长：生还者 %d 人合计 %.0f / 上限 %d×100 = %.1f%% → %.1f 秒（[%.0f, %.0f]）",
-		iCounted, fSum, iLimit, fPercent * 100.0, fValue, fInit, fMax);
+	int iInfectedHuman = CountHumanInfectedPlayers();
+	int iInfectedLimit = GetInfectedPlayerLimit();
+	float fRatio = 1.0;
+	if (iInfectedLimit > 0 && iInfectedHuman < iInfectedLimit)
+		fRatio = float(iInfectedHuman) / float(iInfectedLimit);
+
+	float fValue = fRaw * fRatio;
+	float fMin = g_hMinValue.FloatValue;
+	bool bClamped = fValue < fMin;
+	if (bClamped)
+		fValue = fMin;
+
+	if (bLog)
+	{
+		LogDbg("模式2：基准 %d + 额外 %.2f（已计血生还者 %d人合计 %.1f / %d×100 = %.1f%%，额外满值 %d×2） = %.2f；真人感染者 %d/%d → 系数 %.4f → %.2f；下限 %.1f → 最终 %.2f 秒%s",
+			iBase, fExtra, iCounted, fSum, iLimit, fPercent * 100.0, iLimit, fRaw,
+			iInfectedHuman, iInfectedLimit, fRatio, fRaw * fRatio, fMin, fValue,
+			bClamped ? "（已截到下限）" : "");
+	}
 
 	return fValue;
+}
+
+float ComputeDelayForBase(int iBase, bool bLog)
+{
+	if (g_hMode != null && g_hMode.IntValue == RESPAWN_MODE_HEALTH)
+		return ComputeHealthDelay(iBase, bLog);
+	return ComputeClassicDelay(iBase, bLog);
+}
+
+/** 只读计算：当前场上状态、基准取下限/上限时的最低与最高动态复活时间。 */
+void ComputeDelayRange(float &fMin, float &fMax)
+{
+	int iBaseMin, iBaseMax;
+	GetBaseBounds(iBaseMin, iBaseMax);
+	fMin = ComputeDelayForBase(iBaseMin, false);
+	fMax = ComputeDelayForBase(iBaseMax, false);
+}
+
+/** 每次特感复活只抽一次随机基准并固定延迟；双事件路径复用，HUD 不调用这里。 */
+float GetOrRollRespawnDelay(int client, const char[] source)
+{
+	if (g_bRolled[client])
+		return g_fRolledDelay[client];
+
+	int iMin, iMax;
+	GetBaseBounds(iMin, iMax);
+	int iBase = GetRandomInt(iMin, iMax);
+	float fDelay = ComputeDelayForBase(iBase, true);
+
+	g_fRolledDelay[client] = fDelay;
+	g_bRolled[client] = true;
+
+	LogDbg("%L 本次复活独立抽取基准 GetRandomInt(%d, %d) = %d → 延迟 %.2f 秒（来源 %s）",
+		client, iMin, iMax, iBase, fDelay, source);
+	return fDelay;
 }
 
 /**
@@ -450,18 +538,6 @@ int GetSurvivorLimit()
 		return cv.IntValue;
 
 	return 4;
-}
-
-void PickBase()
-{
-	int iMin = g_hBaseMin.IntValue;
-	int iMax = g_hBaseMax.IntValue;
-	if (iMax < iMin)
-		iMax = iMin;
-
-	g_iBase = GetRandomInt(iMin, iMax);
-
-	LogDbg("本回合基准重算：GetRandomInt(%d, %d) = %d", iMin, iMax, g_iBase);
 }
 
 public Action L4D_OnEnterGhostStatePre(int client)
@@ -491,6 +567,8 @@ public void L4D_OnEnterGhostState(int client)
 	g_bPending[client] = false;
 	g_fGhostAt[client] = 0.0;
 	g_iRetry[client]   = 0;
+	g_fRolledDelay[client] = 0.0;
+	g_bRolled[client] = false;
 }
 
 public void L4D_OnMaterializeFromGhost(int client)
@@ -501,6 +579,8 @@ public void L4D_OnMaterializeFromGhost(int client)
 	g_bPending[client] = false;
 	g_fGhostAt[client] = 0.0;
 	g_iRetry[client]   = 0;
+	g_fRolledDelay[client] = 0.0;
+	g_bRolled[client] = false;
 }
 
 Action Timer_SafetyTick(Handle timer)

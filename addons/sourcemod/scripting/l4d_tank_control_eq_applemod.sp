@@ -32,6 +32,11 @@
      * 本插件自己的相关缺陷: 掉线坦克的 dcedTankFrustration / fTankGrace 以前用完不清零,
        后面任何一次 "AI 坦克 -> 玩家"(给克 / 二控)都会被上一辆坦克的怒气与 grace 覆盖。
        现在改成一次性交接(见 L4D2_OnTankPassControl 里的说明)。
+     * 2026-12 给克同步: 玩家显式给克只调用 L4D_ReplaceTank, 以前本插件的
+       queuedTankSteamId / tickets 仍停在原控制者; 动态视野的强制掉控兜底随后按这份
+       陈旧队列把坦克交给"他人". 现在真人 -> 真人的坦克传递会同步到下一位实际控制者。
+       同时每个真人控制者只允许一次“回满 -> 二控”; 二控耗尽后拦断原生再次许给他人,
+       把传递计数固定到终局阈值, 由引擎下一拍 ReplaceWithBot 将坦克交给 AI。
    ========================================================================= */
 #define TEAM_SPECTATOR          1
 #define TEAM_INFECTED           3
@@ -63,6 +68,7 @@ float
 
 int dcedTankFrustration = -1;
 float dcedTankAt = 0.0;
+bool g_bHumanSecondGrant[MAXPLAYERS + 1];   /* 这条坦克命已经用掉唯一一次“回满 -> 二控”机会 */
 
 /* "掉线/换边的坦克把怒气与 grace 交给接手的人"只对紧接着的那一次接手有效:
    超过这个窗口就作废, 否则上一辆坦克的值会一直挂到回合结束, 污染后面每一次
@@ -91,7 +97,7 @@ public Plugin myinfo =
     name = "L4D2 Tank Control",
     author = "apples1949 (原版: arti, Sheo, Sir, Altair-Sossai)",
     description = "Distributes the role of the tank evenly throughout the team, allows for overrides. (Includes forwards) [修改版: 跟踪石命中后怒气每格按 step% 扣; 无日志无控制台输出]",
-    version = "0.0.32-applemod",
+    version = "0.0.33-applemod",
     url = "https://github.com/SirPlease/L4D2-Competitive-Rework"
 }
 
@@ -106,6 +112,8 @@ public void OnPluginStart()
     HookEvent("round_end", RoundEnd_Event, EventHookMode_PostNoCopy);
     HookEvent("player_team", PlayerTeam_Event, EventHookMode_Post);
     HookEvent("player_death", PlayerDeath_Event, EventHookMode_Post);
+    HookEvent("bot_player_replace", BotPlayerReplace_Event, EventHookMode_Post);
+    HookEvent("player_bot_replace", PlayerBotReplace_Event, EventHookMode_Post);
     
     // Initialise the tank arrays/data values
     h_whosHadTank = new ArrayList(ByteCountToCells(64));
@@ -166,7 +174,7 @@ public void L4D2_OnTankPassControl(int iOldTank, int iNewTank, int iPassCount)
     * 玩家 -> AI 的那一跳不能清(那一刻 IsFakeClient(iOldTank) 为假, 代码不进这个分支),
     * 真正接手的是后面 AI -> 玩家 的那一次.
     */
-    if (dcedTankFrustration != -1 && IsFakeClient(iOldTank))
+    if (dcedTankFrustration != -1 && iOldTank >= 1 && iOldTank <= MaxClients && IsClientInGame(iOldTank) && IsFakeClient(iOldTank))
     {
         if ((GetGameTime() - dcedTankAt) <= DCED_TANK_INHERIT_WINDOW)
         {
@@ -181,6 +189,26 @@ public void L4D2_OnTankPassControl(int iOldTank, int iNewTank, int iPassCount)
         dcedTankAt = 0.0;
     }
 
+    /* 真人 -> 真人的传递(玩家给克, 或引擎已完成的换控): 本插件的队列/票据必须跟着
+       实际控制者走, 否则之后任何按 GetTankSelection 找"下一位"的逻辑都会指回旧坦克. */
+    if (iOldTank != iNewTank
+        && iOldTank >= 1 && iOldTank <= MaxClients && IsClientInGame(iOldTank) && !IsFakeClient(iOldTank)
+        && iNewTank >= 1 && iNewTank <= MaxClients && IsClientInGame(iNewTank) && !IsFakeClient(iNewTank)
+        && IS_INFECTED(iNewTank))
+    {
+        SyncTankQueueToController(iNewTank);
+    }
+
+    /* 只有控制者真的换了才清额度: 同一玩家刷新(A,A)不能重置已用掉的二控机会。
+       AI 接管同一槽位(B,B)不受影响: 去 AI 的那一跳 old!=new 时已清掉; 新坦克命由回合/死亡清理。 */
+    if (iNewTank != iOldTank)
+    {
+        if (iNewTank >= 1 && iNewTank <= MaxClients && IsClientInGame(iNewTank) && !IsFakeClient(iNewTank))
+            g_bHumanSecondGrant[iNewTank] = false;
+        if (iOldTank >= 1 && iOldTank <= MaxClients)
+            g_bHumanSecondGrant[iOldTank] = false;
+    }
+
     gotTankAt = GetGameTime();
 }
 
@@ -192,6 +220,18 @@ public Action L4D_OnTryOfferingTankBot(int tank_index, bool &enterStatis)
     // Reset the tank's frustration if need be
     if (!IsFakeClient(tank_index)) 
     {
+        /* 同一辆坦克的同一名真人只回满一次(一控耗尽 -> 二控)。二控再次耗尽时绝不再回满,
+           也不让引擎原生抽签把坦克许给其他人: 把全局传递次数抬到终局阈值并拦下本次 offer,
+           引擎下一拍就会走 ReplaceWithBot(坦克归 AI)。 */
+        if (g_bHumanSecondGrant[tank_index])
+        {
+            L4D2Direct_SetTankPassedCount(2);
+            LogMessage("[tankcontrol] %N 的第二段控制权已耗尽，阻止再次回满/原生转给他人 -> 归 AI", tank_index);
+            return Plugin_Handled;
+        }
+
+        g_bHumanSecondGrant[tank_index] = true;
+
         PrintHintText(tank_index, "%t", "HintText");
         for (int i = 1; i <= MaxClients; i++) 
         {
@@ -205,7 +245,8 @@ public Action L4D_OnTryOfferingTankBot(int tank_index, bool &enterStatis)
         }
         
         SetTankFrustration(tank_index, 100);
-        L4D2Direct_SetTankPassedCount(L4D2Direct_GetTankPassedCount() + 1);
+        /* 直接设为 2 (>1), 不依赖进入本分支前引擎计数是 0 还是 1: 第二次耗尽必定走 AI。 */
+        L4D2Direct_SetTankPassedCount(2);
 
         return Plugin_Handled;
     }
@@ -272,6 +313,12 @@ void L4D_OnLeaveStasis_Post(int userid)
 |                                 Events                                  |
 =========================================================================*/
 
+public void OnClientDisconnect(int client)
+{
+    if (client >= 1 && client <= MaxClients)
+        g_bHumanSecondGrant[client] = false;
+}
+
 
 /**
  * When a new game starts, reset the tank pool.
@@ -284,6 +331,8 @@ void RoundStart_Event(Event hEvent, const char[] eName, bool dontBroadcast)
     dcedTankAt = 0.0;
     gotTankAt = 0.0;
     tankInitiallyChosen = "";
+    for (int i = 1; i <= MaxClients; i++)
+        g_bHumanSecondGrant[i] = false;
 }
 
 Action newGame(Handle timer)
@@ -338,6 +387,8 @@ void PlayerTeam_Event(Event hEvent, const char[] name, bool dontBroadcast)
 
     if (oldTeam == TEAM_INFECTED)
     {
+        g_bHumanSecondGrant[client] = false;
+
         /*
         * Triggers for disconnects as well as forced-swaps and whatnot.
         * Allows us to always reliably detect when the current Tank player loses control due to unnatural reasons.
@@ -444,6 +495,8 @@ void PlayerDeath_Event(Event hEvent, const char[] eName, bool dontBroadcast)
     
     if (victim && IS_VALID_INFECTED(victim) && gotTankAt > 0.0)
     {
+        g_bHumanSecondGrant[victim] = false;
+
         int zombieClass = GetEntProp(victim, Prop_Send, "m_zombieClass");
         if (zombieClass == ZOMBIECLASS_TANK) 
         {
@@ -455,6 +508,22 @@ void PlayerDeath_Event(Event hEvent, const char[] eName, bool dontBroadcast)
             dcedTankAt = 0.0;
         }
     }
+}
+
+/* AI 坦克 -> 真人(含同一槽位顶替)是新的控制段, 清掉该槽位上一段留下的额度标记。 */
+void BotPlayerReplace_Event(Event hEvent, const char[] eName, bool dontBroadcast)
+{
+    int player = GetClientOfUserId(hEvent.GetInt("player"));
+    if (player >= 1 && player <= MaxClients)
+        g_bHumanSecondGrant[player] = false;
+}
+
+/* 真人 -> AI 失去控制权: 该槽位已不代表原来的真人, 不能把已用额度带到下一次接手。 */
+void PlayerBotReplace_Event(Event hEvent, const char[] eName, bool dontBroadcast)
+{
+    int player = GetClientOfUserId(hEvent.GetInt("player"));
+    if (player >= 1 && player <= MaxClients)
+        g_bHumanSecondGrant[player] = false;
 }
 
 /*=========================================================================
@@ -607,6 +676,25 @@ void setTankTickets(const char[] steamId, int tickets)
         if (IS_VALID_INFECTED(i) && !IsFakeClient(i))
             L4D2Direct_SetTankTickets(i, (i == tankClientId) ? tickets : 0);
     }
+}
+
+/* 将排队者与票据同步到已经接过坦克的真人控制者, 使其成为当前授权对象。 */
+void SyncTankQueueToController(int tankClient)
+{
+    char steamId[64];
+    GetClientAuthId(tankClient, AuthId_Steam2, steamId, sizeof(steamId));
+    if (steamId[0] == '\0')
+        return;
+
+    strcopy(queuedTankSteamId, sizeof(queuedTankSteamId), steamId);
+    setTankTickets(steamId, 20000);
+
+    int index = h_tankQueue.FindString(steamId);
+    if (index != -1)
+        h_tankQueue.Erase(index);
+
+    if (h_whosHadTank.FindString(steamId) == -1)
+        h_whosHadTank.PushString(steamId);
 }
 
 /**

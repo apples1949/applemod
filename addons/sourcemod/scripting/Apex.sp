@@ -10,6 +10,15 @@
 /* ===========================================================================
 	版本变更记录(只追加, 不覆盖历史)
 	---------------------------------------------------------------------------
+	1.7.10-applefix (2026-12-20)  修复二控耗尽后强制掉控可能把坦克交给其他真人
+	   * 现象: 给克换人后原控制者不再是当前坦克, 但它的控制权耗尽时偶尔仍会把坦克交给
+	     另一名真人, 而不是按二控策略在第二段结束后让坦克归 AI。
+	   * 根因: VisionForceDrop 兜底会从控制权插件的 GetTankSelection() 取“下一位”, 而给克
+	     只调用 L4D_ReplaceTank, 没有把控制权插件的 queuedTankSteamId/tickets 同步给新控制者。
+	     于是给克后的新控制者一旦由 VisionForceDrop 接管, 取到的旧排队者正是“他人”。
+	     动态视野把怒气推到 100 是上游触发条件, 给克后的队列失同步决定目标是谁。
+	   * 修复: 强制掉控兜底只选择感染者 AI 作为接手目标, 不再选择任何真人; 控制权插件在
+	     真人 -> 真人的坦克传递时同步队列、票据与实际控制者。
 	1.7.9-applefix (2026-12-10)  【石头轨迹预测 !pred/!yc】按泄露源码 throw.cpp 对齐引擎真实判定
 	   * 用户要求"修复预测技能"。对照泄漏源码 game/shared/terror/abilities/throw.cpp 逐条核对后
 	     发现 1 个真 bug + 4 处与引擎不一致, 本次全部修掉(每项都有开关可回退):
@@ -251,7 +260,7 @@
 #define PLG_NAME		   "Tank Attack Control Plus"
 #define PLG_AUTH		   "游而戏之,apples1949"
 #define PLG_DESC		   "-"
-#define PLG_VERS		   "1.7.9-applefix"
+#define PLG_VERS		   "1.7.10-applefix"
 #define PLG_URLS		   "-"
 
 #define IsValidClient(%1)  (0 < %1 <= MaxClients && IsClientInGame(%1))
@@ -268,10 +277,6 @@
 #define TAG				   "{olive}[{lightred}!{olive}]{orange}"
 
 native int TankAttackControl_GetThrowSequence(int client);
-
-/* 控制权插件(修改版 l4d_tank_control_eq)排队的下一位坦克; 插件不存在时用 GetFeatureStatus 先判断 */
-native int GetTankSelection();
-
 
 #define TRAC_ROCK_MAX	   2048 /* 跟踪石相关数组上限(tank_rock 实体索引) */
 #define ROCK_FLY_SOUND	   "HulkZombie.Throw.FlyLoop" /* 坦克石头飞行动画循环音效(server.dll 里引擎按这个名字播放) */
@@ -461,7 +466,7 @@ int	   BhopChain[MAXPLAYERS + 1];  /* 当前连续完美连跳次数(lilac: perf
 #define APEX_TV_TRAC_EXTRA	45	/* 跟踪石命中后每秒多加的百分点(默认 1) */
 #define APEX_TV_FORCE		46	/* 0=游戏在掉控时让位 1=不管游戏, 插件总是强制按速率扣 */
 #define APEX_TV_GATE		47	/* 0=不碰引擎内存 1=强制打开闸门 2=只在扣满100时打开 */
-#define APEX_TV_FORCE_DROP	48	/* 1=扣满100且引擎不判掉控时, 由插件走原生换控(备用) */
+#define APEX_TV_FORCE_DROP	48	/* 1=扣满100且引擎不判掉控时, 由插件把坦克转为 AI 接管(绝不交给其他真人) */
 #define APEX_TV_FORCE_BLIND	49	/* 1=插件判定看不见时, 把引擎的"最后看见时间"写老, 让引擎自己走原生掉控 */
 #define APEX_TV_WRITE_LOG	50	/* 1=记录插件每一次写坦克控制权(时间/新旧值/delta/原因) 0=关; 与 debug 无关 */
 #define APEX_TV_LOS_SOURCE	51	/* "看得见"用谁的口径: 1=引擎(读 m_threatInLOSTimer, 见 1.7.7) 0=插件几何(旧口径) */
@@ -691,7 +696,6 @@ public Plugin myinfo =
 public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max)
 {
 	MarkNativeAsOptional("TankAttackControl_GetThrowSequence");
-	MarkNativeAsOptional("GetTankSelection");
 	RegPluginLibrary("Apex");
 	CreateNative("Apex_IsBhopEnabled", Native_IsBhopEnabled);
 	CreateNative("Apex_IsTracEnabled", Native_IsTracEnabled);
@@ -834,8 +838,8 @@ public void
 	Apex[APEX_TV_TRAC_EXTRA]  = CreateConVar("l4d2_tankvision_trac_extra", "1.0", "跟踪石命中过生还者后, 每秒多加的百分点", _, true, 0.0, true, 100.0);
 	Apex[APEX_TV_FORCE]       = CreateConVar("l4d2_tankvision_force", "1", "0=游戏自己也在掉控时让位(用游戏原生的) 1=不管游戏, 插件总是强制按 5/6/7% 每秒扣", _, true, 0.0, true, 1.0);
 	Apex[APEX_TV_GATE]        = CreateConVar("l4d2_tankvision_gate", "0", "默认 0=完全不碰引擎内存(怒气闸门保持引擎自己的值). 1=强制打开(引擎恢复原生累积) 2=只在插件扣满100时打开", _, true, 0.0, true, 2.0);
-	Apex[APEX_TV_FORCE_DROP]  = CreateConVar("l4d2_tankvision_force_drop", "0", "1=怒气扣满 100 后引擎不判掉控时, 由插件用原生 ReplaceTank 走二控(有玩家)/交给AI(没玩家); 0=只在怒气满时挂着等引擎", _, true, 0.0, true, 1.0);
-	Apex[APEX_TV_FORCE_BLIND] = CreateConVar("l4d2_tankvision_force_blind", "1", "1=插件判定看不见时, 把引擎记录的「最后看见生还者时刻」写老, 让引擎自己也判定看不见 -> 走原生掉控(有玩家=二控, 没玩家=AI); 0=不碰引擎内存", _, true, 0.0, true, 1.0);
+	Apex[APEX_TV_FORCE_DROP]  = CreateConVar("l4d2_tankvision_force_drop", "0", "1=怒气扣满 100 后引擎不判掉控时, 由插件把当前坦克转交给 AI 感染者接管(不会交给其他真人); 0=只在怒气满时挂着等引擎", _, true, 0.0, true, 1.0);
+	Apex[APEX_TV_FORCE_BLIND] = CreateConVar("l4d2_tankvision_force_blind", "1", "1=插件判定看不见时, 把引擎记录的「最后看见生还者时刻」写老, 让引擎自己也判定看不见 -> 走引擎原生掉控流程; 0=不碰引擎内存", _, true, 0.0, true, 1.0);
 	Apex[APEX_TV_WRITE_LOG]   = CreateConVar("l4d2_tankvision_write_log", "1", "坦克控制权写入日志: 1=插件每一次写 m_frustration 都记一条([tankvision-write] 服务器本地时间 + GetGameTime 秒数 + 玩家 + 旧值->新值 + delta + 速率来源 + 原因), 写进 SourceMod 日志 logs/; 与 l4d2_tankvision_debug 无关. 0=不记录", _, true, 0.0, true, 1.0);
 
 	/* 1.7.7: "看得见"用谁的口径。默认 1 = 引擎口径(源码核实, 见文件头 1.7.7 说明)。
@@ -5154,7 +5158,7 @@ Action Cmd_TankVision(int client, int args)
 		else if (g_bVisionDropped[i])
 			ReplyToCommand(client, "[坦克视野]   生效诊断: 本命已掉控闩锁, 不再写怒气");
 		else
-			ReplyToCommand(client, "[坦克视野]   生效诊断: 判定看不见 -> 插件按 %.1f%%/秒扣控制权(扣满 100 后由 l4d2_tankvision_force_drop 决定是否强制换控)", fRateNow);
+			ReplyToCommand(client, "[坦克视野]   生效诊断: 判定看不见 -> 插件按 %.1f%%/秒扣控制权(扣满 100 后由 l4d2_tankvision_force_drop 决定是否兜底转为 AI)", fRateNow);
 
 		float fGateVal = -1.0;
 		float fLastSeenAgo = -1.0;
@@ -5460,42 +5464,30 @@ void VisionOpenGate(int client, const char[] reason)
 	}
 }
 
-/* 怒气满了但引擎不判掉控(它认为玩家坦克还看得见生还者)时, 由插件走原生换控:
-   1) 有排队的感染者玩家 -> L4D_ReplaceTank(tank, 玩家) = 二控(同一辆坦克控制权交给下一位);
-   2) 没有玩家、场上又感染者 AI(bot) -> 交给 bot = 变 AI;
-   3) 都没有 -> 保持怒气满, 等引擎自己处理。 */
+/* 怒气满了但引擎不判掉控时的兜底: 二控耗尽后的终局是 AI, 真人之间的交接只能由玩家
+   显式给克或控制权插件明确授权的流程发起。这里只选感染者 AI, 绝不从陈旧的排队/票据
+   状态里取另一名真人; 没有可用 AI 就保持怒气满等引擎自己的终局处理。 */
 void VisionForceDrop(int tank)
 {
 	int target = 0;
-	bool bBot = false;
 
-	if (GetFeatureStatus(FeatureType_Native, "GetTankSelection") == FeatureStatus_Available)
+	for (int j = 1; j <= MaxClients; j++)
 	{
-		int sel = GetTankSelection();
+		if (j == tank || !IsClientInGame(j) || !IsFakeClient(j))
+			continue;
+		if (GetClientTeam(j) != 3)
+			continue;
+		/* 另一只 AI 坦克不是可接手的普通感染者, 跳过以免把两辆坦克串在一起 */
+		if (GetEntProp(j, Prop_Send, "m_zombieClass") == 8)
+			continue;
 
-		if (sel > 0 && sel <= MaxClients && sel != tank && IsClientInGame(sel)
-			&& !IsFakeClient(sel) && GetClientTeam(sel) == 3)
-			target = sel;
+		target = j;
+		break;
 	}
 
 	if (target == 0)
 	{
-		for (int j = 1; j <= MaxClients; j++)
-		{
-			if (j == tank || !IsClientInGame(j) || !IsFakeClient(j))
-				continue;
-			if (GetClientTeam(j) != 3)
-				continue;
-
-			target = j;
-			bBot = true;
-			break;
-		}
-	}
-
-	if (target == 0)
-	{
-		LogMessage("[tankvision] %N 怒气已满, 但引擎不判掉控且没有可接手的玩家/AI -> 保持怒气满", tank);
+		LogMessage("[tankvision] %N 怒气已满, 但引擎不判掉控且没有可接手的感染者 AI -> 保持怒气满(不会交给其他真人)", tank);
 		return;
 	}
 
@@ -5505,16 +5497,16 @@ void VisionForceDrop(int tank)
 		return;
 	}
 
-	PrintToChatAll("%s坦克 {lightgreen}%N{default} 控制权由插件收回(%s)", TAG, tank, bBot ? "交给 AI" : "二控给下一位");
-	LogMessage("[tankvision] %N 强制掉控 -> %N (bot=%d)", tank, target, bBot ? 1 : 0);
+	PrintToChatAll("%s坦克 {lightgreen}%N{default} 控制权耗尽，已转为 {lightgreen}AI{default} 接管", TAG, tank);
+	LogMessage("[tankvision] %N 强制掉控 -> AI %N (bot=1, 不交给其他真人)", tank, target);
 
-	VisionWriteLogNote(tank, bBot ? "强制掉控(怒气满 100, 交给 AI)" : "强制掉控(怒气满 100, 二控给下一位)");
+	VisionWriteLogNote(tank, "强制掉控(怒气满 100, 转为 AI)");
 	L4D_ReplaceTank(tank, target);
 }
 
 /* 让引擎也认为"这辆坦克很久没看见生还者": 把 CTerrorPlayer 里记录的
    「最后看见生还者时刻」往老里写。引擎下一次 UpdateZombieFrustration 就会按
-   "看不见"处理 -> 怒气累加到 100 -> 原生掉控(有玩家=二控, 没玩家=AI)。 */
+   "看不见"处理 -> 怒气累加到 100 -> 走引擎原生掉控流程。 */
 void VisionForceBlind(int tank)
 {
 	/* 1.7.7: 这一笔只在 los_source=0(旧几何口径)时需要, 因为那时插件可能判定"看不见"

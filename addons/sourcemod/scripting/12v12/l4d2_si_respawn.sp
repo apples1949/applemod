@@ -1,6 +1,14 @@
 /*
  *	l4d2_si_respawn - 接管玩家特感（SI）的复活计时
  *
+ *	v1.4.0（2026-12-23）：
+ *	  · 模式 2 计分调整（其余链路不变）：
+ *	      血量额外时间 E = (1 - P) × (N×1)（12 人时满值 12 秒，原为 N×2）。
+ *	      新增倒地/死亡动态分数 D：每有 1 名生还者倒地或死亡 +0.5 秒，
+ *	      满值 N×0.5（12 人时 6 秒）；超过上限时按上限计。
+ *	      未缩放时间 T = 本次随机基准 B(16~18) + E + D。
+ *	      之后的真人感染者数 / z_max_player_zombies 缩放与 min 下限不变。
+ *
  *	v1.3.0（2026-12-21）：
  *	  · 模式 1/2 的基准不再是每回合抽一次；每次特感死亡/复活独立从
  *	    [l4d2_sirespawn_base_min, l4d2_sirespawn_base_max]（默认 16~18）抽整数。
@@ -38,7 +46,7 @@
 #include <sourcemod>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION "1.3.0"
+#define PLUGIN_VERSION "1.4.0"
 
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
@@ -136,7 +144,7 @@ public void OnPluginStart()
 	g_hCountAI     = CreateConVar("l4d2_sirespawn_count_ai", "0", "0=只统计真人玩家（AI 不计入人数、也不接管 AI 的复活）；1=AI 一起统计并一并接管", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hMinValue    = CreateConVar("l4d2_sirespawn_min", "5.0", "模式1/2最终复活时间下限（秒）。无论如何调整、缩放都不会低于这个值", FCVAR_NOTIFY, true, 0.0, true, 120.0);
 	g_hDebug       = CreateConVar("l4d2_sirespawn_debug", "0", "0=不输出日志（默认）；1=用 LogMessage 记录基准重算/计时启动/实际放行/被跳过及原因", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_hMode        = CreateConVar("l4d2_sirespawn_mode", "1", "复活时长算法: 1=按人数/倒地/死亡调整(默认); 2=每次复活随机基准16~18 + 按总体有效血量百分比计算的额外时间(满值生还者上限×2), 再按真人感染者数/z_max_player_zombies缩放, 不低于min", FCVAR_NOTIFY, true, 1.0, true, 2.0);
+	g_hMode        = CreateConVar("l4d2_sirespawn_mode", "1", "复活时长算法: 1=按人数/倒地/死亡调整(默认); 2=每次复活随机基准16~18 + 血量缺口×(生还者上限×1) + 倒地/死亡生还者×0.5(满值生还者上限×0.5), 再按真人感染者数/z_max_player_zombies缩放, 不低于min", FCVAR_NOTIFY, true, 1.0, true, 2.0);
 	g_hMaxPlayerZombies = FindConVar("z_max_player_zombies");
 
 	// ghost_spawn_time 才是引擎真正设定鬼魂倒计时的时机，必须挂 Pre 才能改写 spawntime
@@ -423,8 +431,9 @@ int GetInfectedPlayerLimit()
  * 模式 2：
  *   P = Σ[clamp(实血 + 当前有效虚血, 0, 100)] / (生还者上限 N × 100)
  *       仅存活且未倒地的生还者计入（真人和 AI 都算）；倒地/死亡/空位计 0。
- *   E = (1 - P) × (N × 2)
- *   T = 本次随机基准 B + E
+ *   E = (1 - P) × (N × 1)            血量百分比额外时间，满值 N 秒
+ *   D = min(倒地或死亡的生还者数, N) × 0.5   倒地/死亡动态分数，满值 N×0.5 秒
+ *   T = 本次随机基准 B + E + D
  *   若真人感染者数 I < z_max_player_zombies(Z)：final = T × I / Z；否则 final = T。
  *   最终低于 l4d2_sirespawn_min 时取下限。
  */
@@ -436,13 +445,18 @@ float ComputeHealthDelay(int iBase, bool bLog)
 
 	float fSum = 0.0;
 	int iCounted = 0;
+	int iIncapDead = 0;
 	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_SURVIVOR)
 			continue;
 
 		if (!IsPlayerAlive(i) || GetEntProp(i, Prop_Send, "m_isIncapacitated") != 0)
+		{
+			// 倒地或死亡：有效血量计 0，但计入倒地/死亡动态分数
+			iIncapDead++;
 			continue;
+		}
 
 		// 实际实血 + Left4DHooks 按 pain_pills_decay_rate 衰减后的当前有效虚血
 		float fHp = float(GetClientHealth(i)) + L4D_GetTempHealth(i);
@@ -461,9 +475,16 @@ float ComputeHealthDelay(int iBase, bool bLog)
 	if (fPercent < 0.0)
 		fPercent = 0.0;
 
-	float fExtraMax = float(iLimit) * 2.0;
+	float fExtraMax = float(iLimit) * 1.0;
 	float fExtra = (1.0 - fPercent) * fExtraMax;
-	float fRaw = float(iBase) + fExtra;
+
+	// 倒地/死亡动态分数：每名生还者 +0.5 秒，满值 N×0.5
+	float fLossMax = float(iLimit) * 0.5;
+	float fLoss = float(iIncapDead) * 0.5;
+	if (fLoss > fLossMax)
+		fLoss = fLossMax;
+
+	float fRaw = float(iBase) + fExtra + fLoss;
 
 	int iInfectedHuman = CountHumanInfectedPlayers();
 	int iInfectedLimit = GetInfectedPlayerLimit();
@@ -479,8 +500,8 @@ float ComputeHealthDelay(int iBase, bool bLog)
 
 	if (bLog)
 	{
-		LogDbg("模式2：基准 %d + 额外 %.2f（已计血生还者 %d人合计 %.1f / %d×100 = %.1f%%，额外满值 %d×2） = %.2f；真人感染者 %d/%d → 系数 %.4f → %.2f；下限 %.1f → 最终 %.2f 秒%s",
-			iBase, fExtra, iCounted, fSum, iLimit, fPercent * 100.0, iLimit, fRaw,
+		LogDbg("模式2：基准 %d + 血量额外 %.2f（已计血生还者 %d人合计 %.1f / %d×100 = %.1f%%，额外满值 %d×1） + 倒地/死亡动态 %.2f（%d人×0.5，上限 %d×0.5=%.1f） = %.2f；真人感染者 %d/%d → 系数 %.4f → %.2f；下限 %.1f → 最终 %.2f 秒%s",
+			iBase, fExtra, iCounted, fSum, iLimit, fPercent * 100.0, iLimit, fLoss, iIncapDead, iLimit, fLossMax, fRaw,
 			iInfectedHuman, iInfectedLimit, fRatio, fRaw * fRatio, fMin, fValue,
 			bClamped ? "（已截到下限）" : "");
 	}

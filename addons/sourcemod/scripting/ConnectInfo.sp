@@ -12,12 +12,12 @@
 
 // ============ 内置消息模板（原 cannounce_settings.txt 文案硬编码） ============
 // 加入：2=国家+地区/城市，1=仅有国家，0=无地理信息
-#define JOIN_MSG_FULL "来自{GREEN}{PLAYERCOUNTRY}{DEFAULT}({LIGHTGREEN}{PLAYERCOUNTRYSHORT3}{DEFAULT} ){LIGHTGREEN}{PLAYERREGION} {PLAYERCITY}的{DEFAULT}[{GREEN}{PLAYERNAME}{DEFAULT}] 加入游戏，IP：[{GREEN}{PLAYERIP}{DEFAULT}]"
-#define JOIN_MSG_COUNTRY "来自{GREEN}{PLAYERCOUNTRY}{DEFAULT}的{DEFAULT}[{GREEN}{PLAYERNAME}{DEFAULT}] 加入游戏"
-#define JOIN_MSG_MINIMAL "来自{GREEN}{PLAYERCOUNTRY}{DEFAULT} {LIGHTGREEN}{PLAYERREGION}{DEFAULT}的{DEFAULT}[{GREEN}{PLAYERNAME}{DEFAULT}] 加入游戏"
+#define JOIN_MSG_FULL "来自{GREEN}{PLAYERCOUNTRY}{DEFAULT}({LIGHTGREEN}{PLAYERCOUNTRYSHORT3}{DEFAULT} ){LIGHTGREEN}{PLAYERREGION} {PLAYERCITY}的{DEFAULT}{GREEN}{PLAYERNAME}[{STEAMID}]{DEFAULT} 加入游戏，IP：[{GREEN}{PLAYERIP}{DEFAULT}]"
+#define JOIN_MSG_COUNTRY "来自{GREEN}{PLAYERCOUNTRY}{DEFAULT}的{DEFAULT}{GREEN}{PLAYERNAME}[{STEAMID}]{DEFAULT} 加入游戏"
+#define JOIN_MSG_MINIMAL "来自{GREEN}{PLAYERCOUNTRY}{DEFAULT} {LIGHTGREEN}{PLAYERREGION}{DEFAULT}的{DEFAULT}{GREEN}{PLAYERNAME}[{STEAMID}]{DEFAULT} 加入游戏"
 // 离开：有地区/城市用完整模板，否则用简版；原因始终显示（已翻译为中文）
-#define DISC_MSG_FULL "来自{LIGHTGREEN}{PLAYERREGION} {PLAYERCITY}{DEFAULT}的[{GREEN}{PLAYERNAME}{DEFAULT}]离开游戏，原因为: {GREEN}{DISC_REASON}"
-#define DISC_MSG_NOGEO "[{GREEN}{PLAYERNAME}{DEFAULT}]离开游戏，原因为: {GREEN}{DISC_REASON}"
+#define DISC_MSG_FULL "来自{LIGHTGREEN}{PLAYERREGION} {PLAYERCITY}{DEFAULT}的{GREEN}{PLAYERNAME}[{STEAMID}]{DEFAULT}离开游戏，原因为: {GREEN}{DISC_REASON}"
+#define DISC_MSG_NOGEO "{GREEN}{PLAYERNAME}[{STEAMID}]{DEFAULT}离开游戏，原因为: {GREEN}{DISC_REASON}"
 
 // ============ Steam 认证（NoSteam）判定用的占位值 ============
 // SourceMod 的 GetClientAuthId 拿不到"已校验"的 SteamID 时，会先把缓冲区预置成哨兵串
@@ -83,7 +83,7 @@ public Plugin myinfo = {
     name = "Connect info",
     author = "HoongDou apples1949",
     description = "Print SteamID, IP and geo location (geoip) on player connect/disconnect",
-    version = "2.5",
+    version = "2.6",
     url = ""
 };
 
@@ -372,7 +372,8 @@ public void Event_PlayerDisconnect(Event event, const char[] name, bool dontBroa
     } else {
         strcopy(message, sizeof(message), DISC_MSG_NOGEO);
     }
-    ResolvePlaceholders(message, sizeof(message), client, reasonZh, playerName);
+    // 断开时客户端可能已失效，STEAMID 用本回调开头从客户端/事件取到的结果覆盖
+    ResolvePlaceholders(message, sizeof(message), client, reasonZh, playerName, steamId);
 
     // 用 multicolors（L4D1/2 修复版）输出，标签 {GREEN} 等自动按 L4D2 色码渲染
     CPrintToChatAll("%s", message);
@@ -861,7 +862,9 @@ bool IsValidIpString(const char[] ip) {
 // 替换消息模板占位符
 // nameOverride 非空时优先用作 {PLAYERNAME}（断开播报传入连接期缓存的名字，
 // 因为此时 IsClientInGame 往往已为假，GetClientName 取不到有效名字）
-void ResolvePlaceholders(char[] message, int maxlen, int client, const char[] reason = "", const char[] nameOverride = "") {
+// steamIdOverride 非空时优先用作 {STEAMID}（断开播报传入本回调开头取到的 SteamID，
+// 避免客户端已断开时取不到认证 ID 而显示 Unknown）
+void ResolvePlaceholders(char[] message, int maxlen, int client, const char[] reason = "", const char[] nameOverride = "", const char[] steamIdOverride = "") {
     char buffer[128];
     bool clientValid = (client > 0 && client <= MaxClients && IsClientInGame(client));
 
@@ -884,7 +887,9 @@ void ResolvePlaceholders(char[] message, int maxlen, int client, const char[] re
 
     if (StrContains(message, "{STEAMID}") != -1) {
         buffer[0] = '\0';
-        if (client > 0 && client <= MaxClients && (IsClientConnected(client) || IsClientInGame(client))) {
+        if (steamIdOverride[0] != '\0') {
+            strcopy(buffer, sizeof(buffer), steamIdOverride);
+        } else if (client > 0 && client <= MaxClients && (IsClientConnected(client) || IsClientInGame(client))) {
             // 取不到时 buffer 保持空串，下面统一回退，避免输出上一次循环/上一次调用残留的内容
             GetClientAuthId(client, AuthId_Steam2, buffer, sizeof(buffer));
         }

@@ -15,6 +15,14 @@
  *   - 复活后起身(到完全站立)期间豁免 Spitter 酸液伤害；
  *     若起身中被特殊感染者直接控住(扑倒/骑乘/拖拽/冲撞)，立即取消豁免。
  *
+ * 1.8.4（修复：直接复活后仍可能留在安全屋/出生点）：
+ *   - 根因：1.8.3 把"找不到稳定队友或安全落点"处理成不传送、交给引擎的
+ *     L4D_RespawnPlayer 落点，而引擎的 RoundRespawn 会把人放在安全屋/出生点。
+ *   - 现在只要场上还有其他存活生还者就一定归队：优先站立的稳定队友，其次
+ *     倒地/挂边/被控的存活队友（不再要求必须"稳定"）；环形落点与地面检测
+ *     全部失败时，退回锚点队友脚下的真实位置（队友正站着的位置本身有效），
+ *     再由 L4D_WarpToValidPositionIfStuck 推开重叠，绝不留给引擎放到安全屋。
+ *
  * 1.8.3（复核并加固直接复活归队）：
  *   - 归队落点必须真实找到稳定队友并通过地面检测；没有可用队友/安全落点时不把
  *     复活者硬传到坦克死亡点或未校验的队友原点，由引擎处理原地复活。
@@ -54,7 +62,7 @@
 #include <sdkhooks>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION		"1.8.3"
+#define PLUGIN_VERSION		"1.8.4"
 
 #define TEAM_SURVIVOR		2
 #define TEAM_INFECTED		3
@@ -1062,12 +1070,14 @@ bool GetGroupRallyPoint(int excludeClient, const float refPos[3], float dest[3])
 		}
 	}
 
-	if (allCount <= 0 || stableCount <= 0)
+	if (allCount <= 0)
 	{
 		return false;
 	}
 
-	// 优先拿站立的稳定队友当锚点；全员倒地时退回倒地的稳定队友，帮助就近救人。
+	// 优先拿站立的稳定队友当锚点；没有站立的稳定队友时退回倒地的稳定队友；
+	// 连"稳定"队友都没有（其余存活者都挂边/被扛/被压制）也仍要归队：
+	// 退回任意存活队友，绝不能因为找不到稳定锚点就留在引擎的安全屋出生点。
 	if (standingCount > 0)
 	{
 		for (int k = 0; k < standingCount; k++)
@@ -1076,13 +1086,21 @@ bool GetGroupRallyPoint(int excludeClient, const float refPos[3], float dest[3])
 		}
 		anchorCount = standingCount;
 	}
-	else
+	else if (stableCount > 0)
 	{
 		for (int k = 0; k < stableCount; k++)
 		{
 			anchorOrigins[k] = stableOrigins[k];
 		}
 		anchorCount = stableCount;
+	}
+	else
+	{
+		for (int k = 0; k < allCount; k++)
+		{
+			anchorOrigins[k] = allOrigins[k];
+		}
+		anchorCount = allCount;
 	}
 
 	int bestIndex = -1;
@@ -1118,8 +1136,8 @@ bool GetGroupRallyPoint(int excludeClient, const float refPos[3], float dest[3])
 	return FindReviveSpotNear(excludeClient, anchorOrigins[bestIndex], dest);
 }
 
-// 在队友身边找一个离其他人最远的可站立落点；环形候选全失败时，只有队友自身脚下
-// 通过同一套地面检测才作为最后候选，否则返回 false（不传未校验坐标）。
+// 在队友身边找一个离其他人最远的可站立落点；环形候选全失败时，队友自身脚下
+// 通过同一套地面检测就作为最后候选。
 bool FindReviveSpotNear(int excludeClient, const float base[3], float dest[3])
 {
 	float angles[8] = {0.0, 0.7853982, 1.5707963, 2.3561945, 3.1415927, 3.9269908, 4.7123890, 5.4977871};
@@ -1166,7 +1184,13 @@ bool FindReviveSpotNear(int excludeClient, const float base[3], float dest[3])
 		return true;
 	}
 
-	return false;
+	// 最后兜底：锚点队友正存活并站/躺在 base，这里本身是地图上的真实可达位置。
+	// 地面探测失败只可能是贴墙/低矮空间让探测用的站立碰撞体起点被卡住，不能因此
+	// 放弃传送 —— 否则 L4D_RespawnPlayer 的 RoundRespawn 会把人留在安全屋。
+	// 轻微抬高一点避免陷进地面，重叠由传送后的 Warp 兜底推开。
+	dest = base;
+	dest[2] += 1.0;
+	return true;
 }
 
 // 某个位置到"其他存活生还者"的最近水平距离（用来给落点挑空位）
@@ -1293,8 +1317,9 @@ bool TickMultiRevive(int client)
 
 	g_iReviveAliveTick[client]++;
 
-	// 归队点只在第一次成功找到稳定队友的安全落点时确定：每帧改目标会在人多时来回拽人。
-	// 找不到就保持无效，后面不会把复活者硬传到坦克死亡点。
+	// 归队点只在第一次成功找到存活队友的落点时确定：每帧改目标会在人多时来回拽人。
+	// 只要还有其他存活生还者，GetGroupRallyPoint 就一定会给出落点（探测失败也有
+	// 锚点位置兜底）；只有全场只剩复活者一人时才保持无效。
 	if (!g_bReviveDestValid[client])
 	{
 		float dest[3];
@@ -1330,7 +1355,8 @@ bool TickMultiRevive(int client)
 
 	if (!g_cvMultiTeleport.BoolValue || !g_bReviveDestValid[client])
 	{
-		// 不传送，或当前没有稳定队友/安全落点：只校正状态，由引擎处理复活位置。
+		// 不传送，或全场没有其他存活生还者（无处可归）：只校正状态。
+		// 注意只要还有其他存活队友，GetGroupRallyPoint 就不会失败，不会走到这里。
 		return g_iReviveAliveTick[client] <= REVIVE_TP_STATUS_TICKS;
 	}
 

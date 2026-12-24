@@ -14,8 +14,12 @@
 /**
 	基于 'l4d2_hybrid_scoremod_zone' (Visor, Sir) 的 applemod 定制版：
 
-	规则1：使用医疗包(打包) → heal_begin 快照打包前 HB/DB 为记录分(收紧式, min 历次)，
-	        heal_success 生效；此后 有效分 = min(记录分, 实时分)，HB/DB 独立，每半场重置。
+	规则1：使用医疗包(打包) → heal_begin 快照该玩家治疗前的有效计分实血(已扣旧个人抵扣额)，
+	        heal_success 用“治疗后实际永久血量 m_iHealth - 治疗前有效计分实血”更新其个人抵扣额
+	        iHealOffset[client]（只增不减）。计分实血 = max(0, GetSurvivorPermanentHealth - 个人抵扣额)；
+	        HB 按各生还者计分实血实时求和，DB 直接取实时值，不再记录全队历史 HB/DB 天花板。
+	        个人抵扣额 iHealOffset 仅在回合/半场/换图/客户端进出时清零；治疗打断/死亡/倒地只作废待结算快照、保留抵扣额；
+	        倒地过(m_currentReviveCount>0)的玩家计分实血恒为 0，救起后打包按实际 m_iHealth 记满抵扣仍不得分。
 	规则2：药分改为药品倍率制：肾上腺素 x1、药丸 x1.5、医疗包/除颤器 x2（取最高档不叠加），
 	        死亡或未携带药品不计；每名玩家药分 = 向下取整(iPillWorth x 倍率)。
 	规则3：投掷物额外加成独立生效（不看药品）：雷 +1/10 基础药分、胆汁 +1/5 基础药分，可叠加。
@@ -45,11 +49,10 @@ int iLostTempHealth[2];
 int iTempHealth[MAXPLAYERS + 1];
 int iSiDamage[2];
 
-// 规则1 状态：每半场医疗包封顶记录（-1.0 = 未锁定）
-float fRecordHealthBonus[2];
-float fRecordDamageBonus[2];
-float fPendingHB[MAXPLAYERS + 1];
-float fPendingDB[MAXPLAYERS + 1];
+// 规则1 状态：每名玩家个人打包抵扣额（HP，只增不减）
+int iHealOffset[MAXPLAYERS + 1];
+// 本次打包开始前的有效计分实血快照（已扣旧个人抵扣额，下限 0），仅 heal_begin → heal_success 间有效；打断/死亡/倒地只作废快照
+int iPendingScoringHealth[MAXPLAYERS + 1];
 bool bPendingHeal[MAXPLAYERS + 1];
 
 char sSurvivorState[2][32];
@@ -62,8 +65,8 @@ public Plugin myinfo =
 {
 	name = "L4D2 Applemod Scoremod",
 	author = "apples1949",
-	description = "Applemod 定制奖励分（医疗包封顶/药品倍率药分/投掷物加成）",
-	version = "1.0.0",
+	description = "Applemod 定制奖励分（个人打包抵扣/药品倍率药分/投掷物加成）",
+	version = "1.0.1",
 	url = ""
 };
 
@@ -173,14 +176,22 @@ public void OnMapStart()
 
 void ResetHealRecords()
 {
-	fRecordHealthBonus[0] = -1.0;
-	fRecordHealthBonus[1] = -1.0;
-	fRecordDamageBonus[0] = -1.0;
-	fRecordDamageBonus[1] = -1.0;
 	for (int i = 0; i <= MAXPLAYERS; i++)
-	{
-		bPendingHeal[i] = false;
-	}
+		ResetClientHealState(i);
+}
+
+// 仅作废本次待结算治疗快照（治疗打断/死亡/倒地）：个人抵扣额 iHealOffset 必须保留，防止旧抵扣丢失后重新洗分
+void CancelPendingHeal(int client)
+{
+	iPendingScoringHealth[client] = 0;
+	bPendingHeal[client] = false;
+}
+
+// 清空单名玩家全部规则1状态：个人抵扣额 + 待结算快照；仅用于回合/半场/换图/客户端进出
+void ResetClientHealState(int client)
+{
+	iHealOffset[client] = 0;
+	CancelPendingHeal(client);
 }
 
 void CvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
@@ -190,6 +201,7 @@ void CvarChanged(ConVar convar, const char[] oldValue, const char[] newValue)
 
 public void OnClientPutInServer(int client)
 {
+	ResetClientHealState(client);
 	SDKHook(client, SDKHook_OnTakeDamage, OnTakeDamage);
 	SDKHook(client, SDKHook_OnTakeDamagePost, OnTakeDamagePost);
 }
@@ -198,7 +210,7 @@ public void OnClientDisconnect(int client)
 {
 	SDKUnhook(client, SDKHook_OnTakeDamage, OnTakeDamage);
 	SDKUnhook(client, SDKHook_OnTakeDamagePost, OnTakeDamagePost);
-	bPendingHeal[client] = false;
+	ResetClientHealState(client);
 }
 
 void RoundStartEvent(Event hEvent, const char[] sEventName, bool bDontBroadcast)
@@ -211,52 +223,52 @@ void RoundStartEvent(Event hEvent, const char[] sEventName, bool bDontBroadcast)
 	ResetHealRecords();
 }
 
-/**************/
-/** 规则1：医疗包封顶 **/
-/**************/
+/******************/
+/** 规则1：个人打包抵扣（HB 实时求和，无全队天花板）**/
+/******************/
 
-// 打包开始：快照打包前(治疗生效前)的实时 HB/DB
+// 打包开始：快照该玩家治疗前(生效前)的有效计分实血（已扣其旧个人抵扣额，下限 0）
 void OnHealBegin(Event hEvent, const char[] sEventName, bool bDontBroadcast)
 {
 	int subject = GetClientOfUserId(hEvent.GetInt("subject"));
 	if (!IsSurvivor(subject))
 		return;
 
-	fPendingHB[subject] = GetLiveHealthBonus();
-	fPendingDB[subject] = GetLiveDamageBonus();
+	iPendingScoringHealth[subject] = GetSurvivorScoringHealth(subject);
 	bPendingHeal[subject] = true;
 }
 
-// 打包成功：收紧式提交记录分（只降不升）
+// 打包成功：新抵扣 = 治疗后实际永久血量(m_iHealth，倒地过玩家也按实际值) - 治疗前有效计分实血；
+// 只增不减。抵扣后计分实血 = max(0, 永久计分血量 - 个人抵扣额) 必 <= 治疗前有效计分实血，不会凭空涨分
 void OnHealSuccess(Event hEvent, const char[] sEventName, bool bDontBroadcast)
 {
 	int subject = GetClientOfUserId(hEvent.GetInt("subject"));
 	if (!IsSurvivor(subject) || !bPendingHeal[subject])
 		return;
 
-	int team = InSecondHalfOfRound();
-	if (fPendingHB[subject] >= 0.0 && (fRecordHealthBonus[team] < 0.0 || fPendingHB[subject] < fRecordHealthBonus[team]))
-		fRecordHealthBonus[team] = fPendingHB[subject];
-	if (fPendingDB[subject] >= 0.0 && (fRecordDamageBonus[team] < 0.0 || fPendingDB[subject] < fRecordDamageBonus[team]))
-		fRecordDamageBonus[team] = fPendingDB[subject];
-	bPendingHeal[subject] = false;
+	int iHealedHealth = GetSurvivorActualPermanentHealth(subject);
+	int iPreHealingScoring = iPendingScoringHealth[subject];
+	int iNewOffset = iHealedHealth - iPreHealingScoring;
+	if (iNewOffset > iHealOffset[subject])
+		iHealOffset[subject] = iNewOffset;
+	CancelPendingHeal(subject);
 
 #if SM2_DEBUG
-	PrintToChatAll("\x01[\x04Medkit Record\x01] team \x04%i\x01: HB record \x05%.1f\x01, DB record \x05%.1f\x01", team, fRecordHealthBonus[team], fRecordDamageBonus[team]);
+	PrintToChatAll("\x01[\x04Medkit Offset\x01] \x04%N\x01: healed \x05%i\x01 HP, pre-heal scoring \x05%i\x01 HP, offset \x05%i\x01 -> scoring \x05%i\x01 HP", subject, iHealedHealth, iPreHealingScoring, iHealOffset[subject], GetSurvivorScoringHealth(subject));
 #endif
 }
 
-// 打包被打断：作废本次快照
+// 打包被打断：仅作废本次待结算快照；此前成功打包累计的个人抵扣额必须保留
 void OnHealInterrupted(Event hEvent, const char[] sEventName, bool bDontBroadcast)
 {
 	int subject = GetClientOfUserId(hEvent.GetInt("subject"));
 	if (subject > 0 && subject <= MaxClients)
-		bPendingHeal[subject] = false;
+		CancelPendingHeal(subject);
 }
 
 int Native_GetHealthBonus(Handle plugin, int numParams)
 {
-	return RoundToFloor(GetSurvivorHealthBonus());
+	return RoundToFloor(GetLiveHealthBonus());
 }
 
 int Native_GetMaxHealthBonus(Handle plugin, int numParams)
@@ -266,7 +278,7 @@ int Native_GetMaxHealthBonus(Handle plugin, int numParams)
 
 int Native_GetDamageBonus(Handle plugin, int numParams)
 {
-	return RoundToFloor(GetSurvivorDamageBonus());
+	return RoundToFloor(GetLiveDamageBonus());
 }
 
 int Native_GetMaxDamageBonus(Handle plugin, int numParams)
@@ -292,8 +304,8 @@ Action CmdBonus(int client, int args)
 	char sCmdType[64];
 	GetCmdArg(1, sCmdType, sizeof(sCmdType));
 
-	float fHealthBonus = GetSurvivorHealthBonus();
-	float fDamageBonus = GetSurvivorDamageBonus();
+	float fHealthBonus = GetLiveHealthBonus();
+	float fDamageBonus = GetLiveDamageBonus();
 	float fPillsBonus = GetSurvivorPillBonus();
 	float fMaxPillsBonus = float(iMaxPillScore * iTeamSize);
 
@@ -386,7 +398,7 @@ void OnPlayerDeath(Event hEvent, const char[] sEventName, bool bDontBroadcast)
 		}
 
 		iLostTempHealth[InSecondHalfOfRound()] += penalty;
-		bPendingHeal[victim] = false; // 治疗动画期间死亡不触发 heal_interrupted，作废残留快照
+		CancelPendingHeal(victim); // 治疗动画期间死亡不触发 heal_interrupted：仅作废残留快照，保留个人抵扣额
 
 		#if SM2_DEBUG
 			PrintToChatAll("\x04[\x01Valid Death\x04] \x03%N \x01had \x03%i \x01incaps and the total penalty is now \x03%i", victim, incaps, penalty);
@@ -400,7 +412,7 @@ void OnPlayerIncapped(Event hEvent, const char[] sEventName, bool bDontBroadcast
 	if (IsSurvivor(client))
 	{
 		iLostTempHealth[InSecondHalfOfRound()] += RoundToFloor((fMapDamageBonus / 100.0) * 5.0 / fTempHpWorth);
-		bPendingHeal[client] = false; // 治疗中倒地同样作废本次打包快照
+		CancelPendingHeal(client); // 治疗中倒地：仅作废本次打包快照，保留个人抵扣额（计分实血由倒地过防护归 0）
 	}
 }
 
@@ -485,7 +497,7 @@ public Action L4D2_OnEndVersusModeRound(bool countSurvivors)
 
 	int team = InSecondHalfOfRound();
 	int iSurvivalMultiplier = countSurvivors ? GetAliveSurvivorCount(false) : 0;
-	fSurvivorBonus[team] = GetSurvivorHealthBonus() + GetSurvivorDamageBonus() + GetSurvivorPillBonus();
+	fSurvivorBonus[team] = GetLiveHealthBonus() + GetLiveDamageBonus() + GetSurvivorPillBonus();
 	fSurvivorBonus[team] = float(RoundToFloor(fSurvivorBonus[team] / float(iTeamSize)) * iTeamSize); // make it a perfect divisor of team size value
 	if (iSurvivalMultiplier > 0 && RoundToFloor(fSurvivorBonus[team] / iSurvivalMultiplier) >= iTeamSize) // anything lower than team size will result in 0 after division
 	{
@@ -549,6 +561,7 @@ Action PrintRoundEndStats(Handle timer)
 
 float GetLiveHealthBonus()
 {
+	// 每名直立存活生还者按个人计分实血贡献：永久计分血量先扣其个人打包抵扣额（倒地过为 0），下限 0
 	float fHealthBonus;
 	int survivorCount;
 	int survivalMultiplier;
@@ -560,9 +573,9 @@ float GetLiveHealthBonus()
 			if (IsPlayerAlive(i) && !IsPlayerIncap(i) && !IsPlayerLedged(i))
 			{
 				survivalMultiplier++;
-				fHealthBonus += GetSurvivorPermanentHealth(i) * fPermHpWorth;
+				fHealthBonus += GetSurvivorScoringHealth(i) * fPermHpWorth;
 			#if SM2_DEBUG
-				PrintToChatAll("\x01Adding \x05%N's\x01 perm hp bonus contribution: \x05%d\x01 perm HP -> \x03%.1f\x01 bonus; new total: \x05%.1f\x01", i, GetSurvivorPermanentHealth(i), GetSurvivorPermanentHealth(i) * fPermHpWorth, fHealthBonus);
+				PrintToChatAll("\x01Adding \x05%N's\x01 perm hp bonus contribution: \x05%d\x01 scoring HP -> \x03%.1f\x01 bonus; new total: \x05%.1f\x01", i, GetSurvivorScoringHealth(i), GetSurvivorScoringHealth(i) * fPermHpWorth, fHealthBonus);
 			#endif
 			}
 		}
@@ -581,26 +594,8 @@ float GetLiveDamageBonus()
 }
 
 /********************/
-/** 有效分（含医疗包封顶）**/
+/** 有效分：HB/DB 直接取实时值（个人打包抵扣已计入 GetLiveHealthBonus；不再有全队历史天花板）**/
 /********************/
-
-float GetSurvivorHealthBonus()
-{
-	float fLive = GetLiveHealthBonus();
-	int team = InSecondHalfOfRound();
-	if (fRecordHealthBonus[team] >= 0.0 && fLive > fRecordHealthBonus[team])
-		return fRecordHealthBonus[team];
-	return fLive;
-}
-
-float GetSurvivorDamageBonus()
-{
-	float fLive = GetLiveDamageBonus();
-	int team = InSecondHalfOfRound();
-	if (fRecordDamageBonus[team] >= 0.0 && fLive > fRecordDamageBonus[team])
-		return fRecordDamageBonus[team];
-	return fLive;
-}
 
 /********************/
 /** 规则2/3：药分 **/
@@ -752,11 +747,26 @@ int GetSurvivorTemporaryHealth(int client)
 	return (temphp > 0 ? temphp : 0);
 }
 
+// 规则1 计分实血：永久计分血量（倒地过 m_currentReviveCount>0 恒为 0）先扣个人打包抵扣额，下限 0
+int GetSurvivorScoringHealth(int client)
+{
+	int health = GetSurvivorPermanentHealth(client) - iHealOffset[client];
+	return health > 0 ? health : 0;
+}
+
+// 治疗结算用实际永久血量：直接读 m_iHealth（>0 的部分），不经过倒地过归零的计分防护，
+// 这样倒地过的人被救起后打包到 80 也能把个人抵扣记满到 80（80-80=0，仍不得分）
+int GetSurvivorActualPermanentHealth(int client)
+{
+	int health = GetEntProp(client, Prop_Send, "m_iHealth");
+	return health > 0 ? health : 0;
+}
+
 int GetSurvivorPermanentHealth(int client)
 {
 	// Survivors always have minimum 1 permanent hp
 	// so that they don't faint in place just like that when all temp hp run out
 	// We'll use a workaround for the sake of fair calculations
 	// Edit 2: "Incapped HP" are stored in m_iHealth too; we heard you like workarounds, dawg, so we've added a workaround in a workaround
-	return GetEntProp(client, Prop_Send, "m_currentReviveCount") > 0 ? 0 : (GetEntProp(client, Prop_Send, "m_iHealth") > 0 ? GetEntProp(client, Prop_Send, "m_iHealth") : 0);
+	return GetEntProp(client, Prop_Send, "m_currentReviveCount") > 0 ? 0 : GetSurvivorActualPermanentHealth(client);
 }

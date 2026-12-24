@@ -24,6 +24,13 @@
  *     （做法参考 12v12/l4d2_tank_defib_revive.sp 的归队校正：等存活 -> 补血量/状态/武器），
  *     把血量、倒地状态、武器补齐。
  *
+ * v1.1.0（2026-12-24，修复复活后落在安全屋）：
+ *   - 根因：L4D_RespawnPlayer 走引擎 CTerrorPlayer::RoundRespawn，默认落点是
+ *     安全屋/出生点；本插件复活后只补状态/武器，没有把人放回队伍。
+ *   - 现在同一校正窗口内把复活者放到其他存活生还者身边（优先真人、优先扎堆处；
+ *     落点通过地面检测，探测失败退回锚点队友脚下），并在引擎晚几帧再次把出生点
+ *     写到安全屋时自动补传，直到复活者自己走开或校正窗口结束。
+ *
  * 清理（需求 6）：换图 / 回合开始 / 插件卸载都会清掉全部计时器与复活校正状态；
  *   换图与卸载连"接管复活机会已用掉"标记一起清，回合开始则保留该标记
  *   （它绑定的是"那名玩家还在不在服务器里"，见需求 5）；
@@ -43,7 +50,7 @@
 #include <sdktools>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION		"1.0.0"
+#define PLUGIN_VERSION		"1.1.0"
 
 #define TEAM_SURVIVOR		2
 
@@ -65,6 +72,17 @@
 #define FIX_STATUS_TICKS		3		// 复活后重写血量/倒地状态的帧数(引擎可能紧接着再写一遍)
 #define FIX_LOADOUT_TICKS		10		// 复活后补武器/药丸的帧数(约 1 秒)
 
+// 复活后归队（与 l4d2_tank_defib_revive 同款思路）：
+// 引擎 RoundRespawn 把人放在安全屋/出生点，且出生流程可能晚于第一次传送。
+#define PLACE_HOLD_TICKS		5		// 复活后前几帧强制对齐
+#define PLACE_NEAR_DIST			150.0	// 离归队点这么近就算已归队
+#define PLACE_MAX_FIXES			5		// 被引擎挪走后补传的次数上限
+#define PLACE_TELEPORT_SPEED	900.0	// 超过该速度(u/s)只可能是被外部传送
+#define PLACE_WALK_STEP			10.0	// 单帧位移超过该值算在动
+#define PLACE_WALK_TICKS		2		// 连续这么多帧在动才算自己在走
+#define PLACE_GROUP_RADIUS		400.0	// 判定生还者扎堆的水平半径
+#define PLACE_GROUP_HEIGHT		200.0	// 判定生还者扎堆的垂直容差
+
 ConVar g_cvEnable;
 ConVar g_cvDelay;
 ConVar g_cvHealth;
@@ -80,6 +98,16 @@ Handle	g_hFixTimer[MAXPLAYERS + 1];		// 复活后的短周期校正计时器
 int		g_iFixWait[MAXPLAYERS + 1];			// 还没等到存活状态的帧数
 int		g_iFixAlive[MAXPLAYERS + 1];		// 复活后已经确认存活的帧数
 bool	g_bSlotsCleared[MAXPLAYERS + 1];	// 本次复活是否已清空武器槽
+
+// 复活后归队状态
+float	g_vReviveDest[MAXPLAYERS + 1][3];		// 归队点（找到存活队友后有效）
+float	g_vReviveLastPos[MAXPLAYERS + 1][3];	// 上一帧坐标（区分自己走与被传送）
+float	g_fReviveLastTick[MAXPLAYERS + 1];		// 上一帧时刻
+bool	g_bReviveDestValid[MAXPLAYERS + 1];
+bool	g_bReviveWalked[MAXPLAYERS + 1];		// 复活者自己走开了就不再拽回
+bool	g_bReviveFixLocked[MAXPLAYERS + 1];		// 补传次数用尽
+int		g_iReviveWalkTicks[MAXPLAYERS + 1];
+int		g_iReviveFixCount[MAXPLAYERS + 1];
 
 public Plugin myinfo =
 {
@@ -98,6 +126,7 @@ public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int err_max
 		return APLRes_SilentFailure;
 	}
 
+	MarkNativeAsOptional("L4D_WarpToValidPositionIfStuck");
 	return APLRes_Success;
 }
 
@@ -437,6 +466,9 @@ bool TickFixState(int slot, int userid)
 		ApplyReviveLoadout(client, slot);
 	}
 
+	// 把复活者从引擎默认的安全屋/出生点挪到其他存活生还者身边
+	ApplyRevivePlacement(slot, client);
+
 	return g_iFixAlive[slot] < FIX_ALIVE_TICKS;
 }
 
@@ -494,6 +526,353 @@ void RemoveWeaponSlot(int client, int slot)
 	// 先摘出武器槽再删实体，避免人机手里留下两把武器
 	RemovePlayerItem(client, weapon);
 	RemoveEntity(weapon);
+}
+
+// ============================================================================
+// 复活后归队：把复活者放到其他存活生还者身边
+// ============================================================================
+
+bool IsStablePlacementTeammate(int client)
+{
+	if (!IsValidSurvivor(client) || !IsPlayerAlive(client))
+	{
+		return false;
+	}
+
+	if (GetEntProp(client, Prop_Send, "m_isHangingFromLedge") != 0)
+	{
+		return false;
+	}
+
+	if (GetEntPropEnt(client, Prop_Send, "m_carryAttacker") > 0
+		|| GetEntPropEnt(client, Prop_Send, "m_pummelAttacker") > 0)
+	{
+		return false;
+	}
+
+	return true;
+}
+
+float GetPlacementHorizontalDistance(const float a[3], const float b[3])
+{
+	float dx = a[0] - b[0];
+	float dy = a[1] - b[1];
+	return SquareRoot(dx * dx + dy * dy);
+}
+
+// 选队伍扎堆处当锚点：优先站立且稳定的队友，其次倒地/挂边/被控的存活队友；
+// 同类锚点里选身边生还者最多的，人数并列时取离复活者当前坐标最近的。
+// 只有场上没有任何其他存活生还者时才返回 false。
+bool GetReviveRallyPoint(int excludeClient, float dest[3])
+{
+	float allOrigins[MAXPLAYERS + 1][3];
+	float standingOrigins[MAXPLAYERS + 1][3];
+	float stableOrigins[MAXPLAYERS + 1][3];
+	float anchorOrigins[MAXPLAYERS + 1][3];
+	int allCount = 0;
+	int standingCount = 0;
+	int stableCount = 0;
+	int anchorCount = 0;
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (i == excludeClient || !IsValidSurvivor(i) || !IsPlayerAlive(i))
+		{
+			continue;
+		}
+
+		if (GetEntProp(i, Prop_Send, "m_isGhost") != 0)
+		{
+			continue;
+		}
+
+		float origin[3];
+		GetClientAbsOrigin(i, origin);
+		allOrigins[allCount++] = origin;
+
+		if (!IsStablePlacementTeammate(i))
+		{
+			continue;
+		}
+
+		stableOrigins[stableCount++] = origin;
+		if (GetEntProp(i, Prop_Send, "m_isIncapacitated") == 0)
+		{
+			standingOrigins[standingCount++] = origin;
+		}
+	}
+
+	if (allCount <= 0)
+	{
+		return false;
+	}
+
+	if (standingCount > 0)
+	{
+		for (int k = 0; k < standingCount; k++)
+		{
+			anchorOrigins[k] = standingOrigins[k];
+		}
+		anchorCount = standingCount;
+	}
+	else if (stableCount > 0)
+	{
+		for (int k = 0; k < stableCount; k++)
+		{
+			anchorOrigins[k] = stableOrigins[k];
+		}
+		anchorCount = stableCount;
+	}
+	else
+	{
+		// 其余存活者都挂边/被扛/被压制也仍要归队，不能留在安全屋
+		for (int k = 0; k < allCount; k++)
+		{
+			anchorOrigins[k] = allOrigins[k];
+		}
+		anchorCount = allCount;
+	}
+
+	float selfPos[3];
+	GetClientAbsOrigin(excludeClient, selfPos);
+
+	int bestIndex = -1;
+	int bestNeighbors = -1;
+	float bestRefDist = 0.0;
+
+	for (int c = 0; c < anchorCount; c++)
+	{
+		int neighbors = 0;
+		for (int o = 0; o < allCount; o++)
+		{
+			if (GetPlacementHorizontalDistance(anchorOrigins[c], allOrigins[o]) <= PLACE_GROUP_RADIUS
+				&& FloatAbs(anchorOrigins[c][2] - allOrigins[o][2]) <= PLACE_GROUP_HEIGHT)
+			{
+				neighbors++;
+			}
+		}
+
+		float refDist = GetPlacementHorizontalDistance(selfPos, anchorOrigins[c]);
+		bool better = (bestIndex == -1)
+			|| (neighbors > bestNeighbors)
+			|| (neighbors == bestNeighbors && refDist < bestRefDist);
+
+		if (better)
+		{
+			bestIndex = c;
+			bestNeighbors = neighbors;
+			bestRefDist = refDist;
+		}
+	}
+
+	return FindRevivePlacementSpot(excludeClient, anchorOrigins[bestIndex], dest);
+}
+
+bool FindRevivePlacementSpot(int excludeClient, const float base[3], float dest[3])
+{
+	float angles[8] = {0.0, 0.7853982, 1.5707963, 2.3561945, 3.1415927, 3.9269908, 4.7123890, 5.4977871};
+	float radii[2] = {32.0, 16.0};
+	float bestSpot[3];
+	float bestClearance = -1.0;
+
+	for (int r = 0; r < 2; r++)
+	{
+		for (int a = 0; a < 8; a++)
+		{
+			float pos[3];
+			pos[0] = base[0] + Cosine(angles[a]) * radii[r];
+			pos[1] = base[1] + Sine(angles[a]) * radii[r];
+			pos[2] = base[2];
+
+			float spot[3];
+			if (!FindPlacementGroundSpot(pos, spot))
+			{
+				continue;
+			}
+
+			float clearance = GetPlacementClearance(excludeClient, spot);
+			if (clearance > bestClearance)
+			{
+				bestClearance = clearance;
+				bestSpot = spot;
+			}
+		}
+	}
+
+	if (bestClearance >= 0.0)
+	{
+		dest = bestSpot;
+		return true;
+	}
+
+	float baseSpot[3];
+	if (FindPlacementGroundSpot(base, baseSpot))
+	{
+		dest = baseSpot;
+		return true;
+	}
+
+	// 贴墙/低矮空间导致站立碰撞体探测失败时，锚点队友脚下仍是真实可达位置
+	dest = base;
+	dest[2] += 1.0;
+	return true;
+}
+
+float GetPlacementClearance(int excludeClient, const float pos[3])
+{
+	float nearest = 99999.0;
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (i == excludeClient || !IsValidSurvivor(i) || !IsPlayerAlive(i))
+		{
+			continue;
+		}
+
+		float other[3];
+		GetClientAbsOrigin(i, other);
+		float dist = GetPlacementHorizontalDistance(pos, other);
+		if (dist < nearest)
+		{
+			nearest = dist;
+		}
+	}
+
+	return nearest;
+}
+
+bool FindPlacementGroundSpot(const float pos[3], float dest[3])
+{
+	float hullMins[3] = {-16.0, -16.0, 0.0};
+	float hullMaxs[3] = {16.0, 16.0, 72.0};
+
+	float start[3], end[3];
+	start[0] = pos[0];
+	start[1] = pos[1];
+	start[2] = pos[2] + 24.0;
+	end[0] = pos[0];
+	end[1] = pos[1];
+	end[2] = pos[2] - 64.0;
+
+	Handle trace = TR_TraceHullFilterEx(start, end, hullMins, hullMaxs, MASK_PLAYERSOLID, TraceFilter_PlacementWorld);
+	bool startSolid = TR_StartSolid(trace);
+	bool didHit = TR_DidHit(trace);
+	float endPos[3];
+	TR_GetEndPosition(endPos, trace);
+	float normal[3];
+	TR_GetPlaneNormal(trace, normal);
+	CloseHandle(trace);
+
+	if (startSolid || !didHit || normal[2] < 0.7)
+	{
+		return false;
+	}
+
+	float heightDiff = endPos[2] - pos[2];
+	if (heightDiff > 32.0 || heightDiff < -32.0)
+	{
+		return false;
+	}
+
+	dest[0] = endPos[0];
+	dest[1] = endPos[1];
+	dest[2] = endPos[2] + 1.0;
+	return true;
+}
+
+public bool TraceFilter_PlacementWorld(int entity, int contentsMask)
+{
+	return entity <= 0 || entity > MaxClients;
+}
+
+void TeleportReviveClient(int slot, int client)
+{
+	TeleportEntity(client, g_vReviveDest[slot], NULL_VECTOR, NULL_VECTOR);
+	if (GetFeatureStatus(FeatureType_Native, "L4D_WarpToValidPositionIfStuck") == FeatureStatus_Available)
+	{
+		L4D_WarpToValidPositionIfStuck(client);
+	}
+	GetClientAbsOrigin(client, g_vReviveLastPos[slot]);
+	g_fReviveLastTick[slot] = GetGameTime();
+}
+
+// 复活后的前几帧强制对齐（覆盖引擎自己的出生落点）；之后只在被外部高速挪走时补传，
+// 复活者自己走开则不再拽回。
+void ApplyRevivePlacement(int slot, int client)
+{
+	if (!g_bReviveDestValid[slot])
+	{
+		float dest[3];
+		if (!GetReviveRallyPoint(client, dest))
+		{
+			// 全场没有其他存活生还者：无处可归
+			return;
+		}
+		g_vReviveDest[slot] = dest;
+		g_bReviveDestValid[slot] = true;
+	}
+
+	float now = GetGameTime();
+	float current[3];
+	GetClientAbsOrigin(client, current);
+	float distToDest = GetVectorDistance(current, g_vReviveDest[slot]);
+	bool needFix = false;
+
+	if (g_iFixAlive[slot] <= PLACE_HOLD_TICKS)
+	{
+		needFix = true;
+	}
+	else if (!g_bReviveFixLocked[slot] && distToDest > PLACE_NEAR_DIST && !g_bReviveWalked[slot])
+	{
+		float step = GetVectorDistance(current, g_vReviveLastPos[slot]);
+		float dt = now - g_fReviveLastTick[slot];
+		if (dt < 0.05)
+		{
+			dt = 0.05;
+		}
+		else if (dt > 0.20)
+		{
+			dt = 0.20;
+		}
+		float speed = step / dt;
+
+		if (step > PLACE_WALK_STEP && speed <= PLACE_TELEPORT_SPEED)
+		{
+			if (++g_iReviveWalkTicks[slot] >= PLACE_WALK_TICKS)
+			{
+				g_bReviveWalked[slot] = true;
+			}
+		}
+		else
+		{
+			g_iReviveWalkTicks[slot] = 0;
+		}
+
+		if (speed > PLACE_TELEPORT_SPEED)
+		{
+			if (g_iReviveFixCount[slot] >= PLACE_MAX_FIXES)
+			{
+				g_bReviveFixLocked[slot] = true;
+				LogError("[l4d2_bot_auto_revive] 复活 %L 后始终无法归队（已补传 %d 次），不再继续补传",
+					client, g_iReviveFixCount[slot]);
+			}
+			else
+			{
+				g_iReviveFixCount[slot]++;
+				needFix = true;
+			}
+		}
+	}
+
+	if (needFix)
+	{
+		TeleportReviveClient(slot, client);
+	}
+	else
+	{
+		g_vReviveLastPos[slot] = current;
+		g_fReviveLastTick[slot] = now;
+	}
 }
 
 // ============================================================================
@@ -666,6 +1045,19 @@ void ClearFixState(int slot)
 	g_iFixWait[slot] = 0;
 	g_iFixAlive[slot] = 0;
 	g_bSlotsCleared[slot] = false;
+
+	g_vReviveDest[slot][0] = 0.0;
+	g_vReviveDest[slot][1] = 0.0;
+	g_vReviveDest[slot][2] = 0.0;
+	g_vReviveLastPos[slot][0] = 0.0;
+	g_vReviveLastPos[slot][1] = 0.0;
+	g_vReviveLastPos[slot][2] = 0.0;
+	g_fReviveLastTick[slot] = 0.0;
+	g_bReviveDestValid[slot] = false;
+	g_bReviveWalked[slot] = false;
+	g_bReviveFixLocked[slot] = false;
+	g_iReviveWalkTicks[slot] = 0;
+	g_iReviveFixCount[slot] = 0;
 }
 
 // ============================================================================

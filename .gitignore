@@ -34,3 +34,10 @@ addons/sourcemod/scripting/hdf/methodmaps.sp
 addons/sourcemod/scripting/hdf/variables.sp
 addons/sourcemod/plugins/optional/another/hdf.smx
 addons/sourcemod/plugins/hdf.smx
+
+# QQBan 插件（含 WebSocket token）：仅本地/服务端使用，不纳入 git，SourceTree 也不显示
+addons/sourcemod/plugins/l4d2_qqban.smx
+cfg/sourcemod/l4d2_qqban.cfg
+addons/sourcemod/scripting/l4d2_qqban.sp
+addons/sourcemod/scripting/l4d2_qqban/
+addons/sourcemod/data/l4d2_qqban_cache.json

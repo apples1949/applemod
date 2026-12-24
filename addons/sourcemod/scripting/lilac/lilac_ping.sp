@@ -76,8 +76,10 @@ public Action timer_check_ping(Handle timer)
 		Format(reason, sizeof(reason), "[Lilac] %T", "tban_ping_high", i,
 			ping, icvar[CVAR_MAX_PING]);
 
-		/* Ban the client for three minutes to avoid instant reconnects. */
-		lilac_ban_client_db(i, 3, BANFLAG_AUTHID, reason);
+		/* Ban the client for three minutes to avoid instant reconnects.
+		 * command 不能含 "lilac"（QQBan 会跳过 command 含 lilac 的封禁上报），
+		 * 用 "lac_highping" 让 QQBan 的 OnBanClient 把这条非作弊封禁作为 server.ban_event 同步到机器人。 */
+		lilac_ban_client_standard(i, 3, BANFLAG_AUTHID, reason, 0, "lac_highping");
 	}
 
 	toggle = !toggle;

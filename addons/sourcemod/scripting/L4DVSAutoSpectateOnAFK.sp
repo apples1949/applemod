@@ -16,6 +16,10 @@
 // 聊天框同步节流间隔（秒）：中央 Hint 每秒刷新无所谓，聊天框每秒都刷就是刷屏
 #define AFK_COUNTDOWN_CHAT_INTERVAL 10.0	// 秒级倒计时提示（"还剩 N 秒"）同步到聊天框的最小间隔
 #define AFK_JOIN_HINT_CHAT_INTERVAL 20.0	// 强制旁观后"你正在旁观"循环提示同步到聊天框的最小间隔
+// 旁观踢出倒计时验证：第 1 次两位数，第 2 次三位数，依此类推。
+// 32 位 int 下两个 9 位数相加仍不溢出，所以最高 9 位。
+#define AFK_VERIFY_START_DIGITS 2
+#define AFK_VERIFY_MAX_DIGITS 9
 
 // ===== 多人补位判定（l4d2_afk_slot_mode）=====
 // 不要用 mv_maxplayers 判"是否多人模式"：4v4 与 12v12 都加载 match_vote_edi.smx，
@@ -54,6 +58,14 @@ int g_iSpectatorCap;			// 同时进入警告/踢出倒计时的真人旁观者�
 char g_sModeTag[32] = "";		// 运行时前缀（"[12V12]" / "[8V8]" / 空 = 不加前缀）
 ConVar g_hCfgNameCvar;			// 缓存 l4d_ready_cfg_name（confogl 的配置名）
 bool g_bSpectatorPunish[MAXPLAYERS + 1];	// 该旁观者是否已进入警告/踢出倒计时（供 l4d2_afk_spectator_cap 计数）
+
+// 旁观踢出倒计时加减验证
+bool g_bAfkVerifyActive[MAXPLAYERS + 1];	// 该玩家当前有一道待回答的验证题
+int g_iAfkVerifyA[MAXPLAYERS + 1];
+int g_iAfkVerifyB[MAXPLAYERS + 1];
+int g_iAfkVerifyAnswer[MAXPLAYERS + 1];
+bool g_bAfkVerifySubtract[MAXPLAYERS + 1];
+int g_iAfkVerifySolved[MAXPLAYERS + 1];	// 本回合已通过验证的次数，决定下一题位数
 
 
 // work variables
@@ -627,6 +639,7 @@ public void OnClientPutInServer(int client)
 {
 	g_bSurvivorDied[client] = false;
 	g_bSpectatorPunish[client] = false;
+	AFKResetVerification(client, true);
 	afkPlayerLastButtons[client] = 0;
 	// 新连线玩家：聊天框同步节流从零开始（否则会继承上一个占用这个槽位的玩家的时间戳）
 	g_fLastChatWarn[client] = 0.0;
@@ -640,6 +653,11 @@ public void OnClientPutInServer(int client)
 	// 符合自动旁观 cvar 的玩家加入时自动移动到旁观
 	if (IsAutoSpecPlayer(client))
 		CreateTimer(1.0, tmrForceAutoSpec, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public void OnClientDisconnect(int client)
+{
+	AFKResetVerification(client, true);
 }
 
 bool HasAccess(int client, char[] sAcclvl)
@@ -939,9 +957,55 @@ bool IsPlayerConnecting()
 
 Action Command_Say(int client, int args)
 {
-	if(!g_bSayResetTime) return Plugin_Continue;
+	if (!client || client > MaxClients || !IsClientInGame(client) || IsFakeClient(client))
+		return Plugin_Continue;
 
-	if(client && IsClientInGame(client) && !IsFakeClient(client))
+	// 旁观踢出倒计时验证：只有答对才能重置。非数字聊天照常放行，但绝不能走下面的通用重置。
+	if (g_bAfkVerifyActive[client])
+	{
+		if (GetClientTeam(client) != 1)
+		{
+			AFKClearVerification(client);
+		}
+		else
+		{
+			char sAnswer[64];
+			GetCmdArgString(sAnswer, sizeof(sAnswer));
+			StripQuotes(sAnswer);
+			TrimString(sAnswer);
+			StripQuotes(sAnswer);
+			TrimString(sAnswer);
+
+			if (AFKIsNumericAnswer(sAnswer))
+			{
+				int iAnswer;
+				if (AFKParseAnswer(sAnswer, iAnswer) && iAnswer == g_iAfkVerifyAnswer[client])
+				{
+					// 通过验证：倒计时回到满值，下一题位数 +1（最高到 9 位）
+					if (g_iAfkVerifySolved[client] < AFK_VERIFY_MAX_DIGITS - AFK_VERIFY_START_DIGITS)
+						g_iAfkVerifySolved[client]++;
+
+					afkPlayerTimeLeftAction[client] = afkKickTime;
+					g_bSpectatorPunish[client] = true;
+					AFKStartVerification(client);
+
+					CPrintToChat(client, "\x04[AFK]\x01 验证通过，倒计时已重置为 \x05%d\x01 秒。", afkKickTime);
+					AFKCountdownWarnJoinSlot(client, afkKickTime, true);
+					return Plugin_Handled;
+				}
+
+				char sExpr[64];
+				AFKFormatVerifyQuestion(client, sExpr, sizeof(sExpr));
+				CPrintToChat(client, "\x04[AFK]\x01 验证答案错误，倒计时不会重置。请回答：\x05%s\x01", sExpr);
+				return Plugin_Handled;
+			}
+
+			// 验证期间允许正常聊天，但不能借此绕过验证重置倒计时。
+			return Plugin_Continue;
+		}
+	}
+
+	if (g_bSayResetTime)
 		afkResetTimers(client);
 
 	return Plugin_Continue;
@@ -950,6 +1014,7 @@ Action Command_Say(int client, int args)
 void Event_RoundStart (Event event, const char[] name, bool dontBroadcast)
 {
 	ResetTimer();
+	AFKResetAllVerifications(true);
 	g_bRoundActive = true;
 	g_bLeftSafeRoom = false;
 	g_fSafeRoomExitTime = -1.0;	// 新回合重新起算"离开安全区域"计时
@@ -1081,8 +1146,13 @@ void OnButtonPress(const char[] name, int caller, int activator, float delay)
 
 void afkChangedTeam (Event event, const char[] name, bool dontBroadcast)
 {
+	int userid = event.GetInt("userid");
+	int client = GetClientOfUserId(userid);
+	if (client > 0 && client <= MaxClients)
+		AFKClearVerification(client);
+
 	// we get the victim
-	CreateTimer(0.5, ClientReallyChangeTeam, event.GetInt("userid"), TIMER_FLAG_NO_MAPCHANGE); // check delay
+	CreateTimer(0.5, ClientReallyChangeTeam, userid, TIMER_FLAG_NO_MAPCHANGE); // check delay
 }
 
 Action ClientReallyChangeTeam(Handle timer, int victim)
@@ -1166,6 +1236,8 @@ void ClearAfkHintTimer (Handle Timer)
 
 void afkResetTimers (int client)
 {
+	// 离开旁观倒计时/产生其他重置计时行为时，作废当前验证题（已通过的累计次数保留到回合结束）
+	AFKClearVerification(client);
 	// 玩家已行动 / 状态变化：清掉待旁观与离开安全区域宽限状态
 	ResetSafeRoomExitState(client);
 	// 退出旁观惩罚倒计时（l4d2_afk_spectator_cap 的计数口径）
@@ -1292,23 +1364,172 @@ void AFKChat4v4ToClient(int client, const char[] phrase, int seconds = 0, bool b
 	CPrintToChat(client, "%s", sBuffer);
 }
 
-// 4v4 旁观补位倒计时：Hint 每秒刷新 + 提示音；聊天框沿用 AFKCountdownWarn 的节流与单播口径
-void AFKCountdownWarn4v4(int client, const char[] phrase, int seconds)
+// ===== 旁观踢出倒计时加减验证 =====
+// bResetProgress = true 用于换图/新回合/新玩家：回到第 1 题两位数；false 只作废当前题目。
+void AFKResetVerification(int client, bool bResetProgress)
 {
-	AFKPrintHint4v4(client, phrase, seconds, true);
-	if (g_bChatMirror && ChatMirrorAllowed(g_fLastChatWarn[client], AFK_COUNTDOWN_CHAT_INTERVAL))
-		AFKChat4v4ToClient(client, phrase, seconds, true);
-	AFKPlayBlipSound(client);
+	if (client <= 0 || client > MaxClients)
+		return;
+
+	g_bAfkVerifyActive[client] = false;
+	g_iAfkVerifyA[client] = 0;
+	g_iAfkVerifyB[client] = 0;
+	g_iAfkVerifyAnswer[client] = 0;
+	g_bAfkVerifySubtract[client] = false;
+	if (bResetProgress)
+		g_iAfkVerifySolved[client] = 0;
 }
 
-// 旁观补位提示按模式分流：多人（12v12/8v8）保持原 phrase 与行为，4v4 用专属 phrase。
-// 三处调用点（警告开始 / 不踢模式续期 / 继续倒计时）共用，避免重复判断。
-void AFKCountdownWarnJoinSlot(int client, int seconds)
+void AFKResetAllVerifications(bool bResetProgress)
 {
+	for (int i = 1; i <= MaxClients; i++)
+		AFKResetVerification(i, bResetProgress);
+}
+
+void AFKClearVerification(int client)
+{
+	if (client <= 0 || client > MaxClients)
+		return;
+
+	g_bAfkVerifyActive[client] = false;
+}
+
+// 出题：第 1 次两位数、第 2 次三位数、第 3 次四位数……最高 9 位。
+// 加法和减法随机；减法保证被减数不小于减数，答案始终为非负整数。
+void AFKStartVerification(int client)
+{
+	if (client <= 0 || client > MaxClients)
+		return;
+
+	int iDigits = AFK_VERIFY_START_DIGITS + g_iAfkVerifySolved[client];
+	if (iDigits > AFK_VERIFY_MAX_DIGITS)
+		iDigits = AFK_VERIFY_MAX_DIGITS;
+
+	int iMin = 1;
+	for (int i = 1; i < iDigits; i++)
+		iMin *= 10;
+	int iMax = iMin * 10 - 1;
+
+	int iA = GetRandomInt(iMin, iMax);
+	int iB = GetRandomInt(iMin, iMax);
+	bool bSubtract = (GetRandomInt(0, 1) == 1);
+	if (bSubtract && iA < iB)
+	{
+		int iTmp = iA;
+		iA = iB;
+		iB = iTmp;
+	}
+
+	g_iAfkVerifyA[client] = iA;
+	g_iAfkVerifyB[client] = iB;
+	g_bAfkVerifySubtract[client] = bSubtract;
+	g_iAfkVerifyAnswer[client] = bSubtract ? (iA - iB) : (iA + iB);
+	g_bAfkVerifyActive[client] = true;
+}
+
+void AFKFormatVerifyQuestion(int client, char[] sOut, int iMaxlen)
+{
+	if (!g_bAfkVerifyActive[client])
+	{
+		sOut[0] = '\0';
+		return;
+	}
+
+	FormatEx(sOut, iMaxlen, "%d %s %d = ?", g_iAfkVerifyA[client], g_bAfkVerifySubtract[client] ? "-" : "+", g_iAfkVerifyB[client]);
+}
+
+// 只要输入内容全部是数字就视为一次作答（哪怕数值越界）；普通聊天不含数字答案则原样放行。
+bool AFKIsNumericAnswer(const char[] sAnswer)
+{
+	int iLen = strlen(sAnswer);
+	if (iLen == 0)
+		return false;
+
+	for (int i = 0; i < iLen; i++)
+	{
+		if (sAnswer[i] < '0' || sAnswer[i] > '9')
+			return false;
+	}
+	return true;
+}
+
+bool AFKParseAnswer(const char[] sAnswer, int &iValue)
+{
+	int iLen = strlen(sAnswer);
+	if (iLen == 0 || iLen > 10)
+		return false;
+
+	int iResult = 0;
+	for (int i = 0; i < iLen; i++)
+	{
+		int iDigit = sAnswer[i] - '0';
+		if (iDigit < 0 || iDigit > 9)
+			return false;
+		if (iResult > (2147483647 - iDigit) / 10)
+			return false;
+		iResult = iResult * 10 + iDigit;
+	}
+
+	iValue = iResult;
+	return true;
+}
+
+// 旁观补位倒计时：多人/4v4 原始文案 + 加减验证题，Hint 每秒刷新，聊天框沿用节流。
+// bForceChat = true 用于新出题/答对重置/不踢模式续期：即使关闭普通镜像或被节流，验证题也必须进聊天框。
+void AFKCountdownWarnJoinSlot(int client, int seconds, bool bForceChat = false)
+{
+	if (client <= 0 || client > MaxClients || !IsClientInGame(client))
+		return;
+
+	char sBaseHint[512];
+	char sBaseChat[512];
+	char sExpr[64];
+	char sQuestion[192];
+	char sHint[768];
+	char sChat[768];
+
 	if (IsMultiSlotMode())
-		AFKCountdownWarn(client, "[AFK] Inactivity detected! 3", seconds);
+	{
+		AFKFormatBodySec(sBaseHint, sizeof(sBaseHint), client, "[AFK] Inactivity detected! 3", seconds);
+		AFKFormatBodySec(sBaseChat, sizeof(sBaseChat), client, "[AFK] Inactivity detected! 3", seconds);
+	}
 	else
-		AFKCountdownWarn4v4(client, "4v4 open slot warning", seconds);
+	{
+		AFKFormat4v4(sBaseHint, sizeof(sBaseHint), client, "4v4 open slot warning", seconds, true);
+		AFKFormat4v4(sBaseChat, sizeof(sBaseChat), client, "4v4 open slot warning", seconds, true);
+	}
+	ReplaceString(sBaseChat, sizeof(sBaseChat), "\n", " ");
+
+	if (g_bAfkVerifyActive[client])
+	{
+		AFKFormatVerifyQuestion(client, sExpr, sizeof(sExpr));
+		FormatEx(sQuestion, sizeof(sQuestion), "验证：%s（在聊天框输入答案，答对重置倒计时）", sExpr);
+		FormatEx(sHint, sizeof(sHint), "%s\n%s", sBaseHint, sQuestion);
+		FormatEx(sChat, sizeof(sChat), "%s ｜ %s", sBaseChat, sQuestion);
+	}
+	else
+	{
+		strcopy(sHint, sizeof(sHint), sBaseHint);
+		strcopy(sChat, sizeof(sChat), sBaseChat);
+	}
+
+	CRemoveTags(sHint, sizeof(sHint));
+	PrintHintText(client, "%s", sHint);
+
+	bool bSendChat = false;
+	if (bForceChat && g_bAfkVerifyActive[client])
+	{
+		bSendChat = true;
+		g_fLastChatWarn[client] = GetGameTime();
+	}
+	else if (g_bChatMirror && ChatMirrorAllowed(g_fLastChatWarn[client], AFK_COUNTDOWN_CHAT_INTERVAL))
+	{
+		bSendChat = true;
+	}
+	if (bSendChat)
+		CPrintToChat(client, "%s", sChat);
+
+	AFKPlayBlipSound(client);
 }
 
 // 玩家是否适合参与闲置检测
@@ -1559,13 +1780,21 @@ Action afkCheckThread(Handle timer)
 						if (afkPlayerTimeLeftWarn[i] <= 0)
 						{
 							g_bSpectatorPunish[i] = true;
-							// We warn the player ....
-							AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i]);
+							// 开始旁观踢出倒计时：出第 1 题，并强制在聊天框和屏幕下方同时出现
+							AFKStartVerification(i);
+							AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i], true);
 						}
 					}
 					else // player warn timeout reached ...
 					{
 						g_bSpectatorPunish[i] = true;
+						// 兜底：若验证状态丢失，为当前倒计时补出一道题
+						bool bNewChallenge = false;
+						if (!g_bAfkVerifyActive[i])
+						{
+							AFKStartVerification(i);
+							bNewChallenge = true;
+						}
 						// we reduce his action time
 						afkPlayerTimeLeftAction[i] = afkPlayerTimeLeftAction[i] - afkCheckInterval;
 						
@@ -1574,6 +1803,7 @@ Action afkCheckThread(Handle timer)
 						{
 							if (g_bPunishKick)
 							{
+								AFKClearVerification(i);
 								// we kick the player
 								afkKickClient(i);
 							}
@@ -1581,11 +1811,12 @@ Action afkCheckThread(Handle timer)
 							{
 								// l4d2_afk_punish_mode 0：不踢人，重新计时并继续提示
 								afkPlayerTimeLeftAction[i] = afkKickTime;
-								AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i]);
+								AFKStartVerification(i);
+								AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i], true);
 							}
 						}
 						else // we just warn him ...
-							AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i]);
+							AFKCountdownWarnJoinSlot(i, afkPlayerTimeLeftAction[i], bNewChallenge);
 					}			
 				} // player is not admin
 			} // player is on spectators
@@ -1643,6 +1874,7 @@ void AFKPrintHintToAll(const char[] phrase, const char[] name)
 void afkForceSpectate (int client, bool advertise)
 {
 	if (!g_bRoundActive || IsFixTeamShuffleRunning()) return;
+	AFKClearVerification(client);
 	// 已强制旁观：清掉待旁观与离开安全区域宽限状态，避免状态残留
 	ResetSafeRoomExitState(client);
 
@@ -1767,6 +1999,7 @@ void ResetPlugin()
 	g_bLeftSafeRoom = false;
 	// 回合结束 / 换图：清掉"离开安全区域"起算时刻，避免下一回合沿用上一回合的时间导致延迟被跳过
 	g_fSafeRoomExitTime = -1.0;
+	AFKResetAllVerifications(true);
 }
 
 void ResetTimer()

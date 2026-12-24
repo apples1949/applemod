@@ -9,6 +9,10 @@
  *    2) 其余地图中途传送（机关按钮 / 固定点表集合点 / 团队触发体积）代码全部删除；
  *    3) 被删掉的中途传送不要有任何输出。
  *
+ *  1.4.3（2026-12-24）：清理旧机关地址遗留的父子实体坐标辅助代码 ——
+ *    删除 GetEntityParent / RotateLocalOffset / GetEntityWorldOrigin，
+ *    GetEntityCenter 直接读取实体自身 m_vecOrigin。不改变任何传送行为。
+ *
  *  1.4.2（2026-12-08，服主贴出 errors_20261208.log）：
  *    现象：每条报错都是同三行，且只在倒计时传送真的送出过人之后出现 ——
  *      [SM] Plugin "...l4d2_checkpoint_teleport.smx" encountered error 23: Native detected error
@@ -100,7 +104,7 @@
 #include <sdktools>
 #include <left4dhooks>
 
-#define PLUGIN_VERSION          "1.4.2"
+#define PLUGIN_VERSION          "1.4.3"
 
 #define TEAM_SURVIVOR           2
 #define TEAM_INFECTED           3
@@ -2141,13 +2145,10 @@ stock void CopyVec(const float src[3], float dst[3])
 /**
  * 取实体的「几何中心」。
  *
- * brush 实体（trigger_multiple / info_changelevel / trigger_finale）的
- * m_vecOrigin 往往是 (0,0,0)，真正的体积写在 m_vecMins / m_vecMaxs 里，
- * 而且这两个值已经是世界坐标。点实体（如部分 func_button）反过来是
- * m_vecOrigin 有值、mins/maxs 为 0。
- *
- * center = origin + (mins + maxs) / 2 同时覆盖两种情况：
- * 点实体因为 mins = maxs = 0，结果就是 origin。
+ * brush 实体（trigger_multiple / info_changelevel）的 m_vecOrigin 往往是
+ * (0,0,0)，真正的体积写在 m_vecMins / m_vecMaxs 里，而且这两个值已经是
+ * 世界坐标；点实体反过来是 m_vecOrigin 有值、mins/maxs 为 0。
+ * center = origin + (mins + maxs) / 2 同时覆盖两种情况。
  */
 stock void GetEntityCenter(int entity, float vCenter[3])
 {
@@ -2155,111 +2156,13 @@ stock void GetEntityCenter(int entity, float vCenter[3])
 	float vMins[3];
 	float vMaxs[3];
 
-	// 原点走父实体感知版本（挂在电梯/渡轮上的按钮 m_vecOrigin 是局部坐标）
-	GetEntityWorldOrigin(entity, vOrigin);
+	GetEntPropVector(entity, Prop_Send, "m_vecOrigin", vOrigin);
 	GetEntPropVector(entity, Prop_Send, "m_vecMins", vMins);
 	GetEntPropVector(entity, Prop_Send, "m_vecMaxs", vMaxs);
 
 	for (int i = 0; i < 3; i++)
 	{
 		vCenter[i] = vOrigin[i] + (vMins[i] + vMaxs[i]) * 0.5;
-	}
-}
-
-/** 取实体的父实体（没有父级返回 -1）。 */
-stock int GetEntityParent(int entity)
-{
-	if (entity <= 0 || !IsValidEntity(entity))
-	{
-		return -1;
-	}
-
-	if (!HasEntProp(entity, Prop_Data, "m_pParent"))
-	{
-		return -1;
-	}
-
-	int parent = GetEntPropEnt(entity, Prop_Data, "m_pParent");
-
-	if (parent <= 0 || parent == entity || parent == INVALID_ENT_REFERENCE || !IsValidEntity(parent))
-	{
-		return -1;
-	}
-
-	return parent;
-}
-
-/** 把「父实体局部坐标系里的偏移」旋成世界方向（局部 X=前，Y=右，Z=上）。 */
-stock void RotateLocalOffset(const float vOffset[3], const float vAngles[3], float vOut[3])
-{
-	float vForward[3];
-	float vRight[3];
-	float vUp[3];
-
-	GetAngleVectors(vAngles, vForward, vRight, vUp);
-
-	// vOffset 可能与 vOut 同一块内存（就地旋转），逐元素写不会互相踩
-	for (int i = 0; i < 3; i++)
-	{
-		vOut[i] = vForward[i] * vOffset[0] + vRight[i] * vOffset[1] + vUp[i] * vOffset[2];
-	}
-}
-
-/**
- * 取实体的「世界坐标原点」（**父实体感知**）。
- *
- * 父实体（parentname）下的 m_vecOrigin 是相对父级的**局部**坐标 —— 引擎在
- * SetParent 时把世界坐标减掉了父实体的原点与角度。直接读 m_vecOrigin 当世界
- * 坐标用，会让这些条目的区域中心塌到接近地图原点：
- *
- *   c1m1_hotel          elevator_button        (parent elevator_1)
- *   c1m4_atrium         button_elev_3rdfloor   (parent elevator)
- *   c3m1_plankcountry   ferry_tram_button      (parent ferry_tram)
- *   c4m2 / c4m3         button_inelevator      (parent elevator)
- *
- * 处理：从实体往上逐级累加父实体的世界原点，每级局部偏移先按该父实体的
- * 角度旋转（电梯/渡轮角度通常是 0，旋转只是兜底）。上限 8 层，覆盖
- * 「按钮→车厢→门框」这类多级挂接，同时防止循环父级把服务器卡死。
- */
-stock void GetEntityWorldOrigin(int entity, float vOut[3])
-{
-	GetEntPropVector(entity, Prop_Send, "m_vecOrigin", vOut);
-
-	int current = entity;
-
-	for (int depth = 0; depth < 8; depth++)
-	{
-		int parent = GetEntityParent(current);
-
-		if (parent == -1)
-		{
-			break;
-		}
-
-		float vParentOrigin[3];
-		float vParentAngles[3];
-
-		GetEntPropVector(parent, Prop_Send, "m_vecOrigin", vParentOrigin);
-
-		if (HasEntProp(parent, Prop_Send, "m_angRotation"))
-		{
-			GetEntPropVector(parent, Prop_Send, "m_angRotation", vParentAngles);
-		}
-		else
-		{
-			vParentAngles[0] = 0.0;
-			vParentAngles[1] = 0.0;
-			vParentAngles[2] = 0.0;
-		}
-
-		RotateLocalOffset(vOut, vParentAngles, vOut);
-
-		for (int i = 0; i < 3; i++)
-		{
-			vOut[i] += vParentOrigin[i];
-		}
-
-		current = parent;
 	}
 }
 

@@ -34,10 +34,8 @@
 #pragma semicolon 1
 
 #include <sourcemod>
-#undef REQUIRE_PLUGIN	//标记为可选开始.
-#include <adminmenu>	//管理员菜单
-#include <l4d2_banned>	//数据库封禁玩家(豆瓣酱 v2.8.0: 库内 SteamID 为 17 位 SteamID64; 可选依赖: 未加载时回退原版 BanClient).
-#define REQUIRE_PLUGIN	//标记为可选结束.
+#undef REQUIRE_PLUGIN
+#include <adminmenu>
 
 #pragma newdecls required
 
@@ -50,63 +48,7 @@ public Plugin myinfo =
 	url = "http://www.sourcemod.net/"
 };
 
-bool g_bLibraries;
-
-/* 17 位纯十进制 = SteamID64。库里 SteamID 列存的就是它；
- * sm_unban 也必须先认这个，否则 17 位数字会被误当成 IP 去删。 */
-stock bool IsSteamID64String(const char[] s)
-{
-	if (strlen(s) != 17)
-		return false;
-
-	for (int i = 0; i < 17; i++)
-	{
-		if (s[i] < '0' || s[i] > '9')
-			return false;
-	}
-
-	return true;
-}
-
 TopMenu hTopMenu;
-
-/* ======================================================================
- *  rcon / 服务器控制台回显助手
- *  client == 0（rcon、服务器控制台）时 ReplyToCommand 只会写服务器控制台，
- *  而 rcon 命令又在跑完后立刻回收，很多情况下被吞掉；这里在 client == 0 时
- *  显式 PrintToServer，保证 rcon 一定看得到结果。
- * ==================================================================== */
-/* 写库是异步的：l4d2_banned 会在查询回调里回一行 [库✓]/[库✗]。
- * 这里先告诉执行命令的人"结果马上单独报"，避免把原版那句无条件 "Ban added"
- * 误当成"数据库已经写进去了"（rcon 下 client == 0，不需要多这一行）。 */
-stock void ReplyDbPending(int client)
-{
-	if (client <= 0 || client > MaxClients || !IsClientInGame(client))
-		return;
-
-	ReplyToCommand(client, "[SM] 数据库操作已提交，写入结果稍后单独回报（看 [l4d2_banned] 那一行）。");
-}
-
-stock void ReplyBoth(int client, const char[] format, any ...)
-{
-	char buffer[512];
-
-	/* 先定翻译目标，%t 按 client 或服务器语言展开（client == 0 → LANG_SERVER）。 */
-	if (client > 0 && client <= MaxClients)
-		SetGlobalTransTarget(client);
-	else
-		SetGlobalTransTarget(LANG_SERVER);
-
-	VFormat(buffer, sizeof(buffer), format, 3);
-
-	if (client > 0 && client <= MaxClients && IsClientInGame(client))
-	{
-		ReplyToCommand(client, "%s", buffer);
-		return;
-	}
-
-	PrintToServer("%s", buffer);
-}
 
 enum struct PlayerInfo {
 	int banTarget;
@@ -146,24 +88,6 @@ public void OnPluginStart()
 	{
 		OnAdminMenuReady(topmenu);
 	}
-}
-
-//所有插件加载完成后执行一次(延迟加载插件也会执行一次).
-public void OnAllPluginsLoaded()   
-{
-	g_bLibraries = LibraryExists("l4d2_banned");
-}
-//库被加载时.
-public void OnLibraryAdded(const char[] name) 
-{
-	if (strcmp(name, "l4d2_banned") == 0)
-		g_bLibraries = true;
-}
-//库被卸载时.
-public void OnLibraryRemoved(const char[] name) 
-{
-	if (strcmp(name, "l4d2_banned") == 0)
-		g_bLibraries = false;
 }
 
 public void OnConfigsExecuted()
@@ -232,7 +156,7 @@ public Action Command_BanIp(int client, int args)
 {
 	if (args < 2)
 	{
-		ReplyBoth(client, "[SM] Usage: sm_banip <ip|#userid|name> <time> [reason]");
+		ReplyToCommand(client, "[SM] Usage: sm_banip <ip|#userid|name> <time> [reason]");
 		return Plugin_Handled;
 	}
 
@@ -255,7 +179,7 @@ public Action Command_BanIp(int client, int args)
 
 	if (StrEqual(arg, "0"))
 	{
-		ReplyBoth(client, "[SM] %t", "Cannot ban that IP");
+		ReplyToCommand(client, "[SM] %t", "Cannot ban that IP");
 		return Plugin_Handled;
 	}
 	
@@ -300,7 +224,7 @@ public Action Command_BanIp(int client, int args)
 	
 	if (hit_client == -1 && !has_rcon)
 	{
-		ReplyBoth(client, "[SM] %t", "No Access");
+		ReplyToCommand(client, "[SM] %t", "No Access");
 		return Plugin_Handled;
 	}
 
@@ -314,10 +238,8 @@ public Action Command_BanIp(int client, int args)
 			  arg, 
 			  Arguments[len]);
 				
-	ReplyBoth(client, "[SM] %t", "Ban added");
-
-	/* IP 封禁必须由引擎写入 banned_ip.cfg 才真正生效；l4d2_banned 的 OnBanIdentity
-	 * 对 BANFLAG_IP 返回 Plugin_Continue，不写数据库，因此这里不再提示"数据库待写入"。 */
+	ReplyToCommand(client, "[SM] %t", "Ban added");
+	
 	BanIdentity(arg, 
 				minutes, 
 				BANFLAG_IP, 
@@ -337,7 +259,7 @@ public Action Command_AddBan(int client, int args)
 {
 	if (args < 2)
 	{
-		ReplyBoth(client, "[SM] Usage: sm_addban <time> <steamid64|steamid> [reason]");
+		ReplyToCommand(client, "[SM] Usage: sm_addban <time> <steamid> [reason]");
 		return Plugin_Handled;
 	}
 
@@ -352,7 +274,7 @@ public Action Command_AddBan(int client, int args)
 	/* Get time */
 	if ((len = BreakString(arg_string, time, sizeof(time))) == -1)
 	{
-		ReplyBoth(client, "[SM] Usage: sm_addban <time> <steamid64|steamid> [reason]");
+		ReplyToCommand(client, "[SM] Usage: sm_addban <time> <steamid> [reason]");
 		return Plugin_Handled;
 	}	
 	total_len += len;
@@ -368,27 +290,23 @@ public Action Command_AddBan(int client, int args)
 		arg_string[0] = '\0';
 	}
 
-	/* Verify steamid: 17 位 SteamID64 / STEAM_X:Y:Z / [U:1:x] 三种写法都收。
-	 * l4d2_banned 库里 SteamID 列存的是 17 位 SteamID64，直接给 64 位最省事；
-	 * 给老格式也照样能用（插件会换算成 64 位入库）。 */
+	/* Verify steamid */
 	bool idValid = false;
 	if (!strncmp(authid, "STEAM_", 6) && authid[7] == ':')
 		idValid = true;
 	else if (!strncmp(authid, "[U:", 3))
 		idValid = true;
-	else if (IsSteamID64String(authid))
-		idValid = true;
 	
 	if (!idValid)
 	{
-		ReplyBoth(client, "[SM] %t", "Invalid SteamID specified");
+		ReplyToCommand(client, "[SM] %t", "Invalid SteamID specified");
 		return Plugin_Handled;
 	}
 
 	AdminId tid = FindAdminByIdentity("steam", authid);
 	if (client && !CanAdminTarget(GetUserAdmin(client), tid))
 	{
-		ReplyBoth(client, "[SM] %t", "No Access");
+		ReplyToCommand(client, "[SM] %t", "No Access");
 		return Plugin_Handled;
 	}
 
@@ -408,12 +326,7 @@ public Action Command_AddBan(int client, int args)
 				"sm_addban", 
 				client);
 
-	/* sm_addban 一律走 BanIdentity —— l4d2_banned 的 OnBanIdentity 无条件写库，
-	 * 所以这里不需要 g_bLibraries 判断；但要有服务器日志，rcon 才能确认真的入库。 */
-	PrintToServer("[basebans] sm_addban: %s (%d 分钟) -> BanIdentity（l4d2_banned 会写库）", authid, minutes);
-
-	ReplyBoth(client, "[SM] %t", "Ban added");
-	ReplyDbPending(client);
+	ReplyToCommand(client, "[SM] %t", "Ban added");
 
 	return Plugin_Handled;
 }
@@ -422,7 +335,7 @@ public Action Command_Unban(int client, int args)
 {
 	if (args < 1)
 	{
-		ReplyBoth(client, "[SM] Usage: sm_unban <steamid64|steamid|ip>");
+		ReplyToCommand(client, "[SM] Usage: sm_unban <steamid|ip>");
 		return Plugin_Handled;
 	}
 
@@ -431,13 +344,8 @@ public Action Command_Unban(int client, int args)
 
 	ReplaceString(arg, sizeof(arg), "\"", "");	
 
-	/* 17 位纯数字 = SteamID64，必须先判成 AUTHID；否则会被当成 IP 去删，库里那条永远删不掉。 */
 	int ban_flags;
-	if (IsSteamID64String(arg))
-	{
-		ban_flags |= BANFLAG_AUTHID;
-	}
-	else if (IsCharNumeric(arg[0]))
+	if (IsCharNumeric(arg[0]))
 	{
 		ban_flags |= BANFLAG_IP;
 	}
@@ -449,17 +357,7 @@ public Action Command_Unban(int client, int args)
 	LogAction(client, -1, "\"%L\" removed ban (filter \"%s\")", client, arg);
 	RemoveBan(arg, ban_flags, "sm_unban", client);
 
-	/* RemoveBan 带非空 command，所以 l4d2_banned 的 OnRemoveBan 会被触发。
-	 * IP 封禁由引擎 banned_ip.cfg 负责；SteamID 封禁才会删数据库记录。 */
-	if (ban_flags & BANFLAG_IP)
-		PrintToServer("[basebans] sm_unban: %s -> RemoveBan（IP 封禁由引擎 banned_ip.cfg 移除）", arg);
-	else
-		PrintToServer("[basebans] sm_unban: %s -> RemoveBan（l4d2_banned 会删库记录）", arg);
-
-	ReplyBoth(client, "[SM] %t", "Removed bans matching", arg);
-
-	if (!(ban_flags & BANFLAG_IP))
-		ReplyDbPending(client);
+	ReplyToCommand(client, "[SM] %t", "Removed bans matching", arg);
 
 	return Plugin_Handled;
 }
@@ -468,17 +366,17 @@ public Action Command_AbortBan(int client, int args)
 {
 	if(!CheckCommandAccess(client, "sm_ban", ADMFLAG_BAN))
 	{
-		ReplyBoth(client, "[SM] %t", "No Access");
+		ReplyToCommand(client, "[SM] %t", "No Access");
 		return Plugin_Handled;
 	}
 	if(playerinfo[client].isWaitingForChatReason)
 	{
 		playerinfo[client].isWaitingForChatReason = false;
-		ReplyBoth(client, "[SM] %t", "AbortBan applied successfully");
+		ReplyToCommand(client, "[SM] %t", "AbortBan applied successfully");
 	}
 	else
 	{
-		ReplyBoth(client, "[SM] %t", "AbortBan not waiting for custom reason");
+		ReplyToCommand(client, "[SM] %t", "AbortBan not waiting for custom reason");
 	}
 	
 	return Plugin_Handled;

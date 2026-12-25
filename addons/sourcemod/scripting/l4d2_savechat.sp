@@ -209,6 +209,6 @@ public void OnMapStart()
 public void SaveMessage(const char[] message)
 {
 	fileHandle = OpenFile(chatFile, "a");  /* Append */
-	WriteFileLine(fileHandle, message);
+	WriteFileLine(fileHandle, "%s", message);
 	CloseHandle(fileHandle);
 }

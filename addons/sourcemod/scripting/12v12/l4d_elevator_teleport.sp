@@ -105,7 +105,7 @@ public void OnPluginStart()
 {
 	CreateConVar ("l4d_elevator_teleport_version", PLUGIN_VERSION, "L4D Elevator Teleport" ,FCVAR_SPONLY|FCVAR_NOTIFY|FCVAR_DONTRECORD);
 	g_Cvar_PluginEnable   = CreateConVar("l4d_elevator_teleport_enable", "1.0", "是否启用插件（0=禁用，1=启用）", FCVAR_NOTIFY, true, 0.0, true, 1.0);
-	g_Cvar_TeleportTime  = CreateConVar("l4d_elevator_teleport_time", "30.0", "电梯传送倒计时", FCVAR_NOTIFY, true, 1.0, true, 5400.0);
+	g_Cvar_TeleportTime  = CreateConVar("l4d_elevator_teleport_time", "60.0", "电梯传送倒计时", FCVAR_NOTIFY, true, 1.0, true, 5400.0);
 	g_Cvar_MapsIncluded = CreateConVar("l4d_elevator_teleport_maps", "all", "插件将在这些地图中被激活，用逗号分开（没有空格）（all=所有地图）", FCVAR_NOTIFY);
 	g_Cvar_RescueClient = CreateConVar("l4d_elevator_teleport_entire", "1", "该插件将传送所有幸存者, 包括挂边的幸存者.", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	// 本仓库 12v12 插件的惯例：参数由模式 cfg 指定，不自动生成 cfg/sourcemod/*.cfg
@@ -284,11 +284,12 @@ void OnElevatorUnlocked(const char[] output, int caller, int activator, float de
 
 Action Timer_CountDown(Handle timer)
 {
-	int timeleft = RoundToNearest(g_fDuration--);
-	
 	if (g_bUnlockedButtonPressed || !g_bLockedButtonPressed) return Plugin_Stop;
 	
-	else if (timeleft <= 0)
+	g_fDuration -= 1.0;
+	int timeleft = RoundToNearest(g_fDuration);
+
+	if (timeleft <= 0)
 	{
 		Release_HeldSurvivors();
 		ReviveHangedSurvivors();
@@ -493,9 +494,12 @@ void Release_HeldSurvivors()
 	{
 		if(IsRescueClientValid(i) && GetClientTeam(i) == 3)
 		{
-			if(GetEntProp(i, Prop_Send, "m_carryVictim", 1) || GetEntProp(i, Prop_Send, "m_pummelVictim", 1) ||
-			GetEntProp(i, Prop_Send, "m_jockeyVictim", 1)  || GetEntProp(i, Prop_Send, "m_pounceVictim", 1) ||
-			GetEntProp(i, Prop_Send, "m_tongueVictim", 1)) ForcePlayerSuicide(i);
+			if(GetEntPropEnt(i, Prop_Send, "m_carryVictim") > 0
+				|| GetEntPropEnt(i, Prop_Send, "m_pummelVictim") > 0
+				|| GetEntPropEnt(i, Prop_Send, "m_jockeyVictim") > 0
+				|| GetEntPropEnt(i, Prop_Send, "m_pounceVictim") > 0
+				|| GetEntPropEnt(i, Prop_Send, "m_tongueVictim") > 0)
+				ForcePlayerSuicide(i);
 		}
 	}
 }

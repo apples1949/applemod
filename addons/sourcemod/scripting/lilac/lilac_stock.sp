@@ -16,6 +16,13 @@
 	along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+/** 把同一条公开检测提示同时发到聊天框和屏幕下方（Hint 框）。 */
+void lilac_print_public(const char[] message)
+{
+	PrintToChatAll("%s", message);
+	PrintHintTextToAll("%s", message);
+}
+
 void lilac_warn_all(int client, int cheat, int detections)
 {
 	char name[MAX_NAME_LENGTH];
@@ -40,8 +47,10 @@ void lilac_warn_all(int client, int cheat, int detections)
 	if (!GetClientName(client, name, sizeof(name)))
 		strcopy(name, sizeof(name), "[NAME_ERROR]");
 	
-	/* 不只提醒管理员：把嫌疑提示广播给全体玩家。 */
-	PrintToChatAll("[Lilac] 玩家 %s 疑似使用%s，累计检测 %d 次", name, type, detections);
+	/* 不只提醒管理员：把嫌疑提示广播给全体玩家，并在屏幕下方同步显示。 */
+	char message[256];
+	FormatEx(message, sizeof(message), "[Lilac] 玩家 %s 疑似使用%s，累计检测 %d 次", name, type, detections);
+	lilac_print_public(message);
 }
 
 /* Useless Todo: I should update this soon... But I won't :P */

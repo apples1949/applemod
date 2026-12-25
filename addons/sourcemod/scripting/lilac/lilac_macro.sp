@@ -161,15 +161,21 @@ static void lilac_detected_macro(int client, int type)
 		}
 		case 2: {
 			/* 与 case 3 相同：广播给全体玩家（原本只提醒管理员）。 */
-			if (macro_detected[client][type] == 2)
-				PrintToChatAll("[Lilac] 玩家 %N 被检测到使用%s，累计检测 %d 次",
+			if (macro_detected[client][type] == 2) {
+				char sMessage[256];
+				FormatEx(sMessage, sizeof(sMessage), "[Lilac] 玩家 %N 被检测到使用%s，累计检测 %d 次",
 					client, sMacroName, macro_detected[client][type]);
+				lilac_print_public(sMessage);
+			}
 		}
 		case 3: {
 			/* Warn everyone once... */
-			if (macro_detected[client][type] == 2)
-				PrintToChatAll("[Lilac] 玩家 %N 被检测到使用%s，累计检测 %d 次",
+			if (macro_detected[client][type] == 2) {
+				char sMessage[256];
+				FormatEx(sMessage, sizeof(sMessage), "[Lilac] 玩家 %N 被检测到使用%s，累计检测 %d 次",
 					client, sMacroName, macro_detected[client][type]);
+				lilac_print_public(sMessage);
+			}
 		}
 		}
 	}

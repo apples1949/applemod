@@ -15,7 +15,7 @@ void UL_OnModuleStart()
 		_, true, 0.0, true, 1.0 \
 	);
 
-	RegAdminCmd("sm_killlobbyres", UL_KillLobbyRes, ADMFLAG_BAN, "Forces the plugin to kill lobby reservation");
+	RegAdminCmd("sm_killlobbyres", UL_KillLobbyRes, ADMFLAG_BAN, "强制插件清除大厅预留");
 }
 
 void UL_OnClientPutInServer()
@@ -30,7 +30,7 @@ void UL_OnClientPutInServer()
 static Action UL_KillLobbyRes(int client, int args)
 {
 	L4D_LobbyUnreserve();
-	ReplyToCommand(client, "[Confogl] Removed lobby reservation.");
+	ReplyToCommand(client, "[Confogl] 已取消大厅预留。");
 
 	return Plugin_Handled;
 }

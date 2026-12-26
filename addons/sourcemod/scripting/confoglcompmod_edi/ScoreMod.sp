@@ -292,11 +292,11 @@ static void SM_RoundEnd_Event(Event hEvent, const char[] sEventName, bool bDontB
 		SM_iFirstScore = (SM_iFirstScore) ? (SM_hSurvivalBonus.IntValue * iAliveCount) : 0;
 
 		//PrintToChatAll("\x01[\x05Confogl\x01] Round 1 Bonus: \x04%d", SM_iFirstScore);
-		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Round 1 Bonus: {olive}%d", SM_iFirstScore);
+		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 第一回合奖励：{olive}%d", SM_iFirstScore);
 
 		if (SM_hCustomMaxDistance.BoolValue && GetCustomMapMaxScore() > -1) {
 			//PrintToChatAll("\x01[\x05Confogl\x01] Custom Max Distance: \x04%d", GetCustomMapMaxScore());
-			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Custom Max Distance: {olive}%d", GetCustomMapMaxScore());
+			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 自定义最大距离：{olive}%d", GetCustomMapMaxScore());
 		}
 	} else if (SM_bIsSecondRoundStarted && !SM_bIsSecondRoundOver) {
 		SM_bIsSecondRoundOver = true;
@@ -309,12 +309,12 @@ static void SM_RoundEnd_Event(Event hEvent, const char[] sEventName, bool bDontB
 
 		//PrintToChatAll("\x01[\x05Confogl\x01] Round 1 Bonus: \x04%d", SM_iFirstScore);
 		//PrintToChatAll("\x01[\x05Confogl\x01] Round 2 Bonus: \x04%d", iScore);
-		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Round 1 Bonus: {olive}%d", SM_iFirstScore);
-		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Round 2 Bonus: {olive}%d", iScore);
+		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 第一回合奖励：{olive}%d", SM_iFirstScore);
+		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 第二回合奖励：{olive}%d", iScore);
 
 		if (SM_hCustomMaxDistance.BoolValue && GetCustomMapMaxScore() > -1) {
 			//PrintToChatAll("\x01[\x05Confogl\x01] Custom Max Distance: \x04%d", GetCustomMapMaxScore());
-			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Custom Max Distance: {olive}%d", GetCustomMapMaxScore());
+			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 自定义最大距离：{olive}%d", GetCustomMapMaxScore());
 		}
 	}
 }
@@ -354,17 +354,17 @@ static Action SM_Cmd_Health(int client, int args)
 	if (SM_bIsSecondRoundStarted) {
 		//PrintToChat(client, "\x01[\x05Confogl\x01] Round 1 Bonus: \x04%d", SM_iFirstScore);
 		if (client) {
-			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Round 1 Bonus: {olive}%d", SM_iFirstScore);
+			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 第一回合奖励：{olive}%d", SM_iFirstScore);
 		} else {
-			PrintToServer("[Confogl] Round 1 Bonus: %d", SM_iFirstScore);
+			PrintToServer("[Confogl] 第一回合奖励：%d", SM_iFirstScore);
 		}
 	}
 
 	if (client) {
 		//PrintToChat(client, "\x01[\x05Confogl\x01] Average Health: \x04%.02f", fAvgHealth);
-		CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Average Health: {olive}%.02f", fAvgHealth);
+		CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 平均生命值：{olive}%.02f", fAvgHealth);
 	} else {
-		PrintToServer("[Confogl] Average Health: %.02f", fAvgHealth);
+		PrintToServer("[Confogl] 平均生命值：%.02f", fAvgHealth);
 	}
 
 	int iScore = RoundToFloor(fAvgHealth * SM_fMapMulti * SM_fHBRatio) * iAliveCount;
@@ -375,26 +375,26 @@ static Action SM_Cmd_Health(int client, int args)
 
 	if (client) {
 		//PrintToChat(client, "\x01[\x05Confogl\x01] Health Bonus: \x04%d", iScore);
-		CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Health Bonus: {olive}%d", iScore);
+		CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 生命值奖励：{olive}%d", iScore);
 
 		if (SM_fSurvivalBonusRatio != 0.0) {
 			//PrintToChat(client, "\x01[\x05Confogl\x01] Static Survival Bonus Per Survivor: \x04%d", RoundToFloor(400 * SM_fMapMulti * SM_fSurvivalBonusRatio));
-			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Static Survival Bonus Per Survivor: {olive}%d", RoundToFloor(400 * SM_fMapMulti * SM_fSurvivalBonusRatio));
+			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 每名生还者的固定生存奖励：{olive}%d", RoundToFloor(400 * SM_fMapMulti * SM_fSurvivalBonusRatio));
 		}
 
 		if (SM_hCustomMaxDistance.BoolValue && GetCustomMapMaxScore() > -1) {
 			//PrintToChat(client, "\x01[\x05Confogl\x01] Custom Max Distance: \x04%d", GetCustomMapMaxScore());
-			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Custom Max Distance: {olive}%d", GetCustomMapMaxScore());
+			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 自定义最大距离：{olive}%d", GetCustomMapMaxScore());
 		}
 	} else {
-		PrintToServer("[Confogl] Health Bonus: %d", iScore);
+		PrintToServer("[Confogl] 生命值奖励：%d", iScore);
 
 		if (SM_fSurvivalBonusRatio != 0.0) {
-			PrintToServer("[Confogl] Static Survival Bonus Per Survivor: %d", RoundToFloor(400 * SM_fMapMulti * SM_fSurvivalBonusRatio));
+			PrintToServer("[Confogl] 每名生还者的固定生存奖励：%d", RoundToFloor(400 * SM_fMapMulti * SM_fSurvivalBonusRatio));
 		}
 
 		if (SM_hCustomMaxDistance.BoolValue && GetCustomMapMaxScore() > -1) {
-			PrintToServer("[Confogl] Custom Max Distance: %d", GetCustomMapMaxScore());
+			PrintToServer("[Confogl] 自定义最大距离：%d", GetCustomMapMaxScore());
 		}
 	}
 

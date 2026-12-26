@@ -79,7 +79,7 @@ static void PlayerDisconnect_Event(Event hEvent, const char[] sEventName, bool b
 static Action MI_KV_CmdSave(int client, int args)
 {
 	if (kMIData == null) {
-		ReplyToCommand(client, "MapInfo data is unavailable; fix mapinfo.txt before saving.");
+		ReplyToCommand(client, "MapInfo 数据不可用；请先修复 mapinfo.txt 再保存。");
 		return Plugin_Handled;
 	}
 	char sCurMap[128];
@@ -96,7 +96,7 @@ static Action MI_KV_CmdSave(int client, int args)
 		kMIData.Rewind();
 		kMIData.ExportToFile(sNameBuff);
 
-		ReplyToCommand(client, "%s has been added to %s.", sCurMap, sNameBuff);
+		ReplyToCommand(client, "已将 %s 添加到 %s。", sCurMap, sNameBuff);
 	}
 
 	return Plugin_Handled;
@@ -106,12 +106,12 @@ static Action MI_KV_CmdSaveLoc(int client, int args)
 {
 	// This command saves the caller's own position, so it needs an in-game caller.
 	if (!client || !IsClientInGame(client)) {
-		ReplyToCommand(client, "This command can only be used by an in-game player.");
+		ReplyToCommand(client, "此命令只能由游戏内玩家使用。");
 		return Plugin_Handled;
 	}
 
 	if (kMIData == null) {
-		ReplyToCommand(client, "MapInfo data is unavailable; fix mapinfo.txt before saving.");
+		ReplyToCommand(client, "MapInfo 数据不可用；请先修复 mapinfo.txt 再保存。");
 		return Plugin_Handled;
 	}
 
@@ -121,7 +121,7 @@ static Action MI_KV_CmdSaveLoc(int client, int args)
 
 	if (!iIsInEditMode[client]) {
 		if (!args) {
-			ReplyToCommand(client, "Move to the location of the medkits, then enter the point type (start_point or end_point)");
+			ReplyToCommand(client, "请移动到医疗包所在位置，然后输入点位类型（start_point 或 end_point）");
 			return Plugin_Handled;
 		}
 
@@ -130,12 +130,12 @@ static Action MI_KV_CmdSaveLoc(int client, int args)
 
 		if (strcmp(sBuffer, "start_point", true) == 0) {
 			iIsInEditMode[client] = 1;
-			ReplyToCommand(client, "Move a few feet from the medkits and enter this command again to set the start_dist for this point");
+			ReplyToCommand(client, "请从医疗包处向外移动几步，再执行一次此命令，以设置该点位的 start_dist");
 		} else if (strcmp(sBuffer, "end_point", true) == 0) {
 			iIsInEditMode[client] = 2;
-			ReplyToCommand(client, "Move to the farthest point in the saferoom and enter this command again to set the end_dist for this point");
+			ReplyToCommand(client, "请移动到安全屋最远的位置，再执行一次此命令，以设置该点位的 end_dist");
 		} else {
-			ReplyToCommand(client, "Please enter the location type: start_point, end_point");
+			ReplyToCommand(client, "请输入点位类型：start_point、end_point");
 			return Plugin_Handled;
 		}
 
@@ -156,7 +156,7 @@ static Action MI_KV_CmdSaveLoc(int client, int args)
 			kMIData.SetFloat("start_dist", fDistance);
 		}
 
-		ReplyToCommand(client, "Move to the farthest point in the saferoom and enter this command again to set start_extra_dist for this point");
+		ReplyToCommand(client, "请移动到安全屋最远的位置，再执行一次此命令，以设置该点位的 start_extra_dist");
 
 		updateinfo = true;
 	} else if (iIsInEditMode[client] == 2) {
@@ -192,7 +192,7 @@ static Action MI_KV_CmdSaveLoc(int client, int args)
 		kMIData.Rewind();
 		kMIData.ExportToFile(sNameBuff);
 
-		ReplyToCommand(client, "mapinfo.txt has been updated!");
+		ReplyToCommand(client, "mapinfo.txt 已更新！");
 	}
 
 	return Plugin_Handled;

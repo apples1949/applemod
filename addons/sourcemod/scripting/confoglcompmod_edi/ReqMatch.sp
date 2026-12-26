@@ -65,12 +65,12 @@ void RM_OnModuleStart()
 	RM_hConfigFile_Off	   = CreateConVarEx("match_execcfg_off", "confogl_off.cfg", "Execute this config file upon match mode ends.");
 
 	// RegConsoleCmd("sm_match", RM_Cmd_Match);
-	RegAdminCmd("sm_forcematch", RM_Cmd_ForceMatch, ADMFLAG_CONFIG, "Forces the game to use match mode");
-	RegAdminCmd("sm_fm", RM_Cmd_ForceMatch, ADMFLAG_CONFIG, "Forces the game to use match mode");
-	RegAdminCmd("sm_resetmatch", RM_Cmd_ResetMatch, ADMFLAG_CONFIG, "Forces match mode to turn off REGRADLESS for always on or forced match");
-	RegAdminCmd("sm_forcechangematch", RM_CMD_ChangeMatch, ADMFLAG_CONFIG, "Forces the match to be changed");
-	RegAdminCmd("sm_fchmatch", RM_CMD_ChangeMatch, ADMFLAG_CONFIG, "Forces the match to be changed");
-	RegAdminCmd("sm_confoglstatus", RM_Cmd_Status, ADMFLAG_CONFIG, "Show the loaded config, match state and CVar commit status");
+	RegAdminCmd("sm_forcematch", RM_Cmd_ForceMatch, ADMFLAG_CONFIG, "强制游戏进入比赛模式");
+	RegAdminCmd("sm_fm", RM_Cmd_ForceMatch, ADMFLAG_CONFIG, "强制游戏进入比赛模式");
+	RegAdminCmd("sm_resetmatch", RM_Cmd_ResetMatch, ADMFLAG_CONFIG, "强制关闭当前比赛模式");
+	RegAdminCmd("sm_forcechangematch", RM_CMD_ChangeMatch, ADMFLAG_CONFIG, "强制切换比赛模式");
+	RegAdminCmd("sm_fchmatch", RM_CMD_ChangeMatch, ADMFLAG_CONFIG, "强制切换比赛模式");
+	RegAdminCmd("sm_confoglstatus", RM_Cmd_Status, ADMFLAG_CONFIG, "显示已加载的配置、比赛状态与 CVar 提交状态");
 
 	RM_hSbAllBotGame = FindConVar("sb_all_bot_game");
 	// Engine ConVars survive a plugin reload; never include this in tracked match settings.
@@ -389,7 +389,7 @@ static void RM_Match_Load()
 	IsPluginEnabled(true, true);
 
 	// PrintToChatAll("\x01[\x05Confogl\x01] Match mode loaded!");
-	CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Match mode loaded!");
+	CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 比赛模式已加载！");
 
 	// Restart is scheduled by RM_CheckConfigCommit after queued CFGs execute.
 	// Reading match_restart here could still see the previous mode's value.
@@ -413,13 +413,13 @@ static void RM_QueueMapRestart()
 
 		if (strlen(sMap) > 0)
 		{
-			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Changing map to {green}%s{default}!", sMap);
+			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 正在切换地图为 {green}%s{default}！", sMap);
 		}
 		else {
 			GetCurrentMap(sMap, sizeof(sMap));
 
 			// PrintToChatAll("\x01[\x05Confogl\x01] Restarting map!");
-			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Restarting map!");
+			CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 正在重新开始地图！");
 		}
 
 		DataPack hDp;
@@ -467,7 +467,7 @@ static void RM_Match_Unload(bool bForced = false)
 	Call_Finish();
 
 	// PrintToChatAll("\x01[\x05Confogl\x01] Match mode unloaded!");
-	CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Match mode unloaded!");
+	CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 比赛模式已卸载！");
 
 	RM_hConfigFile_Off.GetString(sBuffer, sizeof(sBuffer));
 
@@ -538,9 +538,9 @@ static Action RM_Cmd_Status(int client, int args)
 	Configs_GetConfigName(sConfig, sizeof(sConfig));
 	RM_hConfigFile_On.GetString(sEntry, sizeof(sEntry));
 	RM_hAutoCfg.GetString(sAuto, sizeof(sAuto));
-	ReplyToCommand(client, "[Confogl] v%s | file=%s | cfg='%s' | entry=%s | autoconfig='%s'", PLUGIN_VERSION, sFile, sConfig, sEntry, sAuto);
-	ReplyToCommand(client, "[Confogl] enabled=%d | active=%d | loaded=%d | plugins=%d | reloaded=%d | recovery=%d | restoring=%d | restarted=%d", IsPluginEnabled(), RM_bIsAMatchActive, RM_bIsMatchModeLoaded, RM_bIsPluginsLoaded, RM_hReloaded.IntValue, RM_hPersistentActive.IntValue, RM_bRestorePending, RM_bIsMapRestarted);
-	ReplyToCommand(client, "[Confogl] restart_enabled=%d | restart_pending=%d", RM_hDoRestart.IntValue, RM_hRestartTimer != null);
+	ReplyToCommand(client, "[Confogl] 版本 v%s | 文件=%s | 配置='%s' | 入口=%s | 自动配置='%s'", PLUGIN_VERSION, sFile, sConfig, sEntry, sAuto);
+	ReplyToCommand(client, "[Confogl] 已启用=%d | 比赛已激活=%d | 模式已加载=%d | 插件已加载=%d | 已重载=%d | 持久激活=%d | 待恢复=%d | 地图已重启=%d", IsPluginEnabled(), RM_bIsAMatchActive, RM_bIsMatchModeLoaded, RM_bIsPluginsLoaded, RM_hReloaded.IntValue, RM_hPersistentActive.IntValue, RM_bRestorePending, RM_bIsMapRestarted);
+	ReplyToCommand(client, "[Confogl] 允许重启=%d | 等待重启=%d", RM_hDoRestart.IntValue, RM_hRestartTimer != null);
 #if MODULE_CVARSETTINGS
 	CVS_ReplyStatus(client);
 #endif
@@ -581,7 +581,7 @@ static bool RM_UpdateCfgOn(const char[] cfgfile, bool bIsPrint = true)
 	if (SetCustomCfg(cfgfile))
 	{
 		// PrintToChatAll("\x01[\x05Confogl\x01] Using \"\x04%s\x01\" config.", cfgfile);
-		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Loading '{olive}%s{default}'.", cfgfile);
+		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 正在加载 '{olive}%s{default}'。", cfgfile);
 
 		if (RM_bDebugEnabled || IsDebugEnabled())
 		{
@@ -594,7 +594,7 @@ static bool RM_UpdateCfgOn(const char[] cfgfile, bool bIsPrint = true)
 	if (bIsPrint)
 	{
 		// PrintToChatAll("\x01[\x05Confogl\x01] Config \"\x04%s\x01\" not found, using default config!", cfgfile);
-		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Config '{olive}%s{default}' not found, using default config!", cfgfile);
+		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 未找到配置 '{olive}%s{default}'，将使用默认配置！", cfgfile);
 	}
 
 	return false;
@@ -619,11 +619,11 @@ static Action RM_Cmd_ForceMatch(int client, int args)
 
 		if (client == 0)
 		{
-			PrintToServer("[Confogl] Please specify a config to load.");
+			PrintToServer("[Confogl] 请指定要加载的配置。");
 		}
 		else {
 			// PrintToChat(client, "\x01[\x05Confogl\x01] Please specify a \x04config\x01 to load.");
-			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Please specify a {olive}config{default} to load.");
+			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 请指定要加载的{olive}配置{default}。");
 		}
 		return Plugin_Handled;
 	}
@@ -637,11 +637,11 @@ static Action RM_Cmd_ForceMatch(int client, int args)
 	{
 		if (client == 0)
 		{
-			PrintToServer("[Confogl] Config %s not found!", sBuffer);
+			PrintToServer("[Confogl] 未找到配置 %s！", sBuffer);
 		}
 		else {
 			// PrintToChat(client, "\x01[\x05Confogl\x01] Please specify a \"\x04%s\x01\" to load.", sBuffer);
-			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Config '{olive}%s{default}' not found!", sBuffer);
+			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 未找到配置 '{olive}%s{default}'！", sBuffer);
 		}
 
 		return Plugin_Handled;
@@ -657,10 +657,10 @@ static Action RM_Cmd_ForceMatch(int client, int args)
 		{
 			if (client == 0)
 			{
-				PrintToServer("[Confogl] Map %s not found!", sMap);
+				PrintToServer("[Confogl] 未找到地图 %s！", sMap);
 			}
 			else {
-				CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Map '{olive}%s{default}' not found!", sMap);
+				CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 未找到地图 '{olive}%s{default}'！", sMap);
 			}
 			return Plugin_Handled;
 		}
@@ -705,10 +705,10 @@ static Action RM_CMD_ChangeMatch(int client, int args)
 	{
 		if (client == 0)
 		{
-			PrintToServer("[Confogl] Please specify a config to load.");
+			PrintToServer("[Confogl] 请指定要加载的配置。");
 		}
 		else {
-			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Please specify a {olive}config{default} to load.");
+			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 请指定要加载的{olive}配置{default}。");
 		}
 		return Plugin_Handled;
 	}
@@ -720,10 +720,10 @@ static Action RM_CMD_ChangeMatch(int client, int args)
 	{
 		if (client == 0)
 		{
-			PrintToServer("[Confogl] Config %s not found!", sBuffer);
+			PrintToServer("[Confogl] 未找到配置 %s！", sBuffer);
 		}
 		else {
-			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Config '{olive}%s{default}' not found!", sBuffer);
+			CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 未找到配置 '{olive}%s{default}'！", sBuffer);
 		}
 
 		return Plugin_Handled;
@@ -739,10 +739,10 @@ static Action RM_CMD_ChangeMatch(int client, int args)
 		{
 			if (client == 0)
 			{
-				PrintToServer("[Confogl] Map %s not found!", sMap);
+				PrintToServer("[Confogl] 未找到地图 %s！", sMap);
 			}
 			else {
-				CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} Map '{olive}%s{default}' not found!", sMap);
+				CPrintToChat(client, "{blue}[{default}Confogl{blue}]{default} 未找到地图 '{olive}%s{default}'！", sMap);
 			}
 			return Plugin_Handled;
 		}

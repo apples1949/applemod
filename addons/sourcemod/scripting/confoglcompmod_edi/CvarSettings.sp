@@ -60,12 +60,12 @@ void CVS_OnModuleStart()
 	CvarSettingsArray = new ArrayList(sizeof(cvsetting));
 	PendingCvarsArray = new ArrayList(sizeof(cvspending));
 
-	RegConsoleCmd("confogl_cvarsettings", CVS_CvarSettings_Cmd, "List all ConVars being enforced by Confogl");
-	RegConsoleCmd("confogl_cvardiff", CVS_CvarDiff_Cmd, "List any ConVars that have been changed from their initialized values");
+	RegConsoleCmd("confogl_cvarsettings", CVS_CvarSettings_Cmd, "列出由 Confogl 强制校验的所有 ConVar");
+	RegConsoleCmd("confogl_cvardiff", CVS_CvarDiff_Cmd, "列出所有偏离初始值的 ConVar");
 
-	RegServerCmd("confogl_addcvar", CVS_AddCvar_Cmd, "Add a ConVar to be set by Confogl");
-	RegServerCmd("confogl_setcvars", CVS_SetCvars_Cmd, "Starts enforcing ConVars that have been added.");
-	RegServerCmd("confogl_resetcvars", CVS_ResetCvars_Cmd, "Resets enforced ConVars.  Cannot be used during a match!");
+	RegServerCmd("confogl_addcvar", CVS_AddCvar_Cmd, "添加一个由 Confogl 设置并校验的 ConVar");
+	RegServerCmd("confogl_setcvars", CVS_SetCvars_Cmd, "开始强制校验已添加的 ConVar。");
+	RegServerCmd("confogl_resetcvars", CVS_ResetCvars_Cmd, "重置已强制校验的 ConVar；比赛进行中不可使用！");
 }
 
 void CVS_OnModuleEnd()
@@ -90,7 +90,7 @@ static Action CVS_SetCvars_Cmd(int args)
 	}
 
 	if (bTrackingStarted) {
-		PrintToServer("Tracking has already been started");
+		PrintToServer("跟踪已经启动");
 		return Plugin_Handled;
 	}
 
@@ -111,7 +111,7 @@ static Action CVS_SetCvars_Cmd(int args)
 	}
 	SetEnforcedCvars();
 	bTrackingStarted = true;
-	PrintToServer("[Confogl] CVar settings committed: tracked=%d | pending=%d", CvarSettingsArray.Length, PendingCvarsArray.Length);
+	PrintToServer("[Confogl] CVar 设置已提交：已跟踪=%d | 待处理=%d", CvarSettingsArray.Length, PendingCvarsArray.Length);
 	CVS_ReportPendingAfterCommit();
 
 	return Plugin_Handled;
@@ -191,18 +191,18 @@ bool CVS_IsTrackingStarted()
 
 void CVS_ReplyStatus(int client)
 {
-	ReplyToCommand(client, "[Confogl] tracking=%d | tracked=%d | pending=%d | commit_requested=%d", CVS_IsTrackingStarted(), CvarSettingsArray.Length, PendingCvarsArray.Length, bCommitRequested);
+	ReplyToCommand(client, "[Confogl] 跟踪中=%d | 已跟踪=%d | 待处理=%d | 已请求提交=%d", CVS_IsTrackingStarted(), CvarSettingsArray.Length, PendingCvarsArray.Length, bCommitRequested);
 	CVSPending pendingEntry;
 	for (int i = 0; i < PendingCvarsArray.Length && i < 8; i++) {
 		PendingCvarsArray.GetArray(i, pendingEntry, sizeof(pendingEntry));
-		ReplyToCommand(client, "[Confogl] pending: %s=%s", pendingEntry.CVSP_name, pendingEntry.CVSP_newval);
+		ReplyToCommand(client, "[Confogl] 待处理：%s=%s", pendingEntry.CVSP_name, pendingEntry.CVSP_newval);
 	}
 }
 
 static Action CVS_AddCvar_Cmd(int args)
 {
 	if (args != 2) {
-		PrintToServer("Usage: confogl_addcvar <cvar> <newValue>");
+		PrintToServer("用法：confogl_addcvar <cvar> <newValue>");
 
 		if (IsDebugEnabled()) {
 			char cmdbuf[MAX_NAME_LENGTH];
@@ -230,12 +230,12 @@ static Action CVS_AddCvar_Cmd(int args)
 static Action CVS_ResetCvars_Cmd(int args)
 {
 	if (IsPluginEnabled()) {
-		PrintToServer("Can't reset tracking in the middle of a match");
+		PrintToServer("比赛进行中无法重置跟踪设置");
 		return Plugin_Handled;
 	}
 
 	ClearAllSettings();
-	PrintToServer("Server CVar Tracking Information Reset!");
+	PrintToServer("服务器 CVar 跟踪信息已重置！");
 
 	return Plugin_Handled;
 }
@@ -247,14 +247,14 @@ static Action CVS_CvarSettings_Cmd(int client, int args)
 	}
 
 	if (!bTrackingStarted) {
-		ReplyToCommand(client, "[Confogl] CVar tracking has not been started!! THIS SHOULD NOT OCCUR DURING A MATCH!");
+		ReplyToCommand(client, "[Confogl] CVar 跟踪尚未启动！！正常比赛中不应出现此情况！");
 		return Plugin_Handled;
 	}
 
 	char buffer[CVS_VALUE_MAXLEN], name[CVS_CVAR_MAXLEN];
 	int cvscount = CvarSettingsArray.Length;
 
-	ReplyToCommand(client, "[Confogl] Enforced Server CVars (Total %d)", cvscount);
+	ReplyToCommand(client, "[Confogl] 正在强制校验的服务器 CVar（共 %d 个）", cvscount);
 
 	GetCmdArg(1, buffer, sizeof(buffer));
 	int offset = StringToInt(buffer);
@@ -276,11 +276,11 @@ static Action CVS_CvarSettings_Cmd(int client, int args)
 		(cvsetting.CVSE_cvar).GetString(buffer, sizeof(buffer));
 		(cvsetting.CVSE_cvar).GetName(name, sizeof(name));
 
-		ReplyToCommand(client, "[Confogl] Server CVar: %s, Desired Value: %s, Current Value: %s", name, cvsetting.CVSE_newval, buffer);
+		ReplyToCommand(client, "[Confogl] 服务器 CVar：%s，期望值：%s，当前值：%s", name, cvsetting.CVSE_newval, buffer);
 	}
 
 	if ((offset + 20) < cvscount) {
-		ReplyToCommand(client, "[Confogl] To see more CVars, use confogl_cvarsettings %d", offset + 20);
+		ReplyToCommand(client, "[Confogl] 查看后续 CVar，请使用 confogl_cvarsettings %d", offset + 20);
 	}
 
 	return Plugin_Handled;
@@ -293,7 +293,7 @@ static Action CVS_CvarDiff_Cmd(int client, int args)
 	}
 
 	if (!bTrackingStarted) {
-		ReplyToCommand(client, "[Confogl] CVar tracking has not been started!! THIS SHOULD NOT OCCUR DURING A MATCH!");
+		ReplyToCommand(client, "[Confogl] CVar 跟踪尚未启动！！正常比赛中不应出现此情况！");
 		return Plugin_Handled;
 	}
 
@@ -318,7 +318,7 @@ static Action CVS_CvarDiff_Cmd(int client, int args)
 		(cvsetting.CVSE_cvar).GetName(name, sizeof(name));
 
 		if (strcmp(cvsetting.CVSE_newval, buffer) != 0) {
-			ReplyToCommand(client, "[Confogl] Server CVar: %s, Desired Value: %s, Current Value: %s", name, cvsetting.CVSE_newval, buffer);
+			ReplyToCommand(client, "[Confogl] 服务器 CVar：%s，期望值：%s，当前值：%s", name, cvsetting.CVSE_newval, buffer);
 			foundCvars++;
 		}
 
@@ -326,7 +326,7 @@ static Action CVS_CvarDiff_Cmd(int client, int args)
 	}
 
 	if (offset < cvscount) {
-		ReplyToCommand(client, "[Confogl] To see more CVars, use confogl_cvarsettings %d", offset);
+		ReplyToCommand(client, "[Confogl] 查看后续 CVar，请使用 confogl_cvarsettings %d", offset);
 	}
 
 	return Plugin_Handled;
@@ -538,8 +538,8 @@ static void CVS_ConVarChange(ConVar hConVar, const char[] sOldValue, const char[
 		char sName[CVS_CVAR_MAXLEN];
 		hConVar.GetName(sName, sizeof(sName));
 
-		PrintToServer("[Confogl] Tracked Server CVar '%s' changed from '%s' to '%s' !!!", sName, sOldValue, sNewValue);
+		PrintToServer("[Confogl] 受监控的服务器 cvar '%s' 已从 '%s' 变为 '%s' !!!", sName, sOldValue, sNewValue);
 		//PrintToChatAll("[Confogl] Tracked Server CVar '%s' changed from '%s' to '%s' !!!", sName, sOldValue, sNewValue);
-		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} Tracked Server CVar '{green}%s{default}' changed from '{blue}%s{default}' to '{blue}%s{default}' !!!", sName, sOldValue, sNewValue);
+		CPrintToChatAll("{blue}[{default}Confogl{blue}]{default} 受监控的服务器 cvar '{green}%s{default}' 已从 '{blue}%s{default}' 变为 '{blue}%s{default}' !!!", sName, sOldValue, sNewValue);
 	}
 }

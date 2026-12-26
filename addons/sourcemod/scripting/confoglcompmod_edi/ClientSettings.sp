@@ -36,12 +36,12 @@ void CLS_OnModuleStart()
 
 	ClientSettingsArray = new ArrayList(sizeof(clsetting));
 
-	RegConsoleCmd("confogl_clientsettings", _ClientSettings_Cmd, "List Client settings enforced by confogl");
+	RegConsoleCmd("confogl_clientsettings", _ClientSettings_Cmd, "列出由 Confogl 强制检查的客户端设置");
 
 	/* Using Server Cmd instead of admin because these shouldn't really be changed on the fly */
-	RegServerCmd("confogl_trackclientcvar", _TrackClientCvar_Cmd, "Add a Client CVar to be tracked and enforced by confogl");
-	RegServerCmd("confogl_resetclientcvars", _ResetTracking_Cmd, "Remove all tracked client cvars. Cannot be called during matchmode");
-	RegServerCmd("confogl_startclientchecking", _StartClientChecking_Cmd, "Start checking and enforcing client cvars tracked by this plugin");
+	RegServerCmd("confogl_trackclientcvar", _TrackClientCvar_Cmd, "添加由 Confogl 跟踪并强制检查的客户端参数");
+	RegServerCmd("confogl_resetclientcvars", _ResetTracking_Cmd, "移除所有已跟踪的客户端参数（比赛模式进行中不可调用）");
+	RegServerCmd("confogl_startclientchecking", _StartClientChecking_Cmd, "开始检查并强制校验本插件跟踪的客户端参数");
 }
 
 static void ClearAllSettings()
@@ -94,7 +94,7 @@ static void _EnforceCliSettings_QueryReply(QueryCookie cookie, int client, ConVa
 
 	if (result) {
 		LogMessage("[%s] Couldn't retrieve cvar %s from %L, kicked from server", CLS_MODULE_NAME, cvarName, client);
-		KickClient(client, "CVar '%s' protected or missing! Hax?", cvarName);
+		KickClient(client, "无法读取服务器要求的cvar '%s'（受保护或缺失）！", cvarName);
 		return;
 	}
 
@@ -113,18 +113,18 @@ static void _EnforceCliSettings_QueryReply(QueryCookie cookie, int client, ConVa
 									CLS_MODULE_NAME, client, cvarName, fCvarVal, clsetting.CLSE_hasMin, \
 										clsetting.CLSE_min, clsetting.CLSE_hasMax, clsetting.CLSE_max);
 
-				CPrintToChatAll("{blue}[{default}Confogl{blue}] {olive}%L{default} was kicked for having an illegal value for '{green}%s{default}' {blue}({default}%f{blue})", \
+				CPrintToChatAll("{blue}[{default}Confogl{blue}] {olive}%L{default} 因修改了服务器不允许的cvar  '{green}%s{default}'{blue}({default}%f{blue})，已被踢出服务器", \
 									client, cvarName, fCvarVal);
 
-				char kickMessage[256] = "Illegal Client Value for ";
-				Format(kickMessage, sizeof(kickMessage), "%s%s (%.2f)", kickMessage, cvarName, fCvarVal);
+				char kickMessage[256] = "你修改了服务器不允许的cvar：";
+				Format(kickMessage, sizeof(kickMessage), "%s%s (%f)", kickMessage, cvarName, fCvarVal);
 
 				if (clsetting.CLSE_hasMin) {
-					Format(kickMessage, sizeof(kickMessage), "%s, Min %.2f", kickMessage, clsetting.CLSE_min);
+					Format(kickMessage, sizeof(kickMessage), "%s，最小值 %.2f", kickMessage, clsetting.CLSE_min);
 				}
 
 				if (clsetting.CLSE_hasMax) {
-					Format(kickMessage, sizeof(kickMessage), "%s, Max %.2f", kickMessage, clsetting.CLSE_max);
+					Format(kickMessage, sizeof(kickMessage), "%s，最大值 %.2f", kickMessage, clsetting.CLSE_max);
 				}
 
 				KickClient(client, "%s", kickMessage);
@@ -141,31 +141,31 @@ static void _EnforceCliSettings_QueryReply(QueryCookie cookie, int client, ConVa
 static Action _ClientSettings_Cmd(int client, int args)
 {
 	int iSize = ClientSettingsArray.Length;
-	ReplyToCommand(client, "[Confogl] Tracked Client CVars (Total %d)", iSize);
+	ReplyToCommand(client, "[Confogl] 已跟踪的客户端参数（共 %d 个）", iSize);
 
 	CLSEntry clsetting;
 
 	char message[256], shortbuf[64];
 	for (int i = 0; i < iSize; i++) {
 		ClientSettingsArray.GetArray(i, clsetting, sizeof(clsetting));
-		FormatEx(message, sizeof(message), "[Confogl] Client CVar: %s ", clsetting.CLSE_cvar);
+		FormatEx(message, sizeof(message), "[Confogl] 客户端参数：%s ", clsetting.CLSE_cvar);
 
 		if (clsetting.CLSE_hasMin) {
-			FormatEx(shortbuf, sizeof(shortbuf), "Min: %f ", clsetting.CLSE_min);
+			FormatEx(shortbuf, sizeof(shortbuf), "最小值：%f ", clsetting.CLSE_min);
 			StrCat(message, sizeof(message), shortbuf);
 		}
 
 		if (clsetting.CLSE_hasMax) {
-			FormatEx(shortbuf, sizeof(shortbuf), "Max: %f ", clsetting.CLSE_max);
+			FormatEx(shortbuf, sizeof(shortbuf), "最大值：%f ", clsetting.CLSE_max);
 			StrCat(message, sizeof(message), shortbuf);
 		}
 
 		switch (clsetting.CLSE_action) {
 			case CLSA_Kick: {
-				StrCat(message, sizeof(message), "Action: Kick");
+				StrCat(message, sizeof(message), "处理方式：踢出");
 			}
 			case CLSA_Log: {
-				StrCat(message, sizeof(message), "Action: Log");
+				StrCat(message, sizeof(message), "处理方式：仅记录日志");
 			}
 		}
 
@@ -178,7 +178,7 @@ static Action _ClientSettings_Cmd(int client, int args)
 static Action _TrackClientCvar_Cmd(int args)
 {
 	if (args < 3 || args == 4) {
-		PrintToServer("Usage: confogl_trackclientcvar <cvar> <hasMin> <min> [<hasMax> <max> [<action>]]");
+		PrintToServer("用法：confogl_trackclientcvar <cvar> <hasMin> <min> [<hasMax> <max> [<action>]]");
 
 		if (IsDebugEnabled()) {
 			char cmdbuf[128];
@@ -197,7 +197,7 @@ static Action _TrackClientCvar_Cmd(int args)
 	GetCmdArg(1, cvar, sizeof(cvar));
 
 	if (!strlen(cvar)) {
-		PrintToServer("Unreadable cvar");
+		PrintToServer("无法读取参数名");
 
 		if (IsDebugEnabled()) {
 			char cmdbuf[128];
@@ -235,12 +235,12 @@ static Action _TrackClientCvar_Cmd(int args)
 static Action _ResetTracking_Cmd(int args)
 {
 	if (ClientSettingsCheckTimer != null) {
-		PrintToServer("Can't reset tracking in the middle of a match");
+		PrintToServer("比赛进行中无法重置跟踪设置");
 		return Plugin_Handled;
 	}
 
 	ClearAllSettings();
-	PrintToServer("Client CVar Tracking Information Reset!");
+	PrintToServer("客户端参数跟踪信息已重置！");
 
 	return Plugin_Handled;
 }
@@ -261,14 +261,14 @@ static void _StartTracking()
 
 		ClientSettingsCheckTimer = CreateTimer(CLIENT_CHECK_INTERVAL, _CheckClientSettings_Timer, _, TIMER_REPEAT);
 	} else {
-		PrintToServer("Can't start plugin tracking or tracking already started");
+		PrintToServer("无法启动参数跟踪：插件未启用，或跟踪已在运行中");
 	}
 }
 
 static void _AddClientCvar(const char[] cvar, bool hasMin, float min, bool hasMax, float max, int action)
 {
 	if (ClientSettingsCheckTimer != null) {
-		PrintToServer("Can't track new cvars in the middle of a match");
+		PrintToServer("比赛进行中无法添加新的客户端参数");
 
 		if (IsDebugEnabled()) {
 			LogMessage("[%s] Attempt to track new cvar %s during a match!", CLS_MODULE_NAME, cvar);

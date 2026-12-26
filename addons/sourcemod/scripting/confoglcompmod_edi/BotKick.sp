@@ -63,7 +63,7 @@ bool BK_OnClientConnect(int iClient)
 		return true;
 	}
 
-	KickClient(iClient, "[Confogl] Kicking infected bot..."); // If all else fails, bots arent allowed and must be kicked
+	KickClient(iClient, "[Confogl] 正在踢出感染者电脑玩家..."); // If all else fails, bots arent allowed and must be kicked
 
 	return false;
 }
@@ -71,7 +71,7 @@ bool BK_OnClientConnect(int iClient)
 static Action BK_CheckInfBotReplace_Timer(Handle hTimer, any iClient)
 {
 	if (iClient != BK_lastvalidbot && IsClientInGame(iClient) && IsFakeClient(iClient)) {
-		KickClient(iClient, "[Confogl] Kicking late infected bot...");
+		KickClient(iClient, "[Confogl] 正在踢出延迟进入的感染者电脑玩家...");
 	} else {
 		BK_lastvalidbot = -1;
 	}
